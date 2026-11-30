@@ -252,6 +252,15 @@ def _build_ix(**attrs) -> MagicMock:
     ix.response.send_message.side_effect = on_send
     # response.defer is used for defer-before-followup
     ix.response.defer = AsyncMock()
+    # interaction.channel: handlers that must post OUTSIDE the 15-minute
+    # interaction-token window (/end_session's recap) send here instead of via
+    # followup.send, so its content lands in _sent like every other reply.
+    # A test that needs a different channel (or None) still overrides this.
+    chan = MagicMock()
+    chan.id = 869602082552954973
+    chan.name = "session-log"
+    chan.send = AsyncMock(side_effect=on_send)
+    ix.channel = chan
 
     ix._sent = sent
     for k, v in attrs.items():

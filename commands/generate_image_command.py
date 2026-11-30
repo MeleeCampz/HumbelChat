@@ -35,6 +35,39 @@ log = logging.getLogger("bot.commands.generate_image")
 
 _PROMPT_PREVIEW_CHARS = 80
 
+#: The dry-run answer is the FINAL prompt, and the composer's budget is
+#: IMAGE_PROMPT_BASE_CHARS + IMAGE_PROMPT_CHARS_PER_FIGURE per figure, capped at
+#: IMAGE_PROMPT_MAX_CHARS (3600).  Measured composed prompts in logs/bot.log run
+#: 1921 / 2440 / 2729 / 3121 / 3585 / 3595 / 3599 chars, so the dry-run reply was
+#: over Discord's 2000-char cap for any scene of 3+ figures: a 400 on an
+#: un-wrapped followup.send, and the user saw only "command failed" (audit
+#: 2026-11-30).  Both header forms are reserved below, so no piece can leave the
+#: function too long.
+_DRY_HEAD_SINGLE = "🔍 **Dry run — nothing generated.** Final prompt that would be sent:"
+_DRY_HEAD_PART_MAX = "🔍 **Dry run — final prompt** (part 999/999):"
+_FENCE_OPEN = "```\n"
+_FENCE_CLOSE = "\n```"
+
+
+async def _send_dry_run_prompt(interaction: discord.Interaction, final_prompt: str) -> None:
+    """Post the dry-run prompt in pieces that each fit one Discord message.
+
+    Every part is a self-contained code block (the fence is opened and closed
+    per message, so a copy-paste of one part is still a valid prompt fragment),
+    and the chunk budget is reserved against the LONGEST header either form can
+    produce plus the two fence lines.
+    """
+    from utils.response_splitter import DISCORD_MSG_LIMIT, _split_long_message
+
+    worst_head = max(len(_DRY_HEAD_SINGLE), len(_DRY_HEAD_PART_MAX))
+    budget = max(1, DISCORD_MSG_LIMIT - worst_head - 1 - len(_FENCE_OPEN) - len(_FENCE_CLOSE))
+    pieces = _split_long_message(final_prompt, "", limit=budget)
+    total = len(pieces)
+    for i, piece in enumerate(pieces, start=1):
+        head = (_DRY_HEAD_SINGLE if total == 1
+                else f"🔍 **Dry run — final prompt** (part {i}/{total}):")
+        await interaction.followup.send(f"{head}\n{_FENCE_OPEN}{piece}{_FENCE_CLOSE}")
+
 
 async def handle_generate_image_command(
     interaction: discord.Interaction,
@@ -116,10 +149,7 @@ async def handle_generate_image_command(
     if dry_run:
         log.info("dry-run: returning final prompt without generating (%d chars)",
                  len(final_prompt))
-        await interaction.followup.send(
-            "🔍 **Dry run — nothing generated.** Final prompt that would be sent:\n\n" +
-            f"```\n{final_prompt}\n```"
-        )
+        await _send_dry_run_prompt(interaction, final_prompt)
         await _cleanup()
         return
 
@@ -162,5 +192,20 @@ async def handle_generate_image_command(
     try:
         await progress_msg.edit(content=f"🎨 {preview}", attachments=[file])
     except Exception as exc:  # noqa: BLE001 — degrade to a fresh message
-        log.warning("final in-place edit failed (%s) — sending fresh message", exc)
-        await interaction.followup.send(f"🎨 {preview}", file=file)
+        # The usual reason this edit dies is the interaction's webhook token
+        # (15 min from the INTERACTION): a rewrite that waited on the previous
+        # paint window plus the queue behind _gen_lock can spend it.  A fresh
+        # follow-up is bound by the same token, so the painted PNG used to be
+        # lost with a text-only "command failed" — post it as an ordinary
+        # channel message instead, which has no such window.
+        log.warning("final in-place edit failed (%s) — posting the finished image as a channel message", exc)
+        from bot_core.channel_delivery import post_outside_interaction
+        if await post_outside_interaction(interaction, f"🎨 {preview}",
+                                          label="/image", file=file):
+            # The progress placeholder now says "Painting…" above the answer that
+            # already landed underneath it — retire it.
+            await _cleanup()
+        else:
+            log.error("/image: the finished PNG could not be posted to channel %s — "
+                      "it is lost for this request (the prompt is in the log)",
+                      getattr(interaction, "channel_id", None))

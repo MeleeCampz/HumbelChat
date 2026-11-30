@@ -296,3 +296,44 @@ class TestUtilityModuleImports:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestOCRChunking:
+    """Audit 2026-11-30: the long-OCR path budgeted its chunks with an EMPTY
+    header and then prefixed "🔍 OCR (part i/n)" on top of the result — a
+    1989-char chunk left the splitter legal and became a 2007-char message,
+    which Discord rejects with a 400, so a long OCR came back with its first
+    page missing."""
+
+    @pytest.mark.asyncio
+    async def test_long_ocr_stays_inside_the_message_limit(self, ix):
+        from commands.utility_commands import handle_ocr_command
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+
+        image = MagicMock()
+        image.url = "https://example.com/scan.png"
+        image.filename = "scan.png"
+        image.read = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n")
+
+        # 237-char-padding paragraphs are chosen deliberately: the OLD path
+        # budgeted chunks at 1990 and then prefixed "🔍 OCR (part i/n)\n\n" on
+        # top, which filled a 1990-char chunk and shipped a 2008-char message —
+        # a 400 from Discord, so the first page of a long OCR was simply missing.
+        paras = [f"Line {i:03d}: " + "x" * 237 for i in range(12)]
+        long_text = "\n\n".join(paras)
+        assert len(long_text) > 1900, "the test must exercise the chunking branch"
+
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(message=MagicMock(content=long_text))]
+        with patch("commands.utility_commands._make_client") as MockClient:
+            inst = MagicMock()
+            inst.chat.completions.create = AsyncMock(return_value=mock_resp)
+            MockClient.return_value = inst
+            await handle_ocr_command(ix, image=image)
+
+        assert len(ix._sent) > 1, ix._sent
+        for msg in ix._sent:
+            assert len(msg) <= DISCORD_MSG_LIMIT, f"{len(msg)}-char message Discord would reject"
+        joined = "".join(ix._sent)
+        for p in paras:
+            assert p in joined, "chunking dropped part of the OCR"

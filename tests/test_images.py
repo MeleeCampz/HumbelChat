@@ -1623,9 +1623,14 @@ class TestCommandHandler:
         assert any("1024 px" in e for e in edits)
         assert not any("None px" in e for e in edits)
 
-    async def test_in_place_edit_failure_falls_back_to_fresh_message(self, monkeypatch):
-        """If the final in-place edit can't carry the attachment (API edge),
-        degrade to a fresh follow-up — the image is never lost."""
+    async def test_in_place_edit_failure_posts_image_to_the_channel(self, monkeypatch):
+        """A finished PNG must survive a dead interaction token.
+
+        The old fallback was a fresh follow-up — bound by the SAME webhook token
+        that just killed the edit (15 min from the interaction), so the painted
+        image was lost with a text-only "command failed".  The fallback is now an
+        ordinary channel message carrying the file, and the stale "Painting…"
+        placeholder is retired."""
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
@@ -1637,7 +1642,10 @@ class TestCommandHandler:
 
         inter = MagicMock()
         inter.response.defer = AsyncMock()
+        inter.channel_id = 55
         followups: list[dict] = []
+        posted: list[dict] = []
+        deletes: list[bool] = []
 
         async def capture(content=None, **kwargs):
             msg = {"content": content, **kwargs}
@@ -1648,17 +1656,24 @@ class TestCommandHandler:
                     raise RuntimeError("edit-with-attachment rejected")
                 msg.update(ekwargs)
 
-            msg["edit"] = edit
+            async def delete():
+                deletes.append(True)
+
             msg["deleted"] = False
-            return MagicMock(edit=edit, delete=AsyncMock())
+            return MagicMock(edit=edit, delete=AsyncMock(side_effect=delete))
 
         inter.followup.send = capture
+        inter.channel.send = AsyncMock(side_effect=lambda content, **kw: posted.append({"content": content, **kw}))
 
         await handle_generate_image_command(inter, prompt="bird")
-        # progress message (kept) + fresh image message as the fallback
-        assert len(followups) == 2
-        assert followups[0]["deleted"] is False
-        assert "file" in followups[1]
+
+        # ONE follow-up (the progress placeholder) — the answer left the
+        # interaction entirely.
+        assert len(followups) == 1
+        assert len(posted) == 1, posted
+        assert "file" in posted[0], "the PNG must travel with the fallback post"
+        assert "🎨 bird" in posted[0]["content"]
+        assert deletes == [True], "the stale progress placeholder is retired"
 
     async def test_generation_failure_replies_error(self, monkeypatch):
         import commands.generate_image_command as cmd
@@ -2328,3 +2343,82 @@ Hedge (hedgehog), Monk.
         assert IMAGE_CODE_CORRECTIONS is False, \
             "corrections off is the shipped configuration after the 20-image A/B (§25)"
 
+
+
+class TestDryRunLength:
+    """Audit 2026-11-30: /image --dry_run posted the FINAL prompt whole. The
+    composer budgets IMAGE_PROMPT_BASE_CHARS + IMAGE_PROMPT_CHARS_PER_FIGURE per
+    figure capped at IMAGE_PROMPT_MAX_CHARS (3600) and the composed prompts
+    measured in logs/bot.log run 1921–3599 chars — so any scene of 3+ figures
+    produced a reply over Discord's 2000-char cap: a 400 on the send, and the
+    user saw only "command failed" for a dry run that had done its work."""
+
+    _PARAS = [
+        f"Figure {i} stands at the brink with a lantern in one hand and a gear in "
+        f"the other, wearing a coat of patched leather."
+        for i in range(40)
+    ]
+
+    @pytest.mark.asyncio
+    async def test_long_dry_run_is_split_and_every_piece_fits(self, monkeypatch):
+        import commands.generate_image_command as cmd
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+
+        long_prompt = "\n\n".join(self._PARAS)
+        assert len(long_prompt) > DISCORD_MSG_LIMIT
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value=long_prompt))
+
+        inter = MagicMock()
+        inter.response.defer = AsyncMock()
+        sent: list[str] = []
+        deleted: list[bool] = []
+
+        async def capture(content=None, **kwargs):
+            sent.append(str(content))
+            return MagicMock(edit=AsyncMock(), delete=AsyncMock(side_effect=lambda: deleted.append(True)))
+
+        inter.followup.send = capture
+        inter.channel.send = AsyncMock()
+
+        await handle_generate_image_command(inter, prompt="the crew at the brink", dry_run=True)
+
+        pieces = [m for m in sent if m.startswith("🔍 **Dry run")]
+        assert len(pieces) >= 2, sent
+        for m in pieces:
+            assert len(m) <= DISCORD_MSG_LIMIT, f"{len(m)}-char dry-run piece Discord would reject"
+            assert m.count("```") == 2, "each piece must be a self-contained code block"
+        assert "part 1/" in pieces[0] and f"part {len(pieces)}/{len(pieces)}" in pieces[-1]
+
+        body = "".join(m.split("\n", 1)[1] for m in pieces)   # header line stripped
+        for p in self._PARAS:
+            assert p in body, "the split lost part of the prompt"
+
+        # dry run still generates nothing, and still retires the placeholder
+        assert deleted == [True], deleted
+        inter.generate_image = None
+
+    @pytest.mark.asyncio
+    async def test_short_dry_run_stays_one_message(self, monkeypatch):
+        import commands.generate_image_command as cmd
+
+        short_prompt = "\n\n".join(self._PARAS[:4])
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value=short_prompt))
+
+        inter = MagicMock()
+        inter.response.defer = AsyncMock()
+        sent: list[str] = []
+
+        async def capture(content=None, **kwargs):
+            sent.append(str(content))
+            return MagicMock(edit=AsyncMock(), delete=AsyncMock())
+
+        inter.followup.send = capture
+        await handle_generate_image_command(inter, prompt="two figures", dry_run=True)
+
+        pieces = [m for m in sent if m.startswith("🔍 **Dry run")]
+        assert len(pieces) == 1
+        assert "part" not in pieces[0]
+        assert short_prompt in pieces[0]

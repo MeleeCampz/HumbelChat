@@ -21,6 +21,12 @@ log = logging.getLogger("bot.commands.kb")
 UPLOAD_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # matches storage.MAX_FILE_SIZE
 UPLOAD_DOWNLOAD_TIMEOUT = 60.0  # seconds
 
+#: Names listed per category in the /sync_kb report.  A regeneration touches a
+#: large share of the KB, and the report used to join EVERY name into one
+#: followup.send — over Discord's 2000-char cap, answered by a 400 nothing
+#: caught, so a sync that had just worked appeared to fail (audit 2026-11-30).
+_SYNC_REPORT_NAMES = 20
+
 
 async def handle_upload_kb(
     interaction: discord.Interaction,       # Discord Interaction
@@ -361,13 +367,24 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
         msg_parts = [f"❌ Failed to reindex KB: **{e}**"]
 
     # Final result IN PLACE on the progress message; only if that edit fails
-    # does it degrade to a fresh follow-up message (+ delete the progress).
+    # does it degrade — and it degrades OUTSIDE the interaction, not onto a
+    # fresh follow-up.
+    # A big KB rebuild embeds thousands of chunks over minutes (1070 files in
+    # data/knowledge), and a follow-up is only valid while the interaction's
+    # webhook token lives (15 min from the INTERACTION): the progress edits and
+    # the fresh follow-up die together, so the finished report was undeliverable
+    # by design — and that send was not even wrapped, so it raised (audit
+    # 2026-11-30).  An ordinary channel message has no such window.
     text = "\n".join(msg_parts)
     try:
         await progress_msg.edit(content=text)
-    except Exception as exc:  # noqa: BLE001 — degrade to a fresh message
-        log.warning("final in-place edit failed (%s) — sending fresh message", exc)
-        await interaction.followup.send(text)
+    except Exception as exc:  # noqa: BLE001 — degrade to a plain channel message
+        log.warning("final in-place edit failed (%s) — posting the report as a channel message", exc)
+        from bot_core.channel_delivery import post_outside_interaction
+        if not await post_outside_interaction(interaction, text, label="/reindex_kb"):
+            log.error("/reindex_kb: the finished report could not be posted to channel %s — "
+                      "the rebuild itself is on disk and live, check the index with /sync_kb",
+                      getattr(interaction, "channel_id", None))
         await _cleanup()
 
 
@@ -397,21 +414,55 @@ async def handle_sync_kb(interaction: discord.Interaction) -> None:
         return
 
     lines: list[str] = [f"🔄 **KB sync** — re-indexed **{changed}** file(s)."]
-    for name in report.get("added", []):
+
+    # Every name list is capped (audit 2026-11-30): a book_collection
+    # regeneration touches a large share of the 1070 KB files, and the report
+    # used to join ALL of them into one followup.send — over Discord's 2000-char
+    # cap, answered with a 400 that nothing caught, so a sync that had just
+    # worked appeared to fail.  A list of 300 file names is not readable in
+    # Discord either: say how many, keep a window of names, and count the rest.
+    cap = _SYNC_REPORT_NAMES
+
+    def _overflow(names: list[str]) -> None:
+        extra = len(names) - cap
+        if extra > 0:
+            lines.append(f"  … and {extra} more (see the KB folder / /reindex_kb)")
+
+    added = report.get("added", [])
+    for name in added[:cap]:
         lines.append(f"  🆕 added: `{name}`")
-    for old, new in report.get("renamed", []):
+    _overflow(added)
+    renamed = report.get("renamed", [])
+    for old, new in renamed[:cap]:
         lines.append(f"  🔁 renamed: `{old}` → `{new}`")
-    for name in report.get("changed", []):
+    _overflow(renamed)
+    changed_names = report.get("changed", [])
+    for name in changed_names[:cap]:
         lines.append(f"  ✏️ changed: `{name}`")
-    for name in report.get("removed", []):
+    _overflow(changed_names)
+    removed = report.get("removed", [])
+    for name in removed[:cap]:
         lines.append(f"  🗑️ removed from index: `{name}`")
+    _overflow(removed)
 
     count = idx.count() if idx is not None else 0
     lines.append(f"\nIndex now has **{count:,}** chunk(s).")
     if report.get("failed"):
+        failed = report["failed"]
         lines.append(
             "⚠️ Some files could not be embedded (backend may be down): "
-            + ", ".join(f"`{n}`" for n in report["failed"]) + " — run again or use `/reindex_kb`."
+            + ", ".join(f"`{n}`" for n in failed[:cap])
+            + (f" … and {len(failed) - cap} more" if len(failed) > cap else "")
+            + " — run again or use `/reindex_kb`."
         )
 
-    await interaction.followup.send("\n".join(lines))
+    # Hard ceiling on top of the caps: the report is sent in Discord-sized
+    # pieces, so an unexpectedly huge diff can never fail the send.
+    from utils.response_splitter import _split_long_message
+    text = "\n".join(lines)
+    if len(text) <= 1990:
+        await interaction.followup.send(text)
+    else:
+        pieces = _split_long_message(text, "")
+        for i, piece in enumerate(pieces, start=1):
+            await interaction.followup.send(f"[{i}/{len(pieces)}] {piece}")

@@ -110,6 +110,120 @@ class TestOnAppCommandError:
         ix.channel.send.assert_awaited_once()
         assert "failed" in ix.channel.send.call_args.args[0].lower()
 
+    @pytest.mark.asyncio
+    async def test_falls_back_to_channel_when_followup_token_expired(self):
+        """401 / 50027 Invalid Webhook Token must reach the channel too.
+
+        Regression (SESSION_12, 2026-11-24): /end_session answered 21 minutes
+        after its defer — Discord invalidates the interaction's webhook token 15
+        minutes after the interaction is CREATED — and the fallback only listened
+        for NotFound (10015), so the 401 fell into the defensive branch and the
+        user got nothing at all.
+        """
+        from types import SimpleNamespace
+        import discord
+        import main
+        ix = _ix(done=True)
+        ix.channel = MagicMock()
+        ix.channel.send = AsyncMock()
+        ix.command = _FakeCommand("end_session")
+        ix.user = MagicMock()
+        ix.user.display_name = "Humbel"
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+
+        err = app_commands.CommandInvokeError(_FakeCommand("end_session"), ValueError("boom"))
+        await main.on_app_command_error(ix, err)
+
+        ix.channel.send.assert_awaited_once()
+        text = ix.channel.send.call_args.args[0]
+        assert "failed" in text.lower()
+        assert "/end_session" in text and "Humbel" in text   # public post must say who/what
+        assert "ValueError" not in text and "boom" not in text
+
+    @pytest.mark.asyncio
+    async def test_no_channel_fallback_for_permission_or_ratelimit(self):
+        """A refused SEND is not a dead webhook: 403/429 must not add a second
+        failing send to the same channel."""
+        from types import SimpleNamespace
+        import discord
+        import main
+
+        for exc in (
+            discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"),
+                              {"code": 50013, "message": "Missing Permissions"}),
+            discord.HTTPException(SimpleNamespace(status=429, reason="Too Many Requests"),
+                                  {"code": 0, "message": "rate limited"}),
+        ):
+            ix = _ix(done=True)
+            ix.channel = MagicMock()
+            ix.channel.send = AsyncMock()
+            ix.followup.send = AsyncMock(side_effect=exc)
+            await main.on_app_command_error(ix, app_commands.CheckFailure())
+            ix.channel.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_fallback_when_channel_cannot_hold_messages(self):
+        """A forum / media parent has no send() in discord.py at all; the REST
+        path resolves the same unpostable id, so the handler must report it and
+        stop rather than crash or hammer a second failing send."""
+        from types import SimpleNamespace
+        import discord
+        import main
+
+        forum = discord.ForumChannel.__new__(discord.ForumChannel)   # has no send()
+        forum.id = 55
+        ix = _ix(done=True)
+        ix.channel = forum
+        ix.channel_id = 55
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+        rest = AsyncMock()
+        with patch("bot_core.channel_delivery.send_to_channel", rest):
+            await main.on_app_command_error(ix, app_commands.CheckFailure())
+        rest.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_channel_stub_falls_through_to_rest_delivery(self):
+        """A discord.Object stub has no send() either, but it is not a guild
+        channel — the REST lookup can still resolve it, so it must be tried."""
+        from types import SimpleNamespace
+        import discord
+        import main
+        ix = _ix(done=True)
+        ix.channel = discord.Object(id=55)
+        ix.channel_id = 55
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+        rest = AsyncMock()
+        with patch("bot_core.channel_delivery.send_to_channel", rest):
+            await main.on_app_command_error(ix, app_commands.CheckFailure())
+        rest.assert_awaited_once()
+        assert rest.await_args.args[1] == 55
+
+    @pytest.mark.asyncio
+    async def test_channel_fallback_uses_rest_delivery_when_channel_unusable(self):
+        """Cached channel missing/unpostable → the REST delivery path is tried."""
+        from types import SimpleNamespace
+        import discord
+        import main
+        ix = _ix(done=True)
+        ix.channel = None
+        ix.channel_id = 869602082552954973
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+        sent = AsyncMock()
+        err = app_commands.CommandInvokeError(_FakeCommand("explode"), ValueError("boom"))
+        with patch("bot_core.channel_delivery.send_to_channel", sent):
+            await main.on_app_command_error(ix, err)
+        sent.assert_awaited_once()
+        assert sent.await_args.args[1] == 869602082552954973
+        assert "failed" in sent.await_args.args[2].lower()
+
 
 class TestOnShutdown:
 

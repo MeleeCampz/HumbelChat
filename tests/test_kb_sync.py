@@ -348,3 +348,38 @@ class TestIndexEmbedderFallback:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestSyncKbReportLimits:
+    """Audit 2026-11-30: /sync_kb joined EVERY changed file name into one
+    followup.send. A book_collection regeneration touches a large share of the
+    ~1070 KB files, so the report went over Discord's 2000-char cap, the send
+    answered 400, nothing caught it — and a sync that had just worked appeared to
+    fail. The report now names a window of each category and counts the rest."""
+
+    @pytest.mark.asyncio
+    async def test_huge_diff_is_capped_and_every_piece_is_sendable(self):
+        from commands.kb_commands import handle_sync_kb, _SYNC_REPORT_NAMES
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+
+        ix = Interaction()
+        report = {
+            "added": [f"book_{i}.md" for i in range(300)],
+            "renamed": [(f"old_{i}.md", f"new_{i}.md") for i in range(300)],
+            "changed": [f"doc_{i}.md" for i in range(300)],
+            "removed": [f"gone_{i}.md" for i in range(300)],
+            "failed": [f"bad_{i}.md" for i in range(60)],
+            "changed_count": 960,
+            "ok": True,
+        }
+        with patch("kb.retrievers.sync_kb_store", AsyncMock(return_value=(MagicIdx(1234), report))):
+            await handle_sync_kb(ix)
+
+        assert ix._sent, "the sync reported nothing at all"
+        for msg in ix._sent:
+            assert len(msg) <= DISCORD_MSG_LIMIT, f"{len(msg)}-char report Discord would reject"
+        joined = "\n".join(ix._sent)
+        assert f"… and {300 - _SYNC_REPORT_NAMES} more" in joined
+        assert "bad_0.md" in joined and f"{60 - _SYNC_REPORT_NAMES} more" in joined
+        # a name window is kept: readable, not just a count
+        assert "book_0.md" in joined and "doc_0.md" in joined

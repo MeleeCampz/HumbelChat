@@ -316,8 +316,78 @@ async def handle_start_session(interaction: discord.Interaction, name: str | Non
 
 # ── /end_session ─────────────────────────────────────────────────────────
 
+#: Hard Discord cap on one message body (characters). The end-of-session reply
+#: is now BUILT to fit it instead of hoping the recap is short.
+_DISCORD_MESSAGE_LIMIT = 2000
+#: Slack for the truncation marker plus the markup/emoji around the recap.
+_END_REPLY_SLACK = 120
+#: Shortest recap worth posting before the wrapper lines are squeezed instead.
+_END_REPLY_MIN_RECAP = 120
+
+
+def _clip(text: str) -> str:
+    """Last resort: never hand Discord a body over its cap.
+
+    The budget above already leaves room for a name of ``MAX_NAME_LEN`` (40), so
+    this only bites on a store that was edited by hand — and a guaranteed 400 on
+    the send is exactly the silent-failure class this path exists to end.
+    """
+    if len(text) <= _DISCORD_MESSAGE_LIMIT:
+        return text
+    return text[:_DISCORD_MESSAGE_LIMIT - 1] + "…"
+
+
+def _end_reply_text(ended: dict[str, Any], recap: str | None,
+                    merged_log: str | None, highlights_coming: bool) -> str:
+    """Build the end-of-session reply so it always fits ONE Discord message.
+
+    The recap used to be cut at a fixed 1800 and the header / merge / highlight
+    lines were appended on top of it, so a long recap (exactly what a session
+    with real documents produces) could pass the 2000-char cap and the send
+    would fail with a 400 — the failure this whole path is about.  The recap
+    now gets whatever is left over after the fixed lines.
+    """
+    head = (f"🔚 **Session ended:** {ended.get('name') or '(untitled)'}\n"
+            f"📄 Recap saved to `{pathlib.Path(ended['file']).name}`.")
+    merge_line = "\n📜 Session log combined from all uploads." if merged_log else ""
+    tail = ("\n🎨 Painting the session's key moments in a moment…"
+            if highlights_coming else "")
+    if not recap:
+        text = head + merge_line + "\n(no recap — nothing was recorded for this session)" + tail
+        return _clip(text)
+    budget = max(_END_REPLY_MIN_RECAP,
+                 _DISCORD_MESSAGE_LIMIT - len(head) - len(merge_line) - len(tail) - _END_REPLY_SLACK)
+    return _clip(head + merge_line + f"\n\n{_truncate(recap, budget)}" + tail)
+
+
+async def _send_plain_channel_message(
+    interaction: discord.Interaction, channel_id: int | None, text: str,
+) -> bool:
+    """Post *text* as an ordinary channel message — no interaction window.
+
+    Thin wrapper over :func:`bot_core.channel_delivery.post_outside_interaction`
+    (the shared delivery path for every long-running command's answer; the
+    ``/end_session``-specific note is that the session data is already stored
+    and ``overview_delivered`` is still False, so a failed post is retried by
+    the next ``/start_session``).
+    """
+    from bot_core.channel_delivery import post_outside_interaction
+    return await post_outside_interaction(interaction, text, label="/end_session")
+
+
 async def handle_end_session(interaction: discord.Interaction, name: str | None = None) -> None:
-    """End the current session and write its AI recap (what happened + next steps)."""
+    """End the current session and write its AI recap (what happened + next steps).
+
+    The reply is SPLIT in two (2026-11-30): a status follow-up sent the instant
+    the interaction is deferred, and the recap posted later as a plain channel
+    message.  One follow-up at the very end of this handler used to be the only
+    output, and the two AI calls sat between the defer and it — measured on the
+    live backend 2026-11-24 (SESSION_12): recap 4 m 53 s, then the log merge
+    15 m 26 s, so the send fired 21 minutes after the defer and Discord
+    answered ``401 Unauthorized (error code: 50027): Invalid Webhook Token``.
+    The session was ended and saved correctly; the user simply saw nothing, and
+    the #69 highlight task — spawned after that send — never started.
+    """
     from bot_core import sessions as S
 
     session = S.get_current_session()
@@ -332,6 +402,23 @@ async def handle_end_session(interaction: discord.Interaction, name: str | None 
 
     channel_id = interaction.channel_id
 
+    # Claim the deferred interaction BEFORE any AI work: a follow-up sent here
+    # is seconds old, so the 15-minute token window can never be the reason the
+    # user gets nothing. Everything long-running is posted outside that window.
+    # The name shown here is the one ALREADY stored (start_session/end_session
+    # sanitize it); the raw `name` option is user input and is never echoed to
+    # the channel — the bot sets no global allowed_mentions, so an echoed
+    # "<@id>" or "@everyone" in a slash-command option would ping.
+    shown_name = session.get("name") or "(untitled)"
+    try:
+        await interaction.followup.send(
+            f"📝 **{shown_name}** — ending the session: combining the session log and writing the recap.\n"
+            "This can take a few minutes; the recap is posted here when it is ready."
+        )
+    except Exception as e:
+        # A dead webhook here is not fatal — the recap goes through the channel.
+        log.warning("/end_session: status follow-up failed (%s) — the recap will be a plain channel message", e)
+
     # Pick up any manual edits to the notes file before summarizing.
     S.refresh_notes_from_disk(session)
 
@@ -339,30 +426,26 @@ async def handle_end_session(interaction: discord.Interaction, name: str | None 
     merged_log = await _generate_merged_log(session, interaction.guild_id, channel_id)
     ended = S.end_session(overview=recap or None, name=name, merged_log=merged_log)
     if ended is None:  # defensive — should not happen
-        await interaction.followup.send("⚠️ Could not end the session.")
+        await _send_plain_channel_message(interaction, channel_id, "⚠️ Could not end the session.")
         return
-
-    fname = pathlib.Path(ended["file"]).name
-    merge_line = ("\n📜 Session log combined from all uploads."
-                  if merged_log else "")
-    recap_block = f"\n\n{_truncate(recap)}" if recap else "\n(no recap — nothing was recorded for this session)"
 
     # #69: automatic key-moment images — a tracked background task that never
     # blocks this reply (selection + prompt prep on the chat model, then one
     # batched paint window; results land in this channel as they finish).
+    # Spawned BEFORE the post on purpose: a reply that Discord refused must not
+    # take the painting with it (that is how SESSION_12 lost its highlights).
     from bot_core import session_images
     highlights_coming = session_images.will_generate(ended, channel_id)
-    await interaction.followup.send(
-        f"🔚 **Session ended:** {ended.get('name') or '(untitled)'}\n"
-        f"📄 Recap saved to `{fname}`.{merge_line}{recap_block}"
-        + ("\n🎨 Painting the session's key moments in a moment…"
-           if highlights_coming else "")
-    )
     if highlights_coming:
         spawn_tracked_task(
             session_images.generate_session_highlights(ended, channel_id, interaction.guild_id),
             name="session-images",
         )
+
+    final = _end_reply_text(ended, recap, merged_log, highlights_coming)
+    if not await _send_plain_channel_message(interaction, channel_id, final):
+        log.warning("/end_session: recap for %r could not be posted here; it stays stored and is delivered at the next /start_session",
+                    ended.get("name"))
 
 
 # ── /remind_next_session ─────────────────────────────────────────────────

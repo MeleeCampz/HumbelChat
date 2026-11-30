@@ -1,5 +1,7 @@
 """Tests for response_splitter utility."""
 import pytest
+from unittest.mock import MagicMock
+
 from utils.response_splitter import DISCORD_SAFE_CHUNK, _split_long_message
 
 
@@ -91,3 +93,81 @@ class TestSendLongResponseIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestChunkBudget:
+    """Audit 2026-11-30: callers that add their OWN wrapper after the splitter
+    (/ocr's part counter, /image's code fence) budgeted the chunk at the module
+    default and then added the wrapper on top — a 1989-char chunk left this
+    module legal and became a 2007-char message, which Discord rejects with a
+    400, so the first page of a long answer was simply missing."""
+
+    def test_limit_shrinks_the_budget_for_the_caller_wrapper(self):
+        text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
+                           for i in range(12))
+        chunks = _split_long_message(text, "", limit=400)
+        assert len(chunks) > 1
+        assert all(len(c) <= 400 for c in chunks), [len(c) for c in chunks]
+
+    def test_limit_is_capped_by_the_hard_discord_ceiling(self):
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+        chunks = _split_long_message("x" * 5000, "", limit=99_999)
+        assert all(len(c) <= DISCORD_MSG_LIMIT for c in chunks)
+
+    def test_header_stays_counted_with_a_limit(self):
+        text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
+                           for i in range(12))
+        head = "--- Character ---"
+        chunks = _split_long_message(text, head, limit=500)
+        assert all(len(c) <= 500 and c.startswith(head) for c in chunks), [len(c) for c in chunks]
+
+    def test_nothing_is_dropped_between_chunks(self):
+        """The splitter may drop the paragraph separator at a cut, never a
+        paragraph (a paragraph longer than the budget is hard-cut by design)."""
+        paras = [f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 6).strip() for i in range(20)]
+        chunks = _split_long_message("\n\n".join(paras), "", limit=500)
+        joined = "".join(chunks)
+        for p in paras:
+            assert p in joined
+
+
+class TestSendLongResponseFailure:
+    """Audit 2026-11-30 (#4): one failed chunk used to abort the whole loop with
+    the exception still in flight — every remaining part was never attempted and
+    the user held half an answer with no sign anything was missing. That is the
+    same defect L7 fixed for /session_info, in the path EVERY AI reply uses."""
+
+    @pytest.mark.asyncio
+    async def test_failed_chunk_is_reported_and_the_loop_stops_cleanly(self, ix):
+        from utils.response_splitter import send_long_response
+        text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
+                           for i in range(12))
+        attempts: list[str] = []
+
+        async def capture(content, **kwargs):
+            attempts.append(content)
+            if len(attempts) == 2:
+                raise RuntimeError("400: Invalid Form Body")
+            return MagicMock(id=len(attempts))
+
+        ix.followup.send = capture
+        await send_long_response(ix, text)  # must NOT raise
+
+        total = int(next(a for a in attempts if a.startswith("[")).split("]")[0].split("/")[1])
+        assert len(attempts) == 3, attempts          # chunk 1, chunk 2 (failed), the notice
+        notice = attempts[-1]
+        assert "Delivery interrupted" in notice
+        assert f"{total - 1} of {total} part(s)" in notice
+        assert not any(a.startswith(f"[{total}/") for a in attempts)
+
+    @pytest.mark.asyncio
+    async def test_a_notice_that_also_fails_is_only_logged(self, ix):
+        from utils.response_splitter import send_long_response
+        text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
+                           for i in range(12))
+
+        async def capture(content, **kwargs):
+            raise RuntimeError("channel is gone")
+
+        ix.followup.send = capture
+        await send_long_response(ix, text)  # still must not raise

@@ -53,7 +53,9 @@ def _split_long_paragraph(text: str, limit: int) -> list[str]:
     return pieces
 
 
-def _split_long_message(text: str, header_text: str = "") -> list[str]:
+def _split_long_message(
+    text: str, header_text: str = "", limit: int | None = None,
+) -> list[str]:
     """Split *text* into chunks that respect Discord's message limit.
 
     The header is included in every returned chunk and counts against the
@@ -64,6 +66,12 @@ def _split_long_message(text: str, header_text: str = "") -> list[str]:
         text: The full reply text.
         header_text: Optional prefix (e.g. ``"--- Character ---"``) prepended
             to every chunk.
+        limit: Chunk budget, when the caller has its OWN wrapper to add on top
+            of the header.  ``/image``'s dry run wraps each piece in a code
+            fence and ``/ocr`` prefixes a part counter: budgeting the chunk at
+            the module default and then adding a header afterwards is what let
+            a 1989-char chunk leave as a 2007-char message (2026-11-30 audit).
+            Capped at Discord's hard 2000 either way.
 
     Returns:
         A list of chunks ready to send as separate Discord messages.
@@ -72,7 +80,7 @@ def _split_long_message(text: str, header_text: str = "") -> list[str]:
         return [""]
 
     header_prefix = f"{header_text}\n" if header_text else ""
-    max_chunk = min(DISCORD_SAFE_CHUNK, DISCORD_MSG_LIMIT)
+    max_chunk = min(limit or DISCORD_SAFE_CHUNK, DISCORD_MSG_LIMIT)
     body_limit = max(1, max_chunk - len(header_prefix))
 
     if len(header_prefix + text) <= max_chunk:
@@ -135,10 +143,29 @@ async def send_long_response(
         meta = f"[{idx}/{len(chunks)}] "
         full_msg = f"{meta}{chunk}".strip()
 
-        if hasattr(source, "followup"):
-            msg = await source.followup.send(full_msg)
-        else:
-            msg = await source.reply(full_msg)
+        try:
+            if hasattr(source, "followup"):
+                msg = await source.followup.send(full_msg)
+            else:
+                msg = await source.reply(full_msg)
+        except Exception as e:
+            # One failed chunk used to abort the whole loop with the exception
+            # still in flight: every remaining part was never attempted and the
+            # user was left holding half an answer with no sign anything was
+            # missing (the same defect audit L7 fixed for /session_info, in the
+            # path EVERY AI reply goes through).  Say what is missing, then stop.
+            log.error("DELIVER chunk %d/%d failed: %s — %d part(s) not sent",
+                      idx, len(chunks), e, len(chunks) - idx + 1)
+            try:
+                missing = len(chunks) - idx + 1
+                tail = f"⚠️ Delivery interrupted — {missing} of {len(chunks)} part(s) could not be sent."
+                if hasattr(source, "followup"):
+                    await source.followup.send(tail)
+                else:
+                    await source.reply(tail)
+            except Exception as e2:
+                log.warning("could not even report the interrupted delivery: %s", e2)
+            return
         log.info(
             "DELIVER chunk %d/%d: msg_id=%s len=%d first=%r",
             idx, len(chunks), getattr(msg, "id", None),

@@ -239,16 +239,22 @@ async def handle_ocr_command(
         return
 
     MAX_LEN = 1900
+    _HEAD = "🔍 Extracted text:"
     if len(reply) <= MAX_LEN:
-        await interaction.followup.send(f"🔍 Extracted text:\n\n{reply}")
+        await interaction.followup.send(f"{_HEAD}\n\n{reply}")
     else:
-        # Paragraph-aware split (avoids mid-word hard cuts).
+        # Paragraph-aware split (avoids mid-word hard cuts), with the header
+        # COUNTED against the chunk budget.  The old call passed "" as the
+        # header and then prefixed "🔍 OCR (part i/n)" on top: a 1989-char chunk
+        # left the splitter fine and became a 2007-char message, which Discord
+        # rejects — so the first page of a long OCR came back missing (audit
+        # 2026-11-30).  _split_long_message puts the header INSIDE every chunk
+        # and reserves room for it; the part counter then adds ≤ 8 on top of
+        # the 1990 budget.
         from utils.response_splitter import _split_long_message
-        chunks = _split_long_message(reply, "")
+        chunks = _split_long_message(reply, _HEAD)
         for i, chunk in enumerate(chunks, start=1):
-            await interaction.followup.send(
-                f"🔍 OCR (part {i}/{len(chunks)})\n\n{chunk}"
-            )
+            await interaction.followup.send(f"[{i}/{len(chunks)}] {chunk}")
 
 
 # ── Summarize ────────────────────────────────────────────────────────────

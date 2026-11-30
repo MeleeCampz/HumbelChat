@@ -943,6 +943,58 @@ async def on_ready() -> None:
         spawn_tracked_task(index_current_session(), name="session-reindex")
 
 
+#: Discord error codes that mean "this interaction can never be answered any
+# more", as opposed to "this particular send was refused": 10015 Unknown
+# Webhook (the dispatch was >3 s late during startup, so no webhook was ever
+# handed out) and 50027 Invalid Webhook Token (the follow-up token expired —
+# Discord invalidates it 15 minutes after the interaction is CREATED, not 15
+# minutes after the last send, which is what a slow command runs into).
+_WEBHOOK_DEAD_CODES = {10015, 50027}
+
+
+def _webhook_is_dead(exc: discord.HTTPException) -> bool:
+    """Can this interaction still be answered at all?
+
+    ``True`` for the shapes that mean the interaction's webhook is gone or
+    expired: :class:`discord.NotFound` (10015) and 401 / 50027.  ``False`` for
+    a 403 (the bot may not post in this channel — a channel message would fail
+    for the same reason) or a 429 (rate limited — the webhook is fine), so the
+    fallback never buys a second failure log line.
+    """
+    if isinstance(exc, discord.NotFound):
+        return True
+    if getattr(exc, "code", None) in _WEBHOOK_DEAD_CODES:
+        return True
+    return getattr(exc, "status", None) in (401, 404)
+
+
+async def _post_error_to_channel(interaction: discord.Interaction, user_msg: str) -> None:
+    """Last-resort delivery: an ordinary channel message, which has no
+    interaction-token window at all.
+
+    Ephemeral is not possible on this path, so the command and the invoking
+    user are named in the text — in a shared channel a bare "⚠️ That command
+    failed." says nothing about who or what it is about.  Resolution mirrors
+    :mod:`bot_core.channel_delivery`: cached channel object first, REST lookup
+    second (a channel missing from the local cache is still postable).
+    """
+    text = user_msg
+    cmd = getattr(interaction, "command", None)
+    name = getattr(cmd, "name", None)
+    if isinstance(name, str) and name:
+        text += f" (`/{name}`)"
+    user = getattr(interaction, "user", None)
+    display = getattr(user, "display_name", None)
+    if isinstance(display, str) and display:
+        text += f" — for {display}"
+
+    # Same delivery path as /end_session's recap: cached channel object, then the
+    # REST fallback, forum parents named rather than crashed on, and never raises
+    # (this handler is the last resort — a raise here would swallow the report).
+    from bot_core.channel_delivery import post_outside_interaction
+    await post_outside_interaction(interaction, text, label="on_app_command_error")
+
+
 @bot.tree.error
 async def on_app_command_error(
     interaction: discord.Interaction,
@@ -956,7 +1008,10 @@ async def on_app_command_error(
     failure (``_from_interaction`` catches it, wrapping non-``AppCommandError``
     exceptions into ``CommandInvokeError``) — see ``discord.app_commands.tree``.
     We log the full traceback and send a short, friendly *ephemeral* follow-up
-    so only the invoking user sees it.
+    so only the invoking user sees it — or, when that interaction can no longer
+    be answered at all (its webhook is unknown or its token expired), the same
+    message as an ordinary channel post: see :func:`_webhook_is_dead` and
+    :func:`_post_error_to_channel`.
     """
     cmd = getattr(interaction, "command", None)
     log.error(
@@ -982,31 +1037,29 @@ async def on_app_command_error(
 
     # Best-effort: this handler may run after the interaction already responded
     # (deferred → followed up) or not.  Try the primary response first, then a
-    # follow-up, then a plain channel message when the interaction webhook itself
-    # is gone (e.g. dispatch was >3 s late during startup — error 10015 Unknown
-    # Webhook), so the user still sees *something*.
+    # follow-up, then a plain channel message when the interaction webhook can
+    # no longer answer at all, so the user still sees *something*.
     try:
         if not interaction.response.is_done():
             await interaction.response.send_message(user_msg, ephemeral=True)
             return
     except Exception:
         pass
-    webhook_gone = False
+    webhook_dead = False
     try:
         await interaction.followup.send(user_msg, ephemeral=True)
-    except discord.NotFound:
-        webhook_gone = True
-        log.warning("on_app_command_error: follow-up webhook unavailable; falling back to channel")
+    except discord.HTTPException as e:
+        if not _webhook_is_dead(e):
+            log.warning("on_app_command_error: follow-up send failed: %s", e)
+            return
+        webhook_dead = True
+        log.warning("on_app_command_error: interaction webhook can no longer answer (code %s); falling back to a channel message",
+                    getattr(e, "code", None))
     except Exception as e:  # pragma: no cover - purely defensive
         log.warning("on_app_command_error: follow-up send failed: %s", e)
         return
-    if webhook_gone:
-        try:
-            channel = getattr(interaction, "channel", None)
-            if channel is not None:
-                await channel.send(user_msg)
-        except Exception as e:  # pragma: no cover - purely defensive
-            log.warning("on_app_command_error: channel fallback failed: %s", e)
+    if webhook_dead:
+        await _post_error_to_channel(interaction, user_msg)
 
 
 @bot.event

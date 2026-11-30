@@ -491,3 +491,108 @@ class TestRemindCommandPermissionGuard:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestPostOutsideInteraction:
+    """Audit 2026-11-30 (#L10 class): every long-running command's ANSWER used
+    to be posted through the interaction webhook, which dies 15 minutes after
+    the INTERACTION (discord.Interaction.is_expired) — /end_session lost a
+    21-minute recap, /reindex_kb a finished report, /image a finished PNG.
+    post_outside_interaction is the shared replacement: an ordinary channel
+    message, cache object first, then the REST delivery path, never raising."""
+
+    def _ix(self, channel):
+        ix = MagicMock()
+        ix.channel = channel
+        ix.channel_id = 55
+        ix.followup.send = AsyncMock()
+        return ix
+
+    @pytest.mark.asyncio
+    async def test_cached_channel_object_is_used_first(self):
+        from bot_core.channel_delivery import post_outside_interaction
+        chan = MagicMock()
+        chan.id = 55
+        chan.send = AsyncMock()
+        ix = self._ix(chan)
+
+        assert await post_outside_interaction(ix, "the recap", label="t") is True
+        chan.send.assert_awaited_once_with("the recap")
+        # the whole point: the answer no longer travels on the interaction token
+        ix.followup.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_file_travels_with_the_message(self):
+        """/image's PNG must be able to leave by the same path (the reason
+        send_to_channel gained a file= parameter)."""
+        from bot_core.channel_delivery import post_outside_interaction
+        chan = MagicMock()
+        chan.id = 55
+        chan.send = AsyncMock()
+        ix = self._ix(chan)
+        f = MagicMock(name="png")
+
+        assert await post_outside_interaction(ix, "🎨 prompt", label="/image", file=f) is True
+        chan.send.assert_awaited_once_with("🎨 prompt", file=f)
+
+    @pytest.mark.asyncio
+    async def test_rest_path_used_when_the_cached_send_fails(self, monkeypatch):
+        from bot_core.channel_delivery import post_outside_interaction
+        chan = MagicMock()
+        chan.id = 55
+        chan.send = AsyncMock(side_effect=discord.NotFound(
+            MagicMock(status=404, reason="Not Found"), {"code": 10003}))
+        ix = self._ix(chan)
+        rest = AsyncMock()
+        monkeypatch.setattr("bot_core.channel_delivery.send_to_channel", rest)
+
+        assert await post_outside_interaction(ix, "the recap", label="t") is True
+        rest.assert_awaited_once()
+        assert rest.await_args.args[1] == 55
+        assert rest.await_args.args[2] == "the recap"
+
+    @pytest.mark.asyncio
+    async def test_a_bare_object_stub_still_reaches_the_rest_path(self, monkeypatch):
+        """The cache knows the id but not the channel type: that is NOT a reason
+        to give up before asking Discord."""
+        from bot_core.channel_delivery import post_outside_interaction
+        ix = self._ix(discord.Object(id=55))
+        rest = AsyncMock()
+        monkeypatch.setattr("bot_core.channel_delivery.send_to_channel", rest)
+        assert await post_outside_interaction(ix, "the recap", label="t") is True
+        rest.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_forum_parent_is_named_rather_than_crashed_on(self, monkeypatch):
+        """A forum/media PARENT has no send() (only its posts, which are
+        Threads, does) — and the REST path resolves the same unpostable id, so
+        say the real problem instead of producing an AttributeError."""
+        from bot_core.channel_delivery import post_outside_interaction
+
+        class ForumLike(discord.abc.GuildChannel):
+            def __init__(self):
+                pass
+
+            @property
+            def id(self):
+                return 55
+
+        ix = self._ix(ForumLike())
+        rest = AsyncMock()
+        monkeypatch.setattr("bot_core.channel_delivery.send_to_channel", rest)
+
+        assert await post_outside_interaction(ix, "the recap", label="t") is False
+        rest.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_returns_false_instead_of_losing_the_caller(self, monkeypatch):
+        """A delivery helper that itself blows up is how a finished answer gets
+        lost twice: it must report failure, not raise through the handler."""
+        from bot_core.channel_delivery import post_outside_interaction
+        chan = MagicMock()
+        chan.id = 55
+        chan.send = AsyncMock(side_effect=RuntimeError("net down"))
+        ix = self._ix(chan)
+        monkeypatch.setattr("bot_core.channel_delivery.send_to_channel",
+                            AsyncMock(side_effect=RuntimeError("REST net down")))
+        assert await post_outside_interaction(ix, "the recap", label="t") is False

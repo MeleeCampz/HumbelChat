@@ -217,11 +217,24 @@ class TestReindexKBCommand:
         assert any("Embedding 10/10 chunks" in e for e in edits)
 
     @pytest.mark.asyncio
-    async def test_reindex_kb_final_edit_failure_falls_back_to_fresh_message(self, temp_kb_dir):
-        """#70: if the final in-place edit can't carry the result (API edge),
-        a fresh follow-up message is sent and the progress placeholder deleted."""
-        ix = Interaction()
+    async def test_reindex_kb_final_edit_failure_posts_report_to_channel(self, temp_kb_dir):
+        """#70 + audit 2026-11-30: if the final in-place edit can't carry the
+        result (usually the interaction's 15-minute webhook token, which a long
+        rebuild burns through), the finished report is posted as an ORDINARY
+        channel message — not a fresh follow-up bound by the same dead token —
+        and the progress placeholder is deleted."""
+        ix = Interaction(channel_id=55)
         await ix.response.defer(ephemeral=True)
+
+        posted: list[str] = []
+
+        async def chan_send(content, **kwargs):
+            posted.append(str(content))
+
+        chan = MagicMock()
+        chan.id = 55
+        chan.send = AsyncMock(side_effect=chan_send)
+        ix.channel = chan
 
         mock_idx = MagicMock()
         mock_idx.count.return_value = 5
@@ -235,8 +248,6 @@ class TestReindexKBCommand:
         mock_store.load = AsyncMock(side_effect=slow_load)
         mock_store.shutdown = AsyncMock()
         mock_store.get_index = MagicMock(return_value=mock_idx)
-
-        sent_before = len(ix._sent)
 
         async def _run():
             from commands.kb_commands import handle_reindex_kb
@@ -261,9 +272,10 @@ class TestReindexKBCommand:
                 progress.edit = boom_edit
                 await task
 
-        # fresh message with the result + placeholder deleted
-        new_sends = ix._sent[sent_before:]
-        assert any("rebuilt" in s.lower() for s in new_sends)
+        # the result landed OUTSIDE the interaction + placeholder deleted
+        assert any("rebuilt" in s.lower() for s in posted), posted
+        assert len(ix.followup.messages) == 1, \
+            "no second follow-up: it would be bound by the same dead token"
         assert ix.followup.messages[0].deleted is True
 
 

@@ -121,6 +121,7 @@ async def send_to_channel(
     bot: discord.Client | None,
     channel_id: int,
     content: str,
+    file: discord.File | None = None,
 ) -> discord.abc.Messageable:
     """Send ``content`` to ``channel_id`` with a REST fallback.
 
@@ -131,13 +132,20 @@ async def send_to_channel(
       3. raise :class:`ChannelNotDeliverableError` when the channel is not
          found at all or sending fails (403 Forbidden / no permissions).
 
+    ``file`` (``/image``'s PNG, a notes dump) is passed straight to
+    :meth:`discord.abc.Messageable.send`, so an attachment can travel on the
+    same REST-fallback path as plain text.
+
     Raises on failure — callers are expected to log loudly and keep their
     item queued rather than silently dropping it.  Returns the channel
     object that was used for the send.
     """
     chan, via = await resolve_channel(bot, channel_id)
     try:
-        await chan.send(content)
+        if file is None:
+            await chan.send(content)
+        else:
+            await chan.send(content, file=file)
     except discord.Forbidden:
         guild = getattr(chan, "guild", None)
         gname = getattr(guild, "name", "?") if guild is not None else "DM"
@@ -204,6 +212,80 @@ async def resolve_channel(
             "no bot instance or channel available to deliver the message",
         )
     return cast(discord.abc.Messageable, chan), via
+
+
+async def post_outside_interaction(
+    interaction: discord.Interaction,
+    text: str,
+    *,
+    label: str = "",
+    file: discord.File | None = None,
+) -> bool:
+    """Post *text* as an ordinary channel message — no interaction window.
+
+    ``interaction.followup.send`` is only valid while the interaction's webhook
+    token lives: 15 minutes from the INTERACTION, not from the last send
+    (``discord.Interaction.expires_at`` / ``is_expired()``).  A plain channel
+    message is not bound by that at all.  This is the delivery path for any
+    answer produced by a long-running command — measured on the live backend
+    2026-11-24 (SESSION_12): ``/end_session``'s recap took 4 m 53 s and the log
+    merge another 15 m 26 s, so the follow-up fired 21 minutes after the defer
+    and Discord answered ``401 Unauthorized (error code: 50027): Invalid Webhook
+    Token``; the same wall ends ``/reindex_kb``'s progress message on a big KB
+    and loses a finished ``/image`` PNG.
+
+    Cache-resident channel object first (no network), then the REST delivery
+    path of :func:`send_to_channel` for channels missing from the local cache.
+
+    NEVER raises and returns False when nothing worked: a delivery helper that
+    itself blows up is how a finished answer gets lost twice.  Callers log and
+    keep their own fallback (a stored recap, a file on disk).
+    """
+    tag = label or "channel delivery"
+    channel = getattr(interaction, "channel", None)
+    channel_id = getattr(interaction, "channel_id", None)
+
+    if channel is not None:
+        send = getattr(channel, "send", None)
+        if callable(send):
+            try:
+                if file is None:
+                    await send(text)
+                else:
+                    await send(text, file=file)
+                log.info("%s: posted outside the interaction window (channel %s)",
+                         tag, getattr(channel, "id", channel_id))
+                return True
+            except Exception as e:
+                log.warning("%s: channel.send failed (%s) — retrying via the REST delivery path",
+                            tag, e)
+        elif isinstance(channel, discord.abc.GuildChannel):
+            # A forum / media PARENT is a real guild channel that cannot hold
+            # messages — discord.py gives ForumChannel no send(), only its
+            # posts (Threads) do.  The REST path resolves the very same id to
+            # the same unpostable object, so name the real problem instead of
+            # letting an AttributeError read as a network fault.
+            log.error("%s: channel %s is a %s, which cannot hold messages — run the command "
+                      "inside the channel (or the forum post) so the answer has somewhere to land",
+                      tag, channel_id, type(channel).__name__)
+            return False
+        # else: a bare discord.Object stub (the cache knows the id but not the
+        # channel type) — the REST lookup can still resolve a real channel, so
+        # fall through to it rather than giving up on a stub.
+
+    if channel_id is None:
+        log.error("%s: no channel to post to — the answer stays where its own fallback put it", tag)
+        return False
+
+    from bot_core.channel_delivery import send_to_channel  # module-local name, patchable in tests
+    try:
+        await send_to_channel(get_bot(), int(channel_id), text, file=file)
+        return True
+    except ChannelNotDeliverableError as e:
+        log.error("%s: could not deliver to channel %s — %s", tag, channel_id, e.reason)
+    except Exception as e:
+        log.error("%s: could not deliver to channel %s (%s)", tag, channel_id, e)
+    return False
 
 
 async def can_post_in_channel(interaction: discord.Interaction) -> bool:

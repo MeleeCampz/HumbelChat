@@ -257,6 +257,242 @@ class TestEndSessionCommand:
             await handle_end_session(ix, name="Renamed")
         assert S.get_last_session()["name"] == "Renamed"
 
+    @pytest.mark.asyncio
+    async def test_end_claims_interaction_before_the_ai_calls(self, ix):
+        """The status follow-up must go out BEFORE the recap/merge calls start.
+
+        A deferred interaction's webhook token lives 15 minutes from the
+        INTERACTION, not from the last send; the AI calls used to sit between
+        the defer and the only reply (recap 4 m 53 s + merge 15 m 26 s live on
+        2026-11-24), so that reply hit 401 50027 Invalid Webhook Token 21 min
+        after the defer and the user saw nothing.
+        """
+        from commands.session_commands import handle_end_session
+        S.start_session(name="SlowMerge")
+        S.add_note("the long session", author="Alice")
+        sent_at_ai_time: list[list[str]] = []
+
+        async def fake_recap(*_a, **_kw):
+            sent_at_ai_time.append(list(ix._sent))   # what the user can see already
+            return "What happened: the long session."
+
+        async def fake_merge(*_a, **_kw):
+            sent_at_ai_time.append(list(ix._sent))
+            return None
+
+        with patch("commands.session_commands._generate_recap", side_effect=fake_recap), \
+             patch("commands.session_commands._generate_merged_log", side_effect=fake_merge):
+            await handle_end_session(ix)
+
+        assert len(sent_at_ai_time) == 2
+        for already_sent in sent_at_ai_time:
+            assert any("ending the session" in m for m in already_sent), \
+                "the interaction must be answered while its token is still fresh"
+        # …and the recap itself arrives afterwards.
+        assert any("Session ended" in m and "What happened" in m for m in ix._sent)
+
+    @pytest.mark.asyncio
+    async def test_end_recap_posted_as_channel_message_when_followup_token_is_dead(self, ix):
+        """A dead interaction webhook (401 / 50027) must not lose the recap."""
+        from types import SimpleNamespace
+        import discord
+        from commands.session_commands import handle_end_session
+        S.start_session(name="ExpiredToken")
+        S.add_note("note", author="Bob")
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+        p1, p2 = _mock_ai(content="Shipped the thing.")
+        with p1, p2:
+            await handle_end_session(ix)   # must not raise
+        ix.channel.send.assert_awaited_once()
+        posted = ix.channel.send.await_args.args[0]
+        assert "Session ended" in posted and "Shipped the thing." in posted
+        assert S.get_last_session()["overview"] == "Shipped the thing."
+        # Undelivered recaps stay recoverable: the next /start_session posts it.
+        assert S._state["last_ended"]["overview_delivered"] is False
+
+    @pytest.mark.asyncio
+    async def test_end_highlights_spawn_even_when_the_reply_cannot_be_posted(self, ix):
+        """A refused reply used to cancel the #69 highlight task (SESSION_12).
+
+        Both delivery paths fail here — the follow-up exactly as Discord refused
+        it on 2026-11-24 (401 / 50027) and the channel post — because the old
+        handler spawned the painting AFTER its only send, so the exception took
+        the art with it.
+        """
+        from types import SimpleNamespace
+        import discord
+        from commands.session_commands import handle_end_session
+        S.start_session(name="ArtMustSurvive")
+        S.add_note("a scene worth painting", author="Alice")
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+        ix.channel.send = AsyncMock(side_effect=RuntimeError("channel down"))
+        spawn = MagicMock()
+        images = MagicMock()
+        images.will_generate.return_value = True
+        images.generate_session_highlights = MagicMock(return_value=object())
+        p1, p2 = _mock_ai(content="ok")
+        with p1, p2, \
+             patch("commands.session_commands.spawn_tracked_task", spawn), \
+             patch("bot_core.session_images.will_generate", images.will_generate), \
+             patch("bot_core.session_images.generate_session_highlights", images.generate_session_highlights), \
+             patch("commands.session_commands._get_bot", return_value=None):
+            await handle_end_session(ix)
+        assert spawn.call_count == 1
+        assert S.get_last_session() is not None
+
+    @pytest.mark.asyncio
+    async def test_end_survives_the_interaction_token_window(self, ix):
+        """Whole-handler simulation of the 2026-11-24 incident with a clock.
+
+        The fake follow-up enforces discord.py's own rule
+        (``Interaction.expires_at = created_at + 15 minutes``) and the fake AI
+        calls advance the clock by the measured durations (recap 4 m 53 s, log
+        merge 15 m 26 s), so the recap is produced 20+ minutes stale — exactly
+        the state that used to end in 401 / 50027 with the user seeing nothing.
+        """
+        from types import SimpleNamespace
+        import discord
+        from commands.session_commands import handle_end_session
+        S.start_session(name="Marathon")
+        S.add_note("a long night", author="Alice")
+
+        elapsed = {"s": 0.0}          # simulated seconds since the interaction
+        followups: list[tuple[float, str]] = []
+
+        async def followup(content, **_kw):
+            followups.append((elapsed["s"], str(content)))
+            if elapsed["s"] > 900:     # 15 minutes: the token is dead
+                raise discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                            {"code": 50027, "message": "Invalid Webhook Token"})
+            ix._sent.append(str(content))
+
+        ix.followup.send = followup
+
+        async def fake_recap(*_a, **_kw):
+            elapsed["s"] += 293        # recap call, measured
+            return "**Was passiert:** die lange Nacht."
+
+        async def fake_merge(*_a, **_kw):
+            elapsed["s"] += 926        # log merge, measured
+            return None
+
+        with patch("commands.session_commands._generate_recap", side_effect=fake_recap), \
+             patch("commands.session_commands._generate_merged_log", side_effect=fake_merge):
+            await handle_end_session(ix)
+
+        assert followups, "the interaction must be answered at all"
+        assert followups[0][0] == 0.0, "…and it must be answered while the token is fresh"
+        assert all(elapsed_s <= 900 for elapsed_s, _ in followups), \
+            "no follow-up may be attempted after the interaction expired"
+        ix.channel.send.assert_awaited_once()
+        posted = ix.channel.send.await_args.args[0]
+        assert "Session ended" in posted and "die lange Nacht" in posted
+
+    @pytest.mark.asyncio
+    async def test_end_never_echoes_the_raw_name_option(self, ix):
+        """The status line shows the STORED (sanitized) name, never the raw
+        slash-command option: the bot sets no global allowed_mentions, so an
+        echoed ``@everyone`` / ``<@id>`` from a command option would ping."""
+        from commands.session_commands import handle_end_session
+        S.start_session(name="RealName")
+        S.add_note("note", author="Bob")
+        p1, p2 = _mock_ai(content="recap")
+        with p1, p2:
+            await handle_end_session(ix, name="@everyone <@123> rename")
+        status = ix._sent[0]
+        assert "@everyone" not in status and "<@" not in status
+        assert "RealName" in status
+        posted = ix.channel.send.await_args.args[0]
+        assert "@everyone" not in posted and "<@" not in posted
+        # …and the rename itself went through the store's sanitizer.
+        assert "@" not in S.get_last_session()["name"]
+
+    @pytest.mark.asyncio
+    async def test_end_in_a_non_messageable_channel_is_reported_not_crashed(self, ix):
+        """A forum / media parent has no send() in discord.py (only its posts,
+        which are Threads). No crash, no pointless REST retry, and the recap
+        stays deliverable at the next /start_session.
+
+        The follow-up is dead as well, which is the combination that used to
+        raise out of the handler and lose the recap entirely.
+        """
+        from types import SimpleNamespace
+        import discord
+        from commands.session_commands import handle_end_session
+        S.start_session(name="ForumPost")
+        S.add_note("note", author="Bob")
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"),
+                                              {"code": 50027, "message": "Invalid Webhook Token"}))
+
+        forum = discord.ForumChannel.__new__(discord.ForumChannel)   # has no send()
+        forum.id = 55
+        ix.channel = forum
+        ix.channel_id = 55
+        sent = AsyncMock()
+        p1, p2 = _mock_ai(content="recap text")
+        with p1, p2, patch("bot_core.channel_delivery.send_to_channel", sent):
+            await handle_end_session(ix)   # must not raise
+        sent.assert_not_awaited()
+        ended = S.get_last_session()
+        assert ended["overview"] == "recap text"
+        assert ended["overview_delivered"] is False   # still pending for the next start
+        assert S._pending_manual_overview() is not None
+
+    @pytest.mark.asyncio
+    async def test_end_channel_stub_still_takes_the_rest_path(self, ix):
+        """A bare discord.Object in the channel cache has no send() either, but
+        it is NOT a guild channel — the REST lookup can still resolve it, so the
+        non-messageable shortcut must not swallow it."""
+        import discord
+        from commands.session_commands import handle_end_session
+        S.start_session(name="StubChannel")
+        S.add_note("note", author="Bob")
+        ix.channel = discord.Object(id=55)
+        ix.channel_id = 55
+        sent = AsyncMock()
+        p1, p2 = _mock_ai(content="recap text")
+        with p1, p2, patch("bot_core.channel_delivery.send_to_channel", sent):
+            await handle_end_session(ix)
+        sent.assert_awaited_once()
+        assert sent.await_args.args[1] == 55
+        assert "recap text" in sent.await_args.args[2]
+
+    def test_end_reply_text_clips_an_absurd_stored_name(self):
+        """The budget leaves room for a MAX_NAME_LEN name; a store edited by hand
+        must still never hand Discord a body over its cap (a 400 is invisible to
+        the user, which is the failure class this whole path exists to end)."""
+        from commands.session_commands import _end_reply_text, _DISCORD_MESSAGE_LIMIT
+        ended = {"name": "n" * 3000, "file": "/kb/SESSION_01/notes.md"}
+        text = _end_reply_text(ended, "r" * 5000, "merged log", True)
+        assert len(text) <= _DISCORD_MESSAGE_LIMIT
+        assert text.endswith("…")
+
+    @pytest.mark.asyncio
+    async def test_end_reply_is_built_to_fit_one_discord_message(self, ix):
+        """A long recap must be cut to what is LEFT after the wrapper lines,
+        not truncated at a fixed 1800 and then have lines appended on top."""
+        from commands.session_commands import handle_end_session, _DISCORD_MESSAGE_LIMIT
+        S.start_session(name="LongRecap")
+        S.add_note("note", author="Bob")
+        long_recap = ("Long recap sentence that keeps going. " * 90).strip()
+        async def fake_recap(*_a, **_kw):
+            return long_recap
+        async def fake_merge(*_a, **_kw):
+            return "x" * 500
+        with patch("commands.session_commands._generate_recap", side_effect=fake_recap), \
+             patch("commands.session_commands._generate_merged_log", side_effect=fake_merge):
+            await handle_end_session(ix)
+        posted = ix.channel.send.await_args.args[0]
+        assert len(posted) <= _DISCORD_MESSAGE_LIMIT
+        assert "(truncated — full overview in the session file)" in posted
+        # The stored recap is untouched — only the POST is cut.
+        assert S.get_last_session()["overview"] == long_recap
+
 
 class TestRemindNextSessionCommand:
 
