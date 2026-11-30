@@ -1,0 +1,152 @@
+{
+  "generated_from": "refactor/message-delivery @ 49b648a (sweep trunk refactor/quality-sweep cut here)",
+  "metric": "statement coverage; branch coverage is not enabled in [tool.coverage.run]",
+  "notes": [
+    "main.py is NOT in [tool.coverage.run] source; its 72.0% was measured with --cov=main. P10/P12 decision: add `main` to the source list so the floor is enforceable by the normal run."
+  ],
+  "packages": {
+    "P10_main_lifecycle": {
+      "files": {
+        "bot_core/command_sync.py": 85.7,
+        "bot_core/health.py": 75.0,
+        "main.py": 72.0
+      },
+      "floor_pct": 73.4,
+      "missing": 177,
+      "stmts": 665
+    },
+    "P11_image_pipeline": {
+      "files": {
+        "bot_core/image_prompt.py": 93.5,
+        "bot_core/images.py": 86.7,
+        "bot_core/prompt_profile.py": 91.2,
+        "commands/generate_image_command.py": 89.9
+      },
+      "floor_pct": 90.7,
+      "missing": 175,
+      "stmts": 1884
+    },
+    "P1_utils": {
+      "files": {
+        "utils/__init__.py": 100.0,
+        "utils/background_tasks.py": 100.0,
+        "utils/channel_queue.py": 100.0,
+        "utils/embed_formatter.py": 88.8,
+        "utils/kb_utils.py": 78.3,
+        "utils/response_splitter.py": 96.0,
+        "utils/timefmt.py": 100.0,
+        "utils/typing_loop.py": 95.2,
+        "utils/url_fetch.py": 81.5
+      },
+      "floor_pct": 89.3,
+      "missing": 94,
+      "stmts": 880
+    },
+    "P2_config": {
+      "files": {
+        "config/__init__.py": 100.0,
+        "config/characters.py": 81.5,
+        "config/settings.py": 97.4
+      },
+      "floor_pct": 92.8,
+      "missing": 20,
+      "stmts": 278
+    },
+    "P3_delivery": {
+      "files": {
+        "bot_core/channel_delivery.py": 93.2,
+        "bot_core/history.py": 84.5,
+        "bot_core/perms_report.py": 89.4,
+        "bot_core/reminders.py": 89.2
+      },
+      "floor_pct": 89.2,
+      "missing": 63,
+      "stmts": 584
+    },
+    "P4_ai": {
+      "files": {
+        "bot_core/agent_loop.py": 94.3,
+        "bot_core/ai_client.py": 86.5,
+        "bot_core/ai_runs.py": 73.1,
+        "bot_core/errors.py": 93.7
+      },
+      "floor_pct": 88.8,
+      "missing": 108,
+      "stmts": 961
+    },
+    "P5_sessions": {
+      "files": {
+        "bot_core/session_images.py": 90.1,
+        "bot_core/sessions.py": 85.7,
+        "bot_core/turn_logger.py": 82.1,
+        "bot_core/vault_sync.py": 86.6,
+        "commands/session_commands.py": 85.6
+      },
+      "floor_pct": 86.1,
+      "missing": 226,
+      "stmts": 1630
+    },
+    "P6_kb_index": {
+      "files": {
+        "kb/__init__.py": 100.0,
+        "kb/chunker.py": 85.6,
+        "kb/contextual_gen.py": 79.4,
+        "kb/embedder.py": 78.8,
+        "kb/index.py": 87.1,
+        "kb/lexical.py": 93.5,
+        "kb/reader.py": 82.9,
+        "kb/storage.py": 89.9,
+        "kb/vector_db.py": 72.8
+      },
+      "floor_pct": 83.9,
+      "missing": 339,
+      "stmts": 2104
+    },
+    "P7_kb_retrieval": {
+      "files": {
+        "kb/query_rewriter.py": 89.9,
+        "kb/reranker.py": 78.0,
+        "kb/retrievers.py": 78.9,
+        "kb/tools.py": 91.2
+      },
+      "floor_pct": 84.4,
+      "missing": 177,
+      "stmts": 1134
+    },
+    "P8_items_rolls": {
+      "files": {
+        "bot_core/item_search.py": 96.8,
+        "bot_core/item_state.py": 93.5,
+        "bot_core/item_tables.py": 97.3,
+        "bot_core/roll_buttons.py": 89.3,
+        "commands/item_commands.py": 79.9,
+        "commands/roll_items_command.py": 88.6
+      },
+      "floor_pct": 89.8,
+      "missing": 93,
+      "stmts": 910
+    },
+    "P9_commands": {
+      "files": {
+        "commands/__init__.py": 100.0,
+        "commands/ai_command.py": 81.8,
+        "commands/ai_stop_command.py": 0.0,
+        "commands/character_commands.py": 82.5,
+        "commands/clear_history_command.py": 100.0,
+        "commands/help_command.py": 93.2,
+        "commands/perms_command.py": 65.9,
+        "commands/sync_command.py": 55.6,
+        "commands/utility_commands.py": 89.1
+      },
+      "floor_pct": 81.5,
+      "missing": 115,
+      "stmts": 622
+    }
+  },
+  "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
+  "swept_total": {
+    "missing": 1587,
+    "pct": 86.4,
+    "stmts": 11652
+  }
+}
