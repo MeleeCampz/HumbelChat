@@ -124,12 +124,18 @@ async def _ensure_image_loaded() -> None:
                              attempt, fresh.get("resident_mib"))
                     return
             last_err = f"attempt {attempt}: not ready within {IMAGE_LOAD_TIMEOUT_S:.0f}s"
-        # Not ready in time — clear whatever stuck state Studio holds and retry.
-        log.warning("image load %s — unloading stuck state and retrying", last_err)
-        try:
-            await _studio(client, "POST", "/api/inference/images/unload")
-        except Exception as ue:  # noqa: BLE001 — best-effort state clear
-            log.warning("stuck-state unload failed (retrying anyway): %s", ue)
+            # Not ready in time — clear whatever stuck state Studio holds and retry.
+            # INSIDE the `async with`, deliberately: httpx refuses every request on
+            # a closed client (RuntimeError: "Cannot send a request, as the client
+            # has been closed"), so issuing the unload after the block meant the
+            # stuck-state clear documented above never reached Studio — it only
+            # ever produced the 'stuck-state unload failed (retrying anyway)' log
+            # line, and the retry re-entered the same stuck slot.
+            log.warning("image load %s — unloading stuck state and retrying", last_err)
+            try:
+                await _studio(client, "POST", "/api/inference/images/unload")
+            except Exception as ue:  # noqa: BLE001 — best-effort state clear
+                log.warning("stuck-state unload failed (retrying anyway): %s", ue)
         await asyncio.sleep(15)
     raise ImageGenError(f"image model did not load ({last_err})")
 # ── GPU mode switching (rag ⇄ image on the 4070) ──────────────────────

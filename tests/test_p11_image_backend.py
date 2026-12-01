@@ -1,0 +1,194 @@
+"""P11 — the 4070 plumbing (bot_core/image_backend.py).
+
+Every test drives the REAL functions against a fake Studio + fake gpu-switch
+helper: no GPU, no Studio, no network, no Docker. The prompt pipeline is not
+tested here (tests/test_images.py owns it), and nothing in this file touches a
+prompt shape, a budget, a finding code or a switch window.
+
+The fake client models the one httpx behaviour the module has to live with:
+a closed AsyncClient REFUSES every request (RuntimeError: "Cannot send a
+request, as the client has been closed.") — verified against httpx 0.28.1.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+import httpx
+import pytest
+
+import bot_core.image_backend as B
+import kb.retrievers as R
+
+_PNG = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+_REQ = httpx.Request("POST", "http://studio.test/v1/images/generations")
+
+
+class Resp:
+    def __init__(self, status: int, payload: Any, text: str | None = None):
+        self.status_code = status
+        self._payload = payload
+        self.text = json.dumps(payload) if text is None else text
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+class FakeServer:
+    """Studio's management API + the gpu-switch helper, behind one fake client."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str]] = []
+        self.open_clients = 0
+        # scenario knobs
+        self.loaded = False
+        self.load_status = 409
+        self.load_error = "A diffusion load is already in progress"
+        self.mode = "image"
+        self.mode_reply: dict[str, Any] = {"ok": True, "mode": "image",
+                                           "detail": "ok"}
+        self.mode_status = 200
+        self.raw_body: str | None = None      # set => every reply is this non-JSON body
+        self.helper_down = False
+
+    def paths(self, needle: str) -> list[str]:
+        return [p for m, p in self.requests if needle in p]
+
+    def count(self, needle: str) -> int:
+        return len(self.paths(needle))
+
+    # ── the httpx contract ─────────────────────────────────────────────
+    def reply(self, method: str, url: str) -> Resp:
+        path = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+        self.requests.append((method, path))
+        if self.raw_body is not None:
+            return Resp(200, None, self.raw_body)
+        if self.helper_down:
+            raise httpx.ConnectError("connection refused")
+        if path == "status":
+            return Resp(200, {"loaded": self.loaded, "resident_mib": 12456})
+        if path == "load":
+            if self.load_status >= 400:
+                return Resp(self.load_status, {"error": self.load_error}, self.load_error)
+            return Resp(200, {"ok": True})
+        if path == "unload":
+            return Resp(200, {"ok": True})
+        if path == "mode" and method == "GET":
+            return Resp(200, {"mode": self.mode, "docker_ok": True})
+        if path == "mode":
+            return Resp(self.mode_status, self.mode_reply)
+        return Resp(404, {"error": f"unknown path {path}"})
+
+
+class FakeClient:
+    def __init__(self, server: FakeServer, **kw: Any) -> None:
+        self.server = server
+
+    async def __aenter__(self) -> "FakeClient":
+        self.server.open_clients += 1
+        return self
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        self.server.open_clients -= 1
+        return False
+
+    async def request(self, method: str, url: str, **kw: Any) -> Resp:
+        if self.server.open_clients <= 0:
+            # httpx 0.28.1, verified live in this sandbox.
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        return self.server.reply(method, url)
+
+
+class FakeTime:
+    def __init__(self, clock: list[float]) -> None:
+        self._clock = clock
+
+    def monotonic(self) -> float:
+        return self._clock[0]
+
+
+@pytest.fixture()
+def card(monkeypatch) -> dict[str, Any]:
+    """The real plumbing functions against a fake card."""
+    server = FakeServer()
+    clock = [1000.0]
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(n: float = 0) -> None:
+        sleeps.append(n)
+        clock[0] += n
+        await real_sleep(0)
+
+    monkeypatch.setattr(B.httpx, "AsyncClient", lambda **kw: FakeClient(server, **kw))
+    monkeypatch.setattr(B.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(B, "time", FakeTime(clock))
+    monkeypatch.setattr(B, "IMAGE_LOAD_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(B, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+    monkeypatch.setattr(B, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
+    # module state is card-global: every test starts from a clean window
+    B._gen_lock = type(B._gen_lock)()
+    B._bot_switched = False
+    B._mode_switched_at = 0.0
+    B._last_bot_switch_at = 0.0
+    B._hold_started_at = 0.0
+    B._background_tasks.clear()
+    yield {"server": server, "sleeps": sleeps}
+    B._background_tasks.clear()
+
+
+@pytest.fixture()
+def logs():
+    """Records straight off the module logger — main.py turns 'bot' propagation
+    off, so caplog is not dependable for a bot.* logger in a full run."""
+    recs: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            recs.append(record)
+
+    handler = _Capture()
+    previous = B.log.level
+    B.log.addHandler(handler)
+    B.log.setLevel(logging.DEBUG)
+    yield recs
+    B.log.removeHandler(handler)
+    B.log.setLevel(previous)
+
+
+@pytest.fixture()
+def modes(monkeypatch) -> list[str]:
+    """What kb.retrievers is told about the card after each switch."""
+    seen: list[str] = []
+    monkeypatch.setattr(R, "set_gpu_mode", lambda mode: seen.append(mode))
+    return seen
+
+
+# ── §A the stuck-state clear never reaches Studio ────────────────────────
+# _ensure_image_loaded documents its own recovery: "stalled attempt → unload to
+# clear the stuck state and retry once". The unload was issued on the client the
+# `async with` had just closed, so it raised before touching the network.
+class TestStuckStateClear:
+    async def test_a_stalled_load_actually_unloads_on_the_backend(self, card, logs):
+        card["server"].loaded = False          # never becomes ready
+        card["server"].load_status = 409       # a load is already in progress
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+        assert card["server"].count("unload") == 2, (
+            "both attempts must clear the stuck state on the backend; the unload "
+            f"requests seen: {card['server'].requests}")
+        assert not [r for r in logs if "stuck-state unload failed" in r.getMessage()], \
+            [r.getMessage() for r in logs]
+
+    async def test_the_clear_is_a_real_request_not_a_swallowed_error(self, card, logs):
+        """Pre-fix this logged 'stuck-state unload failed (retrying anyway)' every
+        time — the documented recovery existed only in the log line."""
+        card["server"].loaded = False
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+        assert card["server"].paths("unload"), "no unload ever reached the backend"
+
+
+# ── §B the retry sleep is paid after the LAST attempt too ────────────────
