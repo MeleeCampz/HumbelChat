@@ -303,6 +303,22 @@ def _cap(text: str) -> str:
     return text[:_TOOL_RESULT_CAP] + "\n…[truncated]"
 
 
+def _corpus_size(idx: object) -> int:
+    """How many chunks an index holds — duck-typed for test doubles.
+
+    ``KBVectorIndex.count()`` is the real answer; the fake indexes in the test
+    suite (and anything else that walks in) expose ``iter_chunks()`` or a plain
+    ``_docs`` list. Same duck pattern as :func:`_retrieval_chunks`.
+    """
+    count = getattr(idx, "count", None)
+    if callable(count):
+        return int(count())
+    chunks = getattr(idx, "iter_chunks", None)
+    if callable(chunks):
+        return sum(1 for _ in chunks())
+    return len(getattr(idx, "_docs", ()) or ())
+
+
 async def _tool_search_kb(query: str, scope: str | None = None) -> str:
     """Dense top-k → rerank (when available) → compact hit list."""
     from config.settings import RAG_AGENT_SEARCH_TOP_K
@@ -322,6 +338,17 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
     # Dense and lexical legs are independent — run them CONCURRENTLY (the
     # embedding call and the CPU BM25 pass overlap; saves one full leg of
     # latency per search). A lexical failure degrades to dense-only.
+    #
+    # A scope filters the CORPUS, never the head of an unscoped ranking (P7 §B).
+    # Both legs are windowed (RAG_DENSE_TOP_K, max(top_k*3, 24)) and the old code
+    # applied keep() AFTER that cut: with ~6k chunks, an in-scope chunk ranked
+    # below both windows never reached the filter and the tool answered "No hits
+    # in scope 'rules'" about content that IS indexed — the model then read the
+    # file by guessing a name. Ranking every chunk costs a full sort of ~6k rows
+    # (<10 ms) and a BM25 pass that already scores every chunk before truncating,
+    # so the scoped shape is exact and the unscoped shape keeps its windows.
+    unscoped = keep is None
+
     async def _dense_leg() -> list[tuple[str, str, float]]:
         from kb.retrievers import _dense_leg_state
         off, reason = _dense_leg_state()
@@ -331,11 +358,13 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
             log.debug("search_kb dense leg skipped (%s): lexical-only", reason)
             return []
         ranked, _q_emb = await idx.query_with_embeddings(
-            query, top_n=RAG_DENSE_TOP_K)
+            query,
+            top_n=RAG_DENSE_TOP_K if unscoped else max(RAG_DENSE_TOP_K, _corpus_size(idx)))
         return [t for t in ranked if keep(t[0])] if keep else list(ranked)
 
     def _lex_leg() -> list[tuple[str, str, float]]:
-        lex = _lexical_ranking(idx, query, max(top_k * 3, 24))
+        limit = max(top_k * 3, 24) if unscoped else _corpus_size(idx)
+        lex = _lexical_ranking(idx, query, limit)
         return [t for t in lex if keep(t[0])] if keep else list(lex)
 
     dense_res, lex_res = await asyncio.gather(

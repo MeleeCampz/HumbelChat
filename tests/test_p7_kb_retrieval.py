@@ -184,3 +184,60 @@ class TestDenseLegFailureUsesTheLiveLexicalLeg:
         assert meta["retrieval_legs"] == "keyword", meta
 
 
+# ═════════════════ §B: scoped search candidate windows ═════════════════
+
+
+class TestScopedSearchCandidates:
+    """`search_kb(scope=…)` filtered the RANKED HEAD, not the corpus.
+
+    With 100 lore chunks crowding the dense (RAG_DENSE_TOP_K) and lexical
+    windows, the one rulebook chunk never reached the filter, so the tool
+    answered "No hits in scope 'rules'" about content that is indexed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_rule_hit_survives_a_lore_heavy_corpus(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The production shape: ~6k chunks where the in-scope chunk ranks below
+        # BOTH candidate windows. Lore chunks repeat the phrase (high tf), the
+        # rule chunk is short, and half the corpus is unrelated so BM25's IDF
+        # stays positive (§H) and the ranking is the thing that cuts.
+        rows = [(f"Lore/Page{i}.md", "Body", "plate armor " * 12 + f"lore page {i}",
+                 [1.0 - i * 0.001, 0.0]) for i in range(100)]
+        rows += [(f"Lore/Other{i}.md", "Body", f"grain tariffs and ledger notes {i}",
+                  [0.1, 0.9]) for i in range(100)]
+        rows.append(("DnDRules/books/Armor.md", "Armor Class",
+                     "plate armor AC 18, stealth disadvantage", [0.5, 0.5]))
+        idx = _index(rows, query_vec=[1.0, 0.0])
+        _install_store(monkeypatch, idx)
+
+        out = await T.execute_tool("search_kb",
+                                   {"query": "plate armor", "scope": "rules"})
+        assert "No hits" not in out, out
+        assert "DnDRules/books/Armor.md" in out, (
+            "the scoped hit exists in the index but was cut by the top-k window: "
+            f"{out[:200]}")
+
+    @pytest.mark.asyncio
+    async def test_lore_scope_still_excludes_the_rulebook(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Invariant: scope filtering itself must keep working."""
+        rows = [("Lore/Beast.md", "Stat", "owlbear stats", [1.0, 0.0]),
+                ("DnDRules/books/Bestiary.md", "Owlbear", "owlbear AC 13", [0.9, 0.1])]
+        idx = _index(rows)
+        _install_store(monkeypatch, idx)
+        out = await T.execute_tool("search_kb", {"query": "owlbear", "scope": "lore"})
+        assert "Lore/Beast.md" in out and "DnDRules" not in out
+
+    @pytest.mark.asyncio
+    async def test_unknown_scope_is_a_correction_not_a_silence(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        idx = _index([("Lore/A.md", "S", "owlbear", [1.0, 0.0])])
+        _install_store(monkeypatch, idx)
+        with pytest.raises(T.ToolCallParseError):
+            await T.execute_tool("search_kb", {"query": "owlbear", "scope": "bestiary"})
+
+
