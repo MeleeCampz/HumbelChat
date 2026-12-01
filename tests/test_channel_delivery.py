@@ -644,3 +644,56 @@ class TestUnmessageableChannelNamed:
         used = await send_to_channel(self._bot_for(chan), 55, "text")
         assert used is chan
         chan.send.assert_awaited_once_with("text")
+
+
+class TestMessageParts:
+    """The delivery surface carries answers nobody typed into a box (a session
+    recap, a /reindex_kb report). It used to send the whole body as one message:
+    Discord answered 400 Invalid Form Body and the finished answer was lost as a
+    class. message_parts splits it, counting its own part counter inside the
+    limit (the same rule split_long_message applies to a header)."""
+
+    def test_short_text_stays_one_message(self):
+        from bot_core.channel_delivery import DISCORD_MSG_LIMIT, message_parts
+        assert message_parts("a recap") == ["a recap"]
+        assert message_parts("x" * DISCORD_MSG_LIMIT) == ["x" * DISCORD_MSG_LIMIT]
+
+    def test_oversized_text_is_split_inside_the_limit(self):
+        from bot_core.channel_delivery import DISCORD_MSG_LIMIT, message_parts
+        paras = [f"Paragraph {i:03d}:" + " content here." for i in range(300)]
+        text = "\n\n".join(paras)
+        assert len(text) > DISCORD_MSG_LIMIT
+        parts = message_parts(text)
+        assert len(parts) >= 2
+        for i, p in enumerate(parts, 1):
+            assert len(p) <= DISCORD_MSG_LIMIT, f"part {i} is {len(p)} chars — Discord would reject it"
+            assert p.startswith(f"[{i}/{len(parts)}] ")
+        joined = "".join(p.split("] ", 1)[1] for p in parts)
+        for para in paras:
+            assert para in joined, "the split lost part of the answer"
+
+    @pytest.mark.asyncio
+    async def test_post_outside_interaction_sends_the_parts(self):
+        from bot_core.channel_delivery import DISCORD_MSG_LIMIT, post_outside_interaction
+        ix = MagicMock()
+        ix.channel_id = 55
+        ix.channel.send = AsyncMock()
+        text = "\n\n".join(f"Paragraph {i:03d}:" + " content here." for i in range(300))
+
+        assert await post_outside_interaction(ix, text, label="/end_session") is True
+        assert ix.channel.send.await_count >= 2
+        for call in ix.channel.send.await_args_list:
+            assert len(call.args[0]) <= DISCORD_MSG_LIMIT
+
+    @pytest.mark.asyncio
+    async def test_the_file_rides_on_the_first_part_only(self):
+        from bot_core.channel_delivery import post_outside_interaction
+        ix = MagicMock()
+        ix.channel_id = 55
+        ix.channel.send = AsyncMock()
+        f = MagicMock(name="png")
+        text = "\n\n".join(f"Paragraph {i:03d}:" + " content here." for i in range(300))
+
+        assert await post_outside_interaction(ix, text, label="/image", file=f) is True
+        with_file = [c for c in ix.channel.send.await_args_list if c.kwargs.get("file") is f]
+        assert len(with_file) == 1, "an attachment must not be duplicated across parts"

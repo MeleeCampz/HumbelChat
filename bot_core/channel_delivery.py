@@ -24,6 +24,8 @@ from typing import Any, cast
 
 import discord
 
+from utils.response_splitter import DISCORD_MSG_LIMIT, split_long_message
+
 log = logging.getLogger("bot.delivery")
 
 
@@ -282,6 +284,9 @@ async def post_outside_interaction(
     Cache-resident channel object first (no network), then the REST delivery
     path of :func:`send_to_channel` for channels missing from the local cache.
 
+    Text longer than one message is sent as parts (see :func:`message_parts`);
+    ``file`` rides on the FIRST part, so an attachment is never duplicated.
+
     NEVER raises and returns False when nothing worked: a delivery helper that
     itself blows up is how a finished answer gets lost twice.  Callers log and
     keep their own fallback (a stored recap, a file on disk).
@@ -289,21 +294,37 @@ async def post_outside_interaction(
     tag = label or "channel delivery"
     channel = getattr(interaction, "channel", None)
     channel_id = getattr(interaction, "channel_id", None)
+    parts = message_parts(text)
+
+    if len(parts) > 1:
+        log.info("%s: %s chars will not fit one message — posting as %d parts",
+                 tag, len(text), len(parts))
 
     if channel is not None:
         send = getattr(channel, "send", None)
         if callable(send):
-            try:
-                if file is None:
-                    await send(text)
-                else:
-                    await send(text, file=file)
-                log.info("%s: posted outside the interaction window (channel %s)",
-                         tag, getattr(channel, "id", channel_id))
+            landed = 0
+            for i, part in enumerate(parts, start=1):
+                try:
+                    if file is None or i > 1:
+                        await send(part)
+                    else:
+                        await send(part, file=file)
+                    landed += 1
+                except Exception as e:
+                    log.warning("%s: channel.send failed on part %d/%d (%s) — retrying via the REST delivery path",
+                                tag, i, len(parts), e)
+                    break
+            else:
+                log.info("%s: posted outside the interaction window (channel %s, %d part(s))",
+                         tag, getattr(channel, "id", channel_id), landed)
                 return True
-            except Exception as e:
-                log.warning("%s: channel.send failed (%s) — retrying via the REST delivery path",
-                            tag, e)
+            if landed:
+                # Some parts are already on screen: say so, because the REST
+                # retry re-sends from part 1 and the channel will show a partial
+                # duplicate rather than a clean retry.
+                log.warning("%s: %d of %d part(s) already posted before the failure",
+                            tag, landed, len(parts))
         elif isinstance(channel, discord.abc.GuildChannel):
             # A forum / media PARENT is a real guild channel that cannot hold
             # messages — discord.py gives ForumChannel no send(), only its
@@ -323,13 +344,26 @@ async def post_outside_interaction(
         return False
 
     from bot_core.channel_delivery import send_to_channel  # module-local name, patchable in tests
-    try:
-        await send_to_channel(get_bot(), int(channel_id), text, file=file)
+    delivered = 0
+    for i, part in enumerate(parts, start=1):
+        try:
+            if file is None or i > 1:
+                await send_to_channel(get_bot(), int(channel_id), part)
+            else:
+                await send_to_channel(get_bot(), int(channel_id), part, file=file)
+            delivered += 1
+        except ChannelNotDeliverableError as e:
+            log.error("%s: could not deliver part %d/%d to channel %s — %s",
+                      tag, i, len(parts), channel_id, e.reason)
+            break
+        except Exception as e:
+            log.error("%s: could not deliver part %d/%d to channel %s (%s)",
+                      tag, i, len(parts), channel_id, e)
+            break
+    if delivered == len(parts):
         return True
-    except ChannelNotDeliverableError as e:
-        log.error("%s: could not deliver to channel %s — %s", tag, channel_id, e.reason)
-    except Exception as e:
-        log.error("%s: could not deliver to channel %s (%s)", tag, channel_id, e)
+    log.error("%s: %d of %d part(s) reached channel %s — the answer is partial",
+              tag, delivered, len(parts), channel_id)
     return False
 
 
