@@ -1156,6 +1156,27 @@ class KBIndexStore:
                 except OSError:
                     return ""
 
+            async def _chunked_sig(path: pathlib.Path) -> str:
+                """Signature in the shape *old_sig* has: cached chunk contents joined by NUL.
+
+                P6 #8: comparing cached chunks against the raw file text can only
+                ever match a file that chunked into ONE chunk. A renamed file with
+                header-split sections therefore never paired, and /sync_kb reported
+                one rename as "removed a.md" plus "added b.md" — a user reading that
+                looks for a document that was never lost. (The chunks themselves came
+                out right either way; only the report lied.)
+                """
+                try:
+                    chunks = await self._rechunk(path)
+                except Exception:  # noqa: BLE001 — reporting helper, never fatal
+                    chunks = []
+                if chunks:
+                    return "\0".join(c.content for c in chunks)
+                try:
+                    return (await self._read_file_text(path)).strip()
+                except OSError:
+                    return ""
+
             used_old: set[str] = set()
             renamed: list[tuple[str, str]] = []
             still_added: list[pathlib.Path] = []
@@ -1165,6 +1186,15 @@ class KBIndexStore:
                     (old for old in removed if old not in used_old and old_sig.get(old) == sig),
                     None,
                 )
+                if match is None and removed:
+                    # Cheap compare above only fits single-chunk files; pay the one
+                    # extra chunk pass before declaring it a fresh document.
+                    csig = await _chunked_sig(path)
+                    match = next(
+                        (old for old in removed
+                         if old not in used_old and old_sig.get(old) == csig),
+                        None,
+                    )
                 if match:
                     used_old.add(match)
                     renamed.append((match, _rel_key(self.kb_path, path)))

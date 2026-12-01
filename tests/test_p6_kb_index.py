@@ -582,3 +582,78 @@ class TestFillRetrySleeps:
         )
 
 
+# ─────────── #8 rename detection must see a multi-chunk file ───────────
+
+_MULTI_CHUNK = "\n\n".join(
+    f"## Section {i}\n" + (f"Body text for section {i}. " * 120)
+    for i in range(1, 5)
+)   # ~9.5k chars → Chunker splits it into several chunks (cap for section 1)
+
+
+class TestRenameDetection:
+
+    @pytest.mark.asyncio
+    async def test_renamed_multi_chunk_file_is_reported_as_a_rename(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "alpha.md", _MULTI_CHUNK)
+
+        store = _make_store(kb, FakeEmbedder, persist)
+        idx = await store.load()
+        sources = [d.source() for d in idx._docs]
+        assert sources.count("alpha.md") >= 2, "test fixture must produce a multi-chunk file"
+
+        (kb / "alpha.md").unlink()
+        _write(kb, "beta.md", _MULTI_CHUNK)          # same bytes, new name
+
+        idx, report = await store.sync_changes()
+        assert ("alpha.md", "beta.md") in report["renamed"], (
+            f"the rename was not paired: renamed={report['renamed']} "
+            f"removed={report['removed']} added={report['added']} — cached chunk "
+            "contents were compared against the RAW file text, which can only ever "
+            "match a single-chunk file"
+        )
+        assert "alpha.md" not in report["removed"]
+        assert "beta.md" not in report["added"]
+        assert {d.source() for d in idx._docs} == {"beta.md"}
+
+    @pytest.mark.asyncio
+    async def test_single_chunk_rename_still_pairs(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "a.md", "short document content")
+        store = _make_store(kb, FakeEmbedder, persist)
+        await store.load()
+
+        (kb / "a.md").unlink()
+        _write(kb, "b.md", "short document content\n")   # trailing newline, as disk text has
+
+        _, report = await store.sync_changes()
+        assert ("a.md", "b.md") in report["renamed"]
+
+    @pytest.mark.asyncio
+    async def test_rechunk_failure_falls_back_to_raw_text_pairing(self, tmp_path):
+        """§8's signature helper must not turn a chunker crash into a lost rename."""
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "a.md", "short document content")
+        store = _make_store(kb, FakeEmbedder, persist)
+        await store.load()
+
+        (kb / "a.md").unlink()
+        _write(kb, "b.md", "short document content\n")
+
+        async def boom(path):        # Chunker blows up (bad disk, bad encoding)
+            raise RuntimeError("chunker exploded")
+
+        store._rechunk = boom        # type: ignore[method-assign]
+        _, report = await store.sync_changes()
+        assert ("a.md", "b.md") in report["renamed"], (
+            f"renamed={report['renamed']} removed={report['removed']} "
+            f"added={report['added']} — the chunk-signature helper crashed and the "
+            "pairing was lost entirely instead of falling back to raw text"
+        )
+
