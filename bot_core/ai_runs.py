@@ -46,17 +46,16 @@ def cancel_run(channel_key: int) -> bool:
     return False
 
 
-def clear_run(channel_key: int, task: asyncio.Task[Any] | None = None) -> None:
+def clear_run(channel_key: int, task: asyncio.Task[Any]) -> None:
     """Remove *task* from the registry, but only if it is still the current one.
 
     Passing *task* guards against a late ``finally`` clearing a *newer* run that
-    was registered after the old one finished (a rapid stop→restart).
+    was registered after the old one finished (a rapid stop→restart). The task
+    is REQUIRED (P4): the optional form popped whatever was registered, which is
+    precisely the accident the guard exists to prevent, and no call site ever
+    used it — ai_command, main.py and the tests all passed the task.
     """
-    cur = _ACTIVE_RUNS.get(channel_key)
-    if task is not None:
-        if cur is task:
-            _ACTIVE_RUNS.pop(channel_key, None)
-    else:
+    if _ACTIVE_RUNS.get(channel_key) is task:
         _ACTIVE_RUNS.pop(channel_key, None)
 
 

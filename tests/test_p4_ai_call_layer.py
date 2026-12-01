@@ -550,3 +550,105 @@ class TestCompleteTextTotalDeadline:
             ac._friendly_ai_error(exc, model="m", backend_url="http://x")
         assert "1200-second limit" in str(ei.value)
 
+class TestRunRegistryStaysHonest:
+    """bot_core/ai_runs.py is the whole implementation behind ``/ai stop``.
+    Its register/get path was exercised through test_ai_command.py; the CANCEL
+    path — the one /ai stop actually calls — and the stale-clear guard were the
+    two uncovered blocks (lines 41-46 and 60)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_registry(self):
+        """The registry is process-global; tests must not read each other's runs."""
+        from bot_core.ai_runs import _reset
+        _reset()
+        yield
+        _reset()
+    @pytest.mark.asyncio
+    async def test_cancel_run_cancels_the_registered_child_and_says_so(self):
+        from bot_core.ai_runs import cancel_run, get_run, register_run
+        cancelled = False
+
+        async def child() -> None:
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        task = asyncio.create_task(child())
+        await asyncio.sleep(0)                      # let it start
+        register_run(101, task)
+        assert cancel_run(101) is True
+        await asyncio.gather(task, return_exceptions=True)   # let the cancel land
+        assert cancelled is True
+        assert get_run(101) is None                 # forgotten, not just cancelled
+
+    @pytest.mark.asyncio
+    async def test_cancel_run_reports_nothing_to_cancel_when_nothing_runs(self):
+        """``/ai stop`` answers differently when the channel is idle — that
+        answer comes from this return value."""
+        from bot_core.ai_runs import cancel_run
+        assert cancel_run(202) is False
+
+    @pytest.mark.asyncio
+    async def test_a_finished_run_is_not_reported_as_cancellable(self):
+        from bot_core.ai_runs import cancel_run, register_run
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        register_run(203, task)
+        assert cancel_run(203) is False
+
+    @pytest.mark.asyncio
+    async def test_cancelling_one_channel_does_not_touch_another(self):
+        from bot_core.ai_runs import cancel_run, get_run, register_run
+        cancelled: dict[str, bool] = {}
+
+        async def child(name: str) -> None:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled[name] = True
+                raise
+
+        a = asyncio.create_task(child("a"))
+        b = asyncio.create_task(child("b"))
+        await asyncio.sleep(0)
+        register_run(301, a)
+        register_run(302, b)
+        assert cancel_run(301) is True
+        await asyncio.gather(a, return_exceptions=True)
+        assert cancelled == {"a": True}          # b was never touched
+        assert get_run(302) is b
+        b.cancel()
+        await asyncio.gather(b, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_a_stale_clear_does_not_evict_a_newer_run(self):
+        """The rapid stop→restart case: the old turn's ``finally`` runs after
+        the new turn already registered, and must not unregister it — otherwise
+        the next /ai stop finds nothing to cancel."""
+        from bot_core.ai_runs import clear_run, get_run, register_run
+        old = asyncio.create_task(asyncio.sleep(0))
+        new = asyncio.create_task(asyncio.sleep(30))
+        await asyncio.sleep(0)
+        register_run(401, old)
+        register_run(401, new)          # stop → restart
+        clear_run(401, old)             # the old turn's finally, running late
+        assert get_run(401) is new
+        new.cancel()
+        await asyncio.gather(old, new, return_exceptions=True)
+
+    def test_clear_run_cannot_be_called_without_the_task_it_means(self):
+        """The no-task overload popped whatever was registered — the exact
+        accident the guard above exists to prevent, and no production call
+        site ever used it (ai_command, main, and the tests all pass a task)."""
+        import inspect
+        from bot_core.ai_runs import clear_run
+        sig = inspect.signature(clear_run)
+        assert sig.parameters["task"].default is inspect.Parameter.empty, \
+            "clear_run(key) with no task is the footgun; it must be required"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
