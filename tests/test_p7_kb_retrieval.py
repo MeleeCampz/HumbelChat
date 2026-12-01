@@ -241,3 +241,49 @@ class TestScopedSearchCandidates:
             await T.execute_tool("search_kb", {"query": "owlbear", "scope": "bestiary"})
 
 
+# ═════════════════ §C: the strategy knob has one source ═════════════════
+
+
+class TestRetrievalStrategySource:
+    def test_no_env_read_in_the_module(self) -> None:
+        tree = ast.parse(pathlib.Path("kb/retrievers.py").read_text(encoding="utf-8"))
+        getenv = [ast.unparse(n) for n in ast.walk(tree)
+                  if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute) and n.func.attr == "getenv"]
+        assert not getenv, (
+            "kb.retrievers reads env vars directly: RAG_RETRIEVAL_METHOD was read "
+            "at import time here while config.settings read its own copy, so the "
+            f"knob named in .env.example was inert here ({getenv})")
+
+    def test_default_method_follows_live_settings(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(settings, "RAG_RETRIEVAL_METHOD", "keyword")
+        assert R.default_method() == "keyword"
+        monkeypatch.setattr(settings, "RAG_RETRIEVAL_METHOD", "vector")
+        assert R.default_method() == "vector"
+
+    @pytest.mark.asyncio
+    async def test_strategy_default_takes_the_live_setting(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+    ) -> None:
+        monkeypatch.setattr(settings, "RAG_RETRIEVAL_METHOD", "keyword")
+        spy = AsyncMock(return_value=[("hit.md", "content")])
+        monkeypatch.setattr(R, "_retrieve_keyword", spy)
+        out = await R.retrieve_kb_documents("q", tmp_path, top_n=2)
+        assert out == [("hit.md", "content")]
+        spy.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_strategy_still_warns_and_uses_keyword(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        spy = AsyncMock(return_value=[])
+        monkeypatch.setattr(R, "_retrieve_keyword", spy)
+        with caplog.at_level(logging.WARNING, logger="kb.retrievers"):
+            await R.retrieve_kb_documents("q", tmp_path, strategy="fuzzy")
+        spy.assert_awaited()
+        assert any("Unknown retrieval strategy" in m for m in caplog.messages)
+
+

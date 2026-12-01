@@ -282,9 +282,9 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
     # throwaway store while the live RAG path kept serving the stale
     # in-memory singleton until the bot restarted.
     from kb.index import KBIndexStore
-    from kb.retrievers import retrieve_kb_documents, DEFAULT_METHOD, replace_index_store
+    from kb.retrievers import default_method, retrieve_kb_documents, replace_index_store
 
-    strategy = DEFAULT_METHOD
+    strategy = default_method()
     msg_parts: list[str] = []
 
     # Progress message (#70, same pattern as /generate_image): edited per

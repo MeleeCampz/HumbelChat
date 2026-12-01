@@ -35,7 +35,6 @@ import re
 import threading
 import time
 import logging
-import os
 import pathlib
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -49,7 +48,20 @@ logger = logging.getLogger("kb.retrievers")
 # ───────────────────────────── Constants ──────────────────────────────
 
 KB_STRATEGIES = frozenset({"keyword", "vector"})
-DEFAULT_METHOD = os.getenv("RAG_RETRIEVAL_METHOD", "vector").lower()
+
+
+def default_method() -> str:
+    """The retrieval strategy in force RIGHT NOW (P7 §C).
+
+    This used to be ``DEFAULT_METHOD = os.getenv("RAG_RETRIEVAL_METHOD", …)``,
+    evaluated at import time. config.settings reads the same variable, so the
+    package had two copies of one knob and the one named in .env.example
+    (settings.RAG_RETRIEVAL_METHOD) was inert for every caller that did not
+    pass ``strategy=`` explicitly — including the /ai path and every tool.
+    """
+    from config.settings import RAG_RETRIEVAL_METHOD
+
+    return (RAG_RETRIEVAL_METHOD or "vector").lower()
 
 # Singleton index store — lazily initialized
 _index_store: Optional["KBIndexStore"] = None
@@ -988,7 +1000,7 @@ async def retrieve_kb_documents(
     query: str,
     kb_path: str | pathlib.Path,
     *,
-    strategy: str = DEFAULT_METHOD,
+    strategy: str | None = None,
     top_n: int = 5,
     window_lines: int = 80,
     rewrite_model: str = "",
@@ -1000,7 +1012,8 @@ async def retrieve_kb_documents(
     ----------
     query : The user's question / prompt used for retrieval.
     kb_path : Path to the knowledge-base root directory.
-    strategy : ``"keyword"`` or ``"vector"`` (default: ``"vector"``).
+    strategy : ``"keyword"`` or ``"vector"`` (default: config.settings
+        ``RAG_RETRIEVAL_METHOD``, read at call time — see :func:`default_method`).
     top_n : Soft cap on documents retrieved.
     window_lines : Lines above/below each match anchor (default 80).
 
@@ -1013,7 +1026,7 @@ async def retrieve_kb_documents(
     This function is **asynchronous** — callers must await it:
         ``results = await retrieve_kb_documents(query=query, kb_path=kb_path, strategy="vector")``
     """
-    method = strategy.lower() if strategy else DEFAULT_METHOD
+    method = (strategy or default_method()).lower()
 
     if method == "keyword":
         return await _retrieve_keyword(query, kb_path, top_n)
