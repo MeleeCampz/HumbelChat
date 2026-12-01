@@ -313,3 +313,26 @@ class TestDeliveryLockIsSharedState:
         assert inflight == 0
         assert rid not in R._deliver_locks, "the lock must still be pruned once nobody holds it"
         assert rid not in R._deliver_lock_waiters
+
+
+class TestRetryCancellationContract:
+    """Every other background task in this repo logs a cancellation and then
+    LETS it propagate (utils.background_tasks' typing loop). The retry loop used
+    to swallow it, so a retry cancelled mid-delivery looked like a completed one."""
+
+    async def test_a_retry_cancelled_mid_delivery_is_reported_cancelled(self, store_path, monkeypatch):
+        rid = "retry1"
+        R._reminders[rid] = {"channel_id": 5, "message": "ping", "delay_sec": 0,
+                             "fires_at": time.time(), "fired": False}
+        monkeypatch.setattr(R, "_RETRY_DELAYS", (0, 0))
+
+        async def cancelled_delivery(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(R, "_fire", cancelled_delivery)
+
+        R._schedule_retry(rid, 0)
+        task = R._retry_tasks[rid]
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled(), "a cancelled retry must report itself as cancelled, not as done"

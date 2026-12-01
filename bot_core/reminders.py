@@ -403,7 +403,12 @@ def _schedule_retry(rid: str, delay_index: int) -> None:
             if rid in _reminders and not _reminders[rid].get("fired"):
                 await _fire(rid, info["channel_id"], info["message"], 0)
         except asyncio.CancelledError:
+            # Same contract as every other background task here (and as
+            # utils.background_tasks' typing loop): log, then let the cancellation
+            # propagate so the task is actually reported as cancelled.  Swallowing
+            # it makes a cancelled retry look like a completed one.
             log.info("Reminder %s retry cancelled", rid)
+            raise
 
     try:
         loop = asyncio.get_running_loop()
