@@ -148,7 +148,13 @@ def _disable_reminders_persistence(tmp_path, monkeypatch):
     _r._reminders.clear()
     _r._tasks.clear()
     _r._retry_tasks.clear()
-    _r._deliver_locks.clear()
+    # Whatever lock state this module keeps, cleared — tolerant of a module
+    # that has no such dict, so a regression check against older code reports a
+    # failed behaviour rather than erroring every test in the file.
+    for _name in ("_deliver_locks", "_deliver_lock_waiters"):
+        _state = getattr(_r, _name, None)
+        if _state is not None:
+            _state.clear()
 
 
 @pytest.fixture(autouse=True)

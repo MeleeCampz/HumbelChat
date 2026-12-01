@@ -1,6 +1,7 @@
 """Tests for the persistent reminder store (bot_core.reminders)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from unittest.mock import patch
@@ -17,10 +18,21 @@ def store_path(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "_store_path", None, raising=False)
     R._reminders.clear()
     R._tasks.clear()
+    R._retry_tasks.clear()
+    for _name in ("_deliver_locks", "_deliver_lock_waiters"):
+        _state = getattr(R, _name, None)
+        if _state is not None:
+            _state.clear()
     yield p
+    R.cancel_pending_tasks()
     monkeypatch.setattr(R, "_store_path", None, raising=False)
     R._reminders.clear()
     R._tasks.clear()
+    R._retry_tasks.clear()
+    for _name in ("_deliver_locks", "_deliver_lock_waiters"):
+        _state = getattr(R, _name, None)
+        if _state is not None:
+            _state.clear()
 
 
 class TestReminderStore:
@@ -232,3 +244,72 @@ class TestStoreEntryValidation:
         with caplog.at_level("WARNING", logger="bot.reminders"):
             assert R.rearm_pending_reminders() == 0
         assert "soon" in caplog.text
+
+
+class TestDeliveryLockIsSharedState:
+    """The per-reminder lock exists so one reminder cannot be delivered twice at
+    once (a re-arm replacing a live task, a retry firing beside a re-arm).  Its
+    prune checked only "my holder is gone", so a delivery that finished while
+    another was QUEUED on the same lock deleted it, and the next caller built a
+    fresh lock and started sending beside the one already in flight: two pings."""
+
+    @staticmethod
+    async def _spinUntil(len_gates: int, gates: list, needed: int, inflight: list | None = None):
+        """Yield to the loop until *needed* deliveries are inside, or give up.
+
+        Bounded on purpose: an unbounded ``while …: await asyncio.sleep(0)`` spins
+        forever without ever letting the awaited task run, which is how this test
+        hung the suite the first time it was written."""
+        for _ in range(2000):
+            await asyncio.sleep(0)
+            if len(gates) >= needed:
+                return
+        raise AssertionError(f"only {len(gates)} of {needed} deliveries ever started")
+
+    async def test_queued_deliveries_never_run_side_by_side(self, store_path, monkeypatch):
+        rid = "dup123"
+        R._reminders[rid] = {"channel_id": 5, "message": "ping", "delay_sec": 0,
+                             "fires_at": time.time(), "fired": False}
+
+        inflight = 0
+        worst = 0
+        gates: list[asyncio.Event] = []
+
+        async def instrumented(rid_, channel_id, message):
+            nonlocal inflight, worst
+            gate = asyncio.Event()
+            gates.append(gate)
+            inflight += 1
+            worst = max(worst, inflight)
+            await gate.wait()
+            inflight -= 1
+
+        monkeypatch.setattr(R, "_deliver_reminder", instrumented)
+
+        # A is delivered; B is queued on A's lock; A finishes and its finally
+        # decides whether the lock survives (it must, because B is still on it).
+        task_a = asyncio.create_task(R._fire(rid, 5, "ping", 0))
+        await self._spinUntil(len(gates), gates, 1)
+        task_b = asyncio.create_task(R._fire(rid, 5, "ping", 0))
+        for _ in range(5):
+            await asyncio.sleep(0)          # B registers as a waiter on the SAME lock
+        gates[0].set()
+        await task_a
+        await self._spinUntil(len(gates), gates, 2)   # B is mid-delivery
+
+        # C arrives while B is still sending: with a lock that was pruned early it
+        # gets a brand-new lock and pings beside B.
+        task_c = asyncio.create_task(R._fire(rid, 5, "ping", 0))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert worst == 1, f"{worst} deliveries for the same reminder ran at the same time"
+
+        gates[1].set()
+        await task_b
+        await self._spinUntil(len(gates), gates, 3)   # C finally gets its turn
+        gates[2].set()
+        await task_c
+
+        assert inflight == 0
+        assert rid not in R._deliver_locks, "the lock must still be pruned once nobody holds it"
+        assert rid not in R._deliver_lock_waiters

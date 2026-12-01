@@ -70,6 +70,9 @@ _RETRY_DELAYS: tuple[int, ...] = (30, 120)
 STALE_GRACE_SEC: int = 5 * 60
 _retry_tasks: dict[str, asyncio.Task[Any]] = {}
 _deliver_locks: dict[str, asyncio.Lock] = {}
+# How many ``_fire`` calls are currently on each lock.  A lock is shared state:
+# whoever removes it must know nobody else is standing on it (see _fire).
+_deliver_lock_waiters: dict[str, int] = {}
 
 
 # ── Path resolution ──────────────────────────────────────────────────────
@@ -268,15 +271,25 @@ async def _fire(rid: str, channel_id: int, message: str, delay: int) -> None:
             channel_id)
 
     lock = _deliver_locks.setdefault(rid, asyncio.Lock())
+    _deliver_lock_waiters[rid] = _deliver_lock_waiters.get(rid, 0) + 1
     try:
         async with lock:
             await _deliver_reminder(rid, channel_id, message)
     finally:
-        # _deliver_locks was keyed per reminder id and never pruned — one
-        # asyncio.Lock leaked for every reminder the process ever scheduled.
-        # Drop it once its holder is gone (only if no other _fire still owns it).
-        if _deliver_locks.get(rid) is lock:
-            _deliver_locks.pop(rid, None)
+        # Two things must be true before this lock leaves the dict: its holder is
+        # gone AND nobody else is queued on it.  The first version checked only
+        # the holder, which was a leak fix that opened a worse bug: while one
+        # delivery was still in flight on lock L, a second ``_fire`` for the same
+        # id finished and DELETED L, so the next ``_fire`` built a brand-new lock
+        # and started sending beside the first — two pings for one reminder, the
+        # exact duplicate the per-id lock exists to prevent.
+        remaining = _deliver_lock_waiters.get(rid, 1) - 1
+        if remaining > 0:
+            _deliver_lock_waiters[rid] = remaining
+        else:
+            _deliver_lock_waiters.pop(rid, None)
+            if _deliver_locks.get(rid) is lock:
+                _deliver_locks.pop(rid, None)
 
 
 async def _deliver_reminder(rid: str, channel_id: int, message: str) -> None:
