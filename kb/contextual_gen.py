@@ -166,11 +166,11 @@ async def resolve_fill_model(client: Any, timeout: float | None = None) -> tuple
     # path separators and the shortest tag — "llama3.1:8b" over
     # "Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf".
     #
-    # P6 #5: the code used to ``return True, ids[0]``, i.e. whatever order the
-    # backend's /models happened to list, while this comment claimed a shortest-name
-    # preference and the module docstring claimed "first hosted model id". On a
-    # backend hosting two models the fill silently ran on whichever was listed
-    # first — measured here: a 36-char 70 B quantization beat an 11-char 8 B tag.
+    # P6 #5: the code used to ``return True, ids[0]`` — the alphabetically-first
+    # hosted id — while this comment claimed a shortest-name preference and the
+    # module docstring claimed "first hosted model id". On a backend hosting two
+    # models the fill ran on whichever name sorted first: measured here, a 36-char
+    # 70 B quantization beat an 11-char 8 B tag because 'M' sorts before 'l'.
     # The choice is now explicit, deterministic, and logged.
     pick = sorted(ids, key=lambda m: (m.count("/"), len(m.split(":")[-1]), len(m)))[0]
     _defer_log(

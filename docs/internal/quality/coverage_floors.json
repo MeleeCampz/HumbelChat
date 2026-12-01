@@ -93,18 +93,19 @@
     "P6_kb_index": {
       "files": {
         "kb/__init__.py": 100.0,
-        "kb/chunker.py": 85.6,
-        "kb/contextual_gen.py": 79.4,
-        "kb/embedder.py": 78.8,
-        "kb/index.py": 87.1,
+        "kb/chunker.py": 86.9,
+        "kb/contextual_gen.py": 87.8,
+        "kb/embedder.py": 80.3,
+        "kb/index.py": 88.1,
         "kb/lexical.py": 93.5,
-        "kb/reader.py": 82.9,
-        "kb/storage.py": 89.9,
+        "kb/reader.py": 83.0,
+        "kb/storage.py": 91.8,
         "kb/vector_db.py": 72.8
       },
-      "floor_pct": 83.9,
-      "missing": 339,
-      "stmts": 2104
+      "floor_pct": 85.5,
+      "missing": 319,
+      "stmts": 2197,
+      "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md"
     },
     "P7_kb_retrieval": {
       "files": {
@@ -149,9 +150,9 @@
   },
   "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
   "swept_total": {
-    "missing": 1417,
-    "note": "measured on qa/p5-sessions @ trunk refactor/quality-sweep after P1+P2+P3+P4+P5 landed (source list bot_core/commands/kb/utils/config; main.py still excluded \u2014 P10/P12 decision)",
-    "pct": 88.1,
-    "stmts": 11868
+    "missing": 1400,
+    "note": "measured on qa/p6-kb-index @ trunk refactor/quality-sweep after P1..P6 landed (source list bot_core/commands/kb/utils/config; main.py still excluded \u2014 P10/P12 decision)",
+    "pct": 88.3,
+    "stmts": 11962
   }
 }

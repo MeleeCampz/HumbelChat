@@ -416,6 +416,13 @@ class TestFillModelChoice:
 
     @pytest.mark.asyncio
     async def test_choice_is_deterministic_whatever_order_the_backend_lists(self, monkeypatch):
+        """Same two models, given in the other order: the same model must be picked.
+
+        The backend returns a SET, so the old pick could not depend on listing
+        order either — it depended on the alphabet, which is the same accident
+        wearing a different hat. This test pins the rule the other way round:
+        the ranking decides, not the spelling of the names.
+        """
         from kb import contextual_gen
 
         hosted = ["llama3.1:8b", "Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf"]
