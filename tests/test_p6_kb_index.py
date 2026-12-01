@@ -191,44 +191,6 @@ class TestFailedLoadIsNotAdopted:
         )
         assert len(_rows(store)) == 1, "the failed update must not prune the cached row"
 
-# ─────────────── #4 force_rebuild means rebuild, always ───────────────
-
-class TestForceRebuildIsHonored:
-
-    @pytest.mark.asyncio
-    async def test_force_rebuild_on_a_loaded_store_actually_rebuilds(self, tmp_path):
-        kb = tmp_path / "kb"
-        kb.mkdir()
-        persist = tmp_path / "cache"
-        _write(kb, "a.md", "alpha content")
-        _write(kb, "b.md", "beta content")
-
-        store = _make_store(kb, FakeEmbedder, persist)
-        first = await store.load()
-        embeds_after_load = len(store._embedder.encodes)
-        assert embeds_after_load >= 1
-
-        second = await store.load(force_rebuild=True)
-        assert len(store._embedder.encodes) > embeds_after_load, (
-            "load(force_rebuild=True) on an already-loaded store did nothing at all: "
-            "it returned the loaded index and reported success"
-        )
-        assert second is not first
-        assert second.count() == 2
-
-    @pytest.mark.asyncio
-    async def test_plain_load_still_short_circuits(self, tmp_path):
-        kb = tmp_path / "kb"
-        kb.mkdir()
-        _write(kb, "a.md", "alpha content")
-        store = _make_store(kb, FakeEmbedder, tmp_path / "cache")
-        await store.load()
-        n = len(store._embedder.encodes)
-        await store.load()
-        await store.load()
-        assert len(store._embedder.encodes) == n
-
-
 # ─────────── #2 the incremental load must not wipe the cache ───────────
 
 class TestIncrementalLoadKeepsCache:
@@ -388,6 +350,44 @@ class TestOneSizeCap:
         p = _write(kb, "table.csv", "name,cost\nrope,1\nlamp,3\nlantern,2\n")
         assert await store.update_single_document(p) is True
         assert "table.csv" in {d.source() for d in store.get_index()._docs}
+
+# ─────────────── #4 force_rebuild means rebuild, always ───────────────
+
+class TestForceRebuildIsHonored:
+
+    @pytest.mark.asyncio
+    async def test_force_rebuild_on_a_loaded_store_actually_rebuilds(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "a.md", "alpha content")
+        _write(kb, "b.md", "beta content")
+
+        store = _make_store(kb, FakeEmbedder, persist)
+        first = await store.load()
+        embeds_after_load = len(store._embedder.encodes)
+        assert embeds_after_load >= 1
+
+        second = await store.load(force_rebuild=True)
+        assert len(store._embedder.encodes) > embeds_after_load, (
+            "load(force_rebuild=True) on an already-loaded store did nothing at all: "
+            "it returned the loaded index and reported success"
+        )
+        assert second is not first
+        assert second.count() == 2
+
+    @pytest.mark.asyncio
+    async def test_plain_load_still_short_circuits(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        _write(kb, "a.md", "alpha content")
+        store = _make_store(kb, FakeEmbedder, tmp_path / "cache")
+        await store.load()
+        n = len(store._embedder.encodes)
+        await store.load()
+        await store.load()
+        assert len(store._embedder.encodes) == n
+
 
 # ─────────── #5 the fill's model fallback picks the small model ───────────
 
@@ -701,3 +701,78 @@ class TestLocalEncodeFailureIsClassified:
         )
 
 
+# ─────────── #10 one vanished file must not kill the listing ───────────
+
+class TestListingSurvivesARacingDelete:
+
+    def test_vanished_file_is_skipped_not_fatal(self, tmp_path):
+        from kb.storage import list_kb_files
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        for n in ("a.md", "b.md", "gone.md"):
+            _write(kb, n, f"{n} content")
+
+        real_stat = pathlib.Path.stat
+
+        def flaky_stat(self, *_a, **_k):
+            if self.name == "gone.md":
+                raise FileNotFoundError(self)   # deleted between glob() and stat()
+            return real_stat(self, *_a, **_k)
+
+        with patch.object(pathlib.Path, "stat", flaky_stat):
+            docs = list_kb_files(kb)
+
+        names = {d["filename"] for d in docs}
+        assert names == {"a.md", "b.md"}, (
+            "one vanished file aborted the whole scan: /list_kb_docs answered with "
+            "an error instead of the documents that were there"
+        )
+
+    def test_unreadable_file_is_still_reported_as_unreadable(self, tmp_path):
+        """The read guard already degraded per file; the fix must not remove it."""
+        from kb.storage import list_kb_files
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        _write(kb, "a.md", "content")
+        with patch.object(pathlib.Path, "read_bytes", side_effect=OSError("denied")):
+            docs = list_kb_files(kb)
+        assert docs and docs[0]["sha256"] == "unreadable"
+
+
+# ─────────── #11 a dot-only name must not write a hidden KB file ───────────
+
+class TestUploadNameCannotHideAFile:
+
+    @pytest.mark.parametrize("raw", ["..", "...", "..txt", "...txt", "…", "．．"])
+    def test_dotted_names_cannot_produce_a_hidden_kb_file(self, tmp_path, raw):
+        from kb.storage import validate_upload
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        dest, summary = validate_upload(b"real content here", raw, kb_path=kb)
+        assert not dest.name.startswith("."), (
+            f"'{raw}' produced {dest.name!r}: a dot-prefixed file is skipped by the "
+            "indexer (_is_hidden_kb_path) AND by /list_kb_docs — the upload reported "
+            "success for a document nothing can ever see"
+        )
+        assert summary["name"] == dest.name
+
+    def test_normal_names_are_untouched(self, tmp_path):
+        from kb.storage import validate_upload
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        dest, _ = validate_upload(b"content", "Session 5 Notes.md", kb_path=kb)
+        assert dest.name == "Session 5 Notes.md"
+
+    def test_indexer_and_listing_agree_that_the_written_file_is_visible(self, tmp_path):
+        from kb.index import _iter_kb_files
+        from kb.storage import list_kb_files, validate_upload
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        dest, _ = validate_upload(b"content of the document", "..", kb_path=kb)
+        assert dest in _iter_kb_files(kb), "written but never indexable"
+        assert {d["filename"] for d in list_kb_files(kb)} == {dest.name}

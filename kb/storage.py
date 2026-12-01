@@ -141,7 +141,7 @@ def validate_upload(
         )
 
     display_name = _sanitize_filename(filename or "uploaded")
-    stem_name = pathlib.Path(display_name).stem
+    stem_name = _safe_stem(display_name)
 
     kb_root = (kb_path if kb_path else KB_PATH).resolve()
 
@@ -200,6 +200,24 @@ def _sanitize_filename(name: str) -> str:
 
     safe = "".join(c for c in name if c.isalnum() or c in "._- ")
     return safe.strip()[:60] or "uploaded_doc"
+
+
+def _safe_stem(display_name: str) -> str:
+    """A stem that yields a VISIBLE, indexable KB file (P6 #11).
+
+    :func:`_sanitize_filename` keeps '.' — so a name made of dots survives it
+    intact, and the stem of such a name still starts with a dot:
+    ``".."`` → stem ``".."`` → dest ``"..txt"``; ``"..txt"`` → stem ``"..txt"`` →
+    dest ``"...txt"``. Every KB reader hides dot-prefixed entries:
+    ``kb.index._is_hidden_kb_path`` skips them when indexing and
+    :func:`list_kb_files` skips them for /list_kb_docs. The upload therefore
+    reported success for a file RAG could never see and the listing could never
+    name, sitting in the KB root forever.
+    """
+    stem = pathlib.Path(display_name).stem.strip()
+    if not stem or stem.startswith(".") or set(stem) <= {".", " "}:
+        return "uploaded_doc"
+    return stem
 
 
 def kb_scan_root(kb_path: str | pathlib.Path, subfolder: str | None = None) -> pathlib.Path:
@@ -265,7 +283,16 @@ def list_kb_files(
             continue
         if "?" in entry.name or entry.name.endswith(".chunks.jsonl"):
             continue
-        stat = entry.stat()
+        # P6 #10: the KB root is a LIVE directory — the vault sync, a session write
+        # and a concurrent /delete_kb_doc all mutate it while this scan runs, so a
+        # file vanishing between glob() and stat() is expected. The read a few
+        # lines below is guarded (`except OSError: sha = "unreadable"`); this stat
+        # was not, so ONE vanished file aborted the whole listing — /list_kb_docs
+        # answered with an error instead of the other 40 documents.
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
         # Cache key = KB-relative path; a hit requires matching size AND mtime
         # (a content change alters mtime, so we only re-hash when it might differ).
         key = "/".join(rel_parts)
