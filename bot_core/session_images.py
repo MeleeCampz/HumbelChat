@@ -227,14 +227,24 @@ def _archive(
     embed carry) and embed it in the session notes.md.
 
     Returns the archived ``(bytes, filename)`` — the SAME bytes/filename are
-    posted to Discord, so the vault copy and the posted file match. A disk
-    failure is a log line only (returns None) — the caller still posts the
-    original PNG.
+    posted to Discord, so the vault copy and the posted file match.  A failure
+    is a log line only (returns None) — the caller still posts the original PNG.
+
+    Guards EVERYTHING, not just ``OSError`` (P5 §3): the embed step reaches for
+    ``session["file"]`` and the folder for ``session["dir"]``, and this runs
+    inside a loop that had to deliver the remaining moments — one KeyError used
+    to abort the whole delivery and throw away images that were already painted.
     """
     try:
-        images_dir = session_images_dir(session["dir"])
+        where = session.get("dir") or (
+            str(pathlib.Path(session["file"]).parent) if session.get("file") else "")
+        if not where:
+            log.warning("session %r has no folder to archive highlight %d into",
+                        session.get("name"), index)
+            return None
+        images_dir = session_images_dir(where)
         images_dir.mkdir(parents=True, exist_ok=True)
-        num = session_number_from_folder(pathlib.Path(session["dir"]).name)
+        num = session_number_from_folder(pathlib.Path(where).name)
         stem = f"Session_{num}" if num else f"session-{session.get('id', 'unknown')}"
         webp = _to_webp(png)
         data, ext = (webp, "webp") if webp is not None else (png, "png")
@@ -242,9 +252,13 @@ def _archive(
         moment = f"moment-{index}" + (f"_{slug}" if slug else "")
         filename = f"{stem}_{moment}.{ext}"
         (images_dir / filename).write_bytes(data)
-        embed_moment_image(session, filename)
+        try:
+            embed_moment_image(session, filename)
+        except Exception as e:  # noqa: BLE001 — the vault file exists; the note did not take it
+            log.warning("highlight %s archived but not embedded in the notes of %r: %s",
+                        filename, session.get("name"), e)
         return data, filename
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 — one bad archive must not lose the batch
         log.warning("could not archive highlight image %d for session %r: %s",
                     index, session.get("name"), e)
         return None
@@ -341,14 +355,19 @@ async def _run_highlights(
     # 2) Prepare ALL prompts first — rag mode still live (KB tools + rerank).
     #    Keyed to the channel the highlights are being posted to, so moment N's
     #    plan is visible to moment N+1 (the same party in the same session).
-    prompts: list[str] = []
-    for moment in moments:
+    #    Every moment KEEPS its own entry, including one whose rewrite came
+    #    back empty: dropping it from `prompts` and zipping the results back
+    #    onto `moments` (the old shape) shifted every later image onto the wrong
+    #    title, the wrong caption and the wrong archive number (P5 §2).
+    prepared: list[tuple[int, dict[str, str], str]] = []
+    for index, moment in enumerate(moments, 1):
         text = (f"{moment['title']}\n{moment['scene']}" if moment["title"] else moment["scene"]).strip()
-        prepared = await I.prepare_prompt(text,
-                                         memory_key=(guild_id, channel_id))
-        # rewrite failure degrades to raw text
-        if prepared:
-            prompts.append(prepared)
+        out = await I.prepare_prompt(text,
+                                     memory_key=(guild_id, channel_id))
+        # rewrite failure degrades to raw text; an EMPTY result is kept as an
+        # empty entry so the delivery loop below still knows which moment it is
+        prepared.append((index, moment, out or ""))
+    prompts = [prompt for _, _, prompt in prepared if prompt]
     if not prompts:
         await _safe_send(chan, f"🎨 The selected moments for **{name}** came out empty — nothing generated.")
         return
@@ -357,25 +376,31 @@ async def _run_highlights(
     results = await _paint_batch(prompts, chan, name)
 
     # 4) Deliver: one captioned image per success; a line for each failure.
+    #    _paint_batch answers one entry per prompt IN PROMPT ORDER, so the
+    #    pairing walks `prepared` (which holds the dropped moments) instead of
+    #    zip(moments, results) — that zip mislabels everything after a drop.
     failures: list[str] = []
-    for index, (moment, result) in enumerate(zip(moments, results), 1):
-        if isinstance(result, bytes):
-            archived = _archive(session, index, result, moment["title"])
-            if archived is not None:
-                data, filename = archived
-            else:
-                data = result
-                filename = f"session-{session.get('id', 'unknown')}-moment-{index}.png"
-            if chan is not None:
-                try:
-                    await chan.send(
-                        f"🎨 {moment['title']}",
-                        file=discord.File(io.BytesIO(data), filename=filename),
-                    )
-                except Exception as e:  # noqa: BLE001 — archived on disk regardless
-                    log.warning("highlight image %d send failed: %s", index, e)
+    answers = iter(results)
+    for index, moment, prompt in prepared:
+        result = next(answers) if prompt else None
+        if not isinstance(result, bytes):
+            reason = str(result)[:80] if prompt else "its prompt came out empty"
+            failures.append(f"**{moment['title']}** ({reason})")
+            continue
+        archived = _archive(session, index, result, moment["title"])
+        if archived is not None:
+            data, filename = archived
         else:
-            failures.append(f"**{moment['title']}** ({str(result)[:80]})")
+            data = result
+            filename = f"session-{session.get('id', 'unknown')}-moment-{index}.png"
+        if chan is not None:
+            try:
+                await chan.send(
+                    f"🎨 {moment['title']}",
+                    file=discord.File(io.BytesIO(data), filename=filename),
+                )
+            except Exception as e:  # noqa: BLE001 — archived on disk regardless
+                log.warning("highlight image %d send failed: %s", index, e)
 
     if len(results) and not any(isinstance(r, bytes) for r in results):
         await _safe_send(

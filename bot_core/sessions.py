@@ -142,8 +142,18 @@ def _append_momente_embed(notes_md: pathlib.Path, session_name: str | None,
 
 def embed_moment_image(session: dict[str, Any], filename: str) -> None:
     """Embed a painted session moment in the session's notes.md and re-index
-    the file (the session's single RAG document must stay current)."""
-    _append_momente_embed(pathlib.Path(session["file"]), session.get("name"), filename)
+    the file (the session's single RAG document must stay current).
+
+    A session dict that carries no notes file logs and returns instead of
+    raising: the caller is a delivery loop posting images that are already
+    painted (P5 §3).
+    """
+    file = session.get("file")
+    if not file:
+        log.warning("session %r has no notes file to embed %r into",
+                    session.get("name"), filename)
+        return
+    _append_momente_embed(pathlib.Path(file), session.get("name"), filename)
     _index_session_paths(session)
 
 # ── Disk layout ──────────────────────────────────────────────────────────
