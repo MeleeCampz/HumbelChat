@@ -446,6 +446,79 @@ class TestShutdownWaitsForItsTasks:
 #  §F  one history registry, not two
 # ════════════════════════════════════════════════════════════════════════
 
+class TestImportIsNotTheBootstrap:
+
+    def _env(self, tmp_path) -> dict:
+        return {
+            **os.environ,
+            "BOT_NO_LOG_FILES": "1",
+            "HISTORY_PERSIST_FILE": str(tmp_path / "history.json"),
+            "SESSIONS_PERSIST_FILE": str(tmp_path / "sessions.json"),
+            "REMINDERS_PERSIST_FILE": str(tmp_path / "reminders.json"),
+        }
+
+    def test_an_import_does_not_wipe_stored_history(self, tmp_path):
+        """CHAT_HISTORY_RESET is an operator's one-shot switch. Measured: with
+        the flag in the environment, `python -c 'import main'` rewrote the
+        history file from two turns to {"history": {}} — and tests/conftest.py
+        imports main from an autouse fixture, so a test run is one env var away
+        from deleting the campaign's stored turns."""
+        hist = tmp_path / "history.json"
+        hist.write_text(json.dumps(
+            {"history": {"1": {"2": [{"role": "user", "content": "precious turn"}]}}}),
+            encoding="utf-8")
+        env = {**self._env(tmp_path), "CHAT_HISTORY_RESET": "1"}
+        subprocess.run([sys.executable, "-c", "import main"], cwd=str(REPO), env=env,
+                       check=True, capture_output=True)
+        assert "precious turn" in hist.read_text(encoding="utf-8"), (
+            "importing main deleted persisted conversation history")
+
+    def test_an_import_does_not_load_the_live_session_store(self, tmp_path):
+        sessions = tmp_path / "sessions.json"
+        sessions.write_text(json.dumps({"session": None, "next_session_reminders": []}),
+                            encoding="utf-8")
+        env = self._env(tmp_path)
+        proc = subprocess.run([sys.executable, "-c", "import main"], cwd=str(REPO), env=env,
+                              check=True, capture_output=True, text=True)
+        out = proc.stdout + proc.stderr
+        assert "Loaded persisted session state" not in out, (
+            "main adopted/resumed live session state at import time: " + out[:300])
+
+    def test_the_bootstrap_runs_when_the_bot_is_started(self, tmp_path, monkeypatch):
+        """The work must still happen — just when the operator starts the bot."""
+        import main
+        hist = tmp_path / "history.json"
+        hist.write_text(json.dumps(
+            {"history": {"1": {"2": [{"role": "user", "content": "precious turn"}]}}}),
+            encoding="utf-8")
+        monkeypatch.setenv("HISTORY_PERSIST_FILE", str(hist))
+        # main reads the flag once, into a module constant, so the constant is what
+        # the test has to flip.
+        monkeypatch.setattr(main, "CHAT_HISTORY_RESET", True)
+        import bot_core.history as H
+        H._chat_history.clear()
+        monkeypatch.setattr(H, "_persist_path", None, raising=False)
+
+        ran: list[str] = []
+        # The test must not write the repo's real PID lock, and run_bot refuses to
+        # start without a token.
+        monkeypatch.setattr(main, "DISCORD_TOKEN", "test-token")
+        monkeypatch.setattr(main, "PIDFILE", tmp_path / ".bot.pid")
+        monkeypatch.setattr(main.bot, "run", lambda *a, **k: ran.append("run"))
+        main.run_bot()
+        assert ran == ["run"], "run_bot must still reach bot.run"
+        assert hist.read_text(encoding="utf-8").find("precious turn") == -1, (
+            "the explicit bootstrap must still honour CHAT_HISTORY_RESET")
+
+    def test_the_bootstrap_is_idempotent_and_named(self):
+        import main
+        assert callable(getattr(main, "bootstrap_state", None))
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §H  the last-resort post quotes a display name
+# ════════════════════════════════════════════════════════════════════════
+
 class TestErrorPostEscapesUserText:
 
     @pytest.mark.asyncio

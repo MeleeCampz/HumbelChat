@@ -165,21 +165,32 @@ INTENTS.message_content = True
 # ── Character loading ───────────────────────────────────────────────────
 load_characters(CHARACTERS_FILE)
 
-# Restore conversation history + active-character selections from disk.
-# §debt: CHAT_HISTORY_RESET ("clear"/1/true/yes) is now actually consumed —
-# it used to be parsed in settings but never read anywhere.
-from bot_core.history import load_persisted, reset_all_history
-load_persisted()
-if CHAT_HISTORY_RESET:
-    log.info("CHAT_HISTORY_RESET set — wiping all stored conversation history.")
-    reset_all_history()
+def bootstrap_state() -> None:
+    """Restore persisted state — conversation history, then session state (P10 §G).
 
-# Restore session state (active session + queued next-session reminders).
-# Nothing to re-arm — reminders fire from the /start_session handler.  A
-# session that was active when the bot last stopped is resumed here (crash
-# recovery, #28); its RAG re-index runs later in on_ready.
-from bot_core.sessions import load_persisted as load_sessions
-load_sessions()
+    This used to run at import time, which made `import main` a state-mutating act.
+    CHAT_HISTORY_RESET is an operator's one-shot switch, but any import of the
+    module consumed it, and tests/conftest.py imports main from an autouse fixture:
+    measured, `python -c 'import main'` with the flag set rewrote data/history.json
+    from two stored turns down to an empty history. Importing main now reads nothing
+    and writes nothing; the restore runs when the operator starts the bot, before the
+    gateway connects, so no command can ever run against un-restored state.
+    """
+    # Restore conversation history + active-character selections from disk.
+    # §debt: CHAT_HISTORY_RESET ("clear"/1/true/yes) is now actually consumed —
+    # it used to be parsed in settings but never read anywhere.
+    from bot_core.history import load_persisted, reset_all_history
+    load_persisted()
+    if CHAT_HISTORY_RESET:
+        log.info("CHAT_HISTORY_RESET set — wiping all stored conversation history.")
+        reset_all_history()
+
+    # Restore session state (active session + queued next-session reminders).
+    # Nothing to re-arm — reminders fire from the /start_session handler.  A
+    # session that was active when the bot last stopped is resumed here (crash
+    # recovery, #28); its RAG re-index runs later in on_ready.
+    from bot_core.sessions import load_persisted as load_sessions
+    load_sessions()
 
 # Built *after* load_characters() so the choices reflect the actual registry.
 # Reading via get_character_choices() also avoids the import-by-value trap
@@ -1423,6 +1434,9 @@ def run_bot() -> None:
         log.error("Please set the DISCORD_BOT_TOKEN environment variable.")
         raise SystemExit(1)
 
+    # The restore used to happen at import time; it belongs to the start of the
+    # process, and it must finish before the gateway connects (P10 §G).
+    bootstrap_state()
     _enforce_single_instance()
 
     # Build stamp (Dockerfile ARG GIT_SHA → /app/.build_sha): makes "is the
