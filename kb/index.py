@@ -656,7 +656,19 @@ class KBIndexStore:
 
         *on_batch* (#70) is an optional ``(done, total)`` chunk-progress hook
         forwarded to the embedding step (used by /reindex_kb's status updates).
+
+        P6 #1: ``force_rebuild=True`` is honored even when an index is already
+        loaded. It used to be swallowed by the short-circuit below — a caller
+        that asked for a rebuild got the loaded index back and a silent no-op.
+
+        P6 #1 (failure semantics): a load whose embedding step FAILED returns an
+        empty index WITHOUT adopting it, so the next ``load()`` retries and the
+        on-disk cache it deliberately kept is used again. See :meth:`_load_inner`.
         """
+        if force_rebuild and self._index is not None:
+            logger.info("load(force_rebuild=True): dropping the loaded index to rebuild")
+            self._index = None
+
         if self._index is not None:
             return self._index
 
@@ -668,19 +680,29 @@ class KBIndexStore:
             # mutation and always after the chunk set exists (keys need the
             # live (source, content) pairs to be assigned correctly).
             await self._migrate_sidecar_v3()
-            return index
+            # None = the load failed (embedding error). Hand back an empty index
+            # for this call only; _index stays unset so a later load() retries.
+            return index if index is not None else KBVectorIndex()
 
     async def _load_inner(
         self,
         force_rebuild: bool = False,
         on_batch: Callable[[int, int], Any] | None = None,
-    ) -> KBVectorIndex:
-        """Lock-free load core.
+    ) -> KBVectorIndex | None:
+        """Lock-free load core. Returns ``None`` when the load FAILED.
 
         ``load()`` wraps this in the mutation lock; ``sync_changes`` /
         ``update_single_document`` call it *while already holding* the lock
         (asyncio.Lock is not re-entrant — calling ``load()`` from there
         would deadlock).
+
+        P6 #1: ``None`` means "nothing was embedded and the embedding step
+        raised". ``self._index`` is deliberately left unset in that case. It
+        used to be set to an empty index, which made every later ``load()`` /
+        ``_load_inner()`` call short-circuit on it — a rebuild that failed once
+        left the store serving ZERO chunks for the rest of the process even
+        though the cache file it had just decided to preserve was still on disk.
+        Callers must therefore treat a ``None`` result as "keep what you have".
         """
         if self._index is not None:
             return self._index
@@ -700,9 +722,12 @@ class KBIndexStore:
             # ignored and publish via _persist_index_to_db's atomic swap.
             self._ignore_cache = True
             try:
-                self._index = await self._build_fresh(on_batch=on_batch)
+                built = await self._build_fresh(on_batch=on_batch)
             finally:
                 self._ignore_cache = False
+            if built is None:
+                return None
+            self._index = built
         elif not await asyncio.to_thread(self._cache_identity_ok):
             logger.warning(
                 "Vector cache was built for a different schema or embedding model "
@@ -712,11 +737,17 @@ class KBIndexStore:
             # cache before the new one is ready to replace it atomically.
             self._ignore_cache = True
             try:
-                self._index = await self._build_fresh(on_batch=on_batch)
+                built = await self._build_fresh(on_batch=on_batch)
             finally:
                 self._ignore_cache = False
+            if built is None:
+                return None
+            self._index = built
         else:
-            self._index = await self._load_incremental(on_batch=on_batch)
+            loaded = await self._load_incremental(on_batch=on_batch)
+            if loaded is None:
+                return None
+            self._index = loaded
 
         return self._index
 
@@ -773,8 +804,11 @@ class KBIndexStore:
 
             # Ensure we have a working index to merge into.  (Held-lock
             # variant — ``load()`` would deadlock on the non-reentrant lock.)
+            # P6 #1: a failed load returns None — keep whatever index we had.
             if self._index is None or self._index.is_empty():
-                self._index = await self._load_inner()
+                loaded = await self._load_inner()
+                if loaded is not None:
+                    self._index = loaded
 
             try:
                 entries, embeddings, fh_map = await self._embed_one_file(path)
@@ -914,8 +948,10 @@ class KBIndexStore:
             if self._index is None:
                 # Already holding the lock — call the lock-free core (load()
                 # would deadlock on the non-reentrant lock).
-                self._index = await self._load_inner()
-            if self._index.is_empty():
+                loaded = await self._load_inner()
+                if loaded is not None:
+                    self._index = loaded
+            if self._index is None or self._index.is_empty():
                 return 0, 0
 
             docs = list(self._index._docs)
@@ -1055,9 +1091,12 @@ class KBIndexStore:
         # concurrent upload/sync cannot interleave and lose chunks.
         async with self._mutation_lock():
             if self._index is None or self._index.is_empty():
-                # Capture the return so mypy knows _index is non-None below
-                # (_load_inner always assigns + returns a live index).
-                self._index = await self._load_inner()  # lock-free core — held
+                # P6 #1: _load_inner returns None when the load FAILED (embedding
+                # error) — then _index keeps what it had and the sync proceeds
+                # from the current state instead of adopting an empty index.
+                loaded = await self._load_inner()  # lock-free core — held
+                if loaded is not None:
+                    self._index = loaded
 
             files = await self._iter_files()
             rows = await self._read_cache_rows_async() if self._db_path.exists() else {}
@@ -1181,7 +1220,10 @@ class KBIndexStore:
                 len(removed_keys), len(failures),
                 self._index.count() if self._index else 0,
             )
-            return self._index, report
+            # P6 #1: when the load itself failed, _index stays unset (so the next
+            # load retries). Hand back an EMPTY index for this call only — never
+            # assign it, or this call would adopt the empty state the fix is about.
+            return self._index if self._index is not None else KBVectorIndex(), report
 
     # ── Querying ────────────────────────────────────────────────────────
 
@@ -1197,8 +1239,13 @@ class KBIndexStore:
 
     async def _build_fresh(
         self, on_batch: Callable[[int, int], Any] | None = None
-    ) -> KBVectorIndex:
-        """Build the full index from disk, reusing cached embeddings where possible."""
+    ) -> KBVectorIndex | None:
+        """Build the full index from disk, reusing cached embeddings where possible.
+
+        Returns ``None`` when the embedding step raised and nothing could be
+        built (P6 #1) — the caller then leaves ``self._index`` unset so the next
+        load retries instead of serving an empty index forever.
+        """
         files = await self._iter_files()
         if not files:
             logger.warning("No indexable files found in '%s'", self.kb_path)
@@ -1217,6 +1264,7 @@ class KBIndexStore:
         entries: list[tuple[str, str, str]] = []   # (display_name, content, source_file)
         embeddings: list[list[float]] = []
         file_hash_by_key: dict[str, str] = {}      # P2 #19
+        embed_failed = False                       # P6 #1
 
         for path in files:
             key = _rel_key(self.kb_path, path)
@@ -1244,6 +1292,7 @@ class KBIndexStore:
                     to_embed_files, on_batch=on_batch
                 )
             except Exception as exc:
+                embed_failed = True
                 logger.warning(
                     "Fresh index build failed: %s — embedding backend may be down", exc
                 )
@@ -1253,6 +1302,18 @@ class KBIndexStore:
             file_hash_by_key.update(new_fh)          # P2 #19
 
         if not embeddings:
+            if embed_failed:
+                # P6 #1: the backend failed and NOTHING was built. Return None
+                # so _load_inner does NOT adopt an empty index: the cache file
+                # this path deliberately kept is then used by the next load(),
+                # instead of being shadowed forever by an empty in-memory index.
+                logger.error(
+                    "Index build produced no chunks for '%s' and the embedding step "
+                    "failed — keeping the cached index for the next load; RAG runs on "
+                    "keyword fallback until the backend answers",
+                    self.kb_path,
+                )
+                return None
             logger.error("Index build produced no chunks for '%s' — check embedding backend connectivity", self.kb_path)
             # A rebuild that embedded NOTHING (backend down) must NOT clobber
             # the existing on-disk cache with an empty one — keep it so the
