@@ -5,7 +5,12 @@ machines with the Obsidian Git plugin.  This module mirrors those repos into
 the knowledge base and keeps the RAG index in step:
 
 - Every configured vault is cloned into ``<KB_PATH>/<vault-name>/`` (dot-dirs
-  like ``.git/`` / ``.obsidian/`` are already skipped by the KB indexer).
+  like ``.git/`` / ``.obsidian/`` are already skipped by the KB indexer).  When
+  that folder already holds content — which is the NORMAL state for the campaign
+  vault, because ``SESSIONS_NOTES_DIR`` points inside it and the session layer
+  creates it at startup — it is adopted rather than skipped: see
+  :func:`ensure_cloned` / :func:`_adopt_existing_dir`, since ``git clone`` refuses
+  a non-empty directory.
 - **One-way vaults** (the default): pure mirrors — ``fetch`` + hard reset to
   the remote; the bot never writes into them.
 - **Campaign vault** (``OBSIDIAN_CAMPAIGN_VAULT``, exactly one, two-way): the
@@ -28,6 +33,7 @@ import asyncio
 import logging
 import pathlib
 import re
+import shutil
 import subprocess
 
 log = logging.getLogger("bot.vault_sync")
@@ -46,6 +52,10 @@ GIT_TIMEOUT = 120.0
 #: Local identity used when committing in the two-way campaign vault.
 _BOT_GIT_NAME = "HumbelChat (bot)"
 _BOT_GIT_EMAIL = "humbelchat-bot@localhost"
+
+#: Commit message for the one-off adoption of a vault folder that already had
+#: content in it (see :func:`_adopt_existing_dir`).
+_ADOPT_COMMIT_MESSAGE = "adopt pre-existing vault content"
 
 
 def _run_git(args: list[str], cwd: pathlib.Path) -> tuple[int, str]:
@@ -113,28 +123,165 @@ def parse_vaults(raw: str) -> dict[str, str]:
 
 
 async def ensure_cloned(url: str, dir_path: pathlib.Path, *, two_way: bool = False) -> str | None:
-    """Clone *url* into *dir_path* if not already a git checkout.
+    """Make *dir_path* a git checkout of *url* (clone, or adopt what is already there).
 
-    Returns ``None`` on success (already present or freshly cloned), otherwise
-    an error string for the caller to log and retry next tick.  For two-way
-    vaults a local commit identity is configured so session-note commits work
-    without any host-level git config.
+    Returns ``None`` on success (already present, freshly cloned, or adopted),
+    otherwise an error string for the caller to log and retry next tick.  For
+    two-way vaults a local commit identity is configured so session-note commits
+    work without any host-level git config.
     """
     if (dir_path / ".git").exists():
         return None
     dir_path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_path.exists() and _dir_has_content(dir_path):
+        return await _adopt_existing_dir(url, dir_path, two_way=two_way)
     rc, err = await _git(["clone", "--quiet", url, str(dir_path)], dir_path.parent)
     if rc != 0:
         return f"clone failed for {_redact(url)}: {(_redact(err) or 'unknown error')}"
     log.info("Vault sync: cloned %s → %s", _redact(url).split("@")[-1][:80], dir_path)
     if two_way:
-        for args in (
-            ["config", "user.name", _BOT_GIT_NAME],
-            ["config", "user.email", _BOT_GIT_EMAIL],
-        ):
+        await _configure_identity(dir_path)
+    return None
+
+
+async def _configure_identity(dir_path: pathlib.Path) -> None:
+    """Local commit identity for a two-way vault (no host git config needed)."""
+    for args in (
+        ["config", "user.name", _BOT_GIT_NAME],
+        ["config", "user.email", _BOT_GIT_EMAIL],
+    ):
+        rc, err = await _git(args, dir_path)
+        if rc != 0:
+            log.warning("Vault sync: git config failed in %s: %s", dir_path, err)
+
+
+def _dir_has_content(dir_path: pathlib.Path) -> bool:
+    """Does this folder hold anything (the case ``git clone`` refuses)?"""
+    try:
+        return any(True for _ in dir_path.iterdir())
+    except OSError:
+        return False
+
+
+async def _remote_default_branch(url: str, cwd: pathlib.Path) -> str | None:
+    """The remote's own default branch, read BEFORE anything touches the local dir.
+
+    ``ls-remote --symref HEAD`` is the honest answer; a repo whose HEAD points at
+    a missing branch answers nothing, so fall back to its only branch (and to
+    main/master when it has several).  Never guessed from the local side: the
+    vault's branch is whatever the user's other machines push to.
+    """
+    rc, out = await _git(["ls-remote", "--symref", url, "HEAD"], cwd)
+    if rc == 0:
+        for line in out.splitlines():
+            m = re.match(r"^ref:\s+refs/heads/(\S+)\s", line.strip())
+            if m:
+                return m.group(1)
+    rc, out = await _git(["ls-remote", "--heads", url], cwd)
+    if rc != 0:
+        return None
+    names = [line.split("refs/heads/", 1)[1].strip() for line in out.splitlines() if "refs/heads/" in line]
+    if not names:
+        return None
+    if len(names) == 1:
+        return names[0]
+    for preferred in ("main", "master"):
+        if preferred in names:
+            return preferred
+    return names[0]
+
+
+async def _adopt_existing_dir(
+    url: str, dir_path: pathlib.Path, *, two_way: bool
+) -> str | None:
+    """Bring a pre-existing, not-yet-a-repo vault folder into git. NOTHING is deleted.
+
+    Why this exists (P5 §8): the campaign vault is configured by pointing
+    ``SESSIONS_NOTES_DIR`` *inside* it, and the session layer creates that folder
+    at startup — long before ``start_vault_sync()`` ever runs.  So by the first
+    vault tick the target dir exists and is non-empty, and
+    ``git clone … <dir>`` refuses exactly that (“destination path … already exists
+    and is not an empty directory”): the vault never synced, on every tick, and
+    session notes never reached Obsidian.
+
+    The order is chosen so that a local file is never overwritten by the remote's
+    copy of it (the tempting shortcut — clone somewhere and move its ``.git`` in,
+    then materialize the checkout — does exactly that, and the newer local session
+    notes would be the loser):
+
+    1. read the remote's branch first, so an unreachable remote changes nothing here;
+    2. ``init`` on a branch NAMED LIKE THE REMOTE'S (``campaign_sync`` reads the
+       local branch name, and an ``init`` default of ``master`` against a ``main``
+       remote would fail forever);
+    3. commit the local content as it is;
+    4. fetch, then ``pull --rebase --autostash`` — the remote's history lands
+       UNDERNEATH the local commit and the remote's files appear in the worktree.
+
+    A conflict aborts the rebase and keeps the local commit on the correctly named
+    branch: the ``.git`` stays (the next tick retries through the normal
+    ``campaign_sync`` path) and no file is touched.
+    """
+    branch = await _remote_default_branch(url, dir_path.parent)
+    if branch is None:
+        return (f"could not read a branch from {_redact(url)} — the vault folder "
+                f"{dir_path} already holds content and there is nothing to merge it with")
+
+    rc, err = await _git(["init", "--quiet", "-b", branch], dir_path)
+    if rc != 0:
+        return f"adopt failed (git init) in {dir_path}: {err or 'unknown error'}"
+
+    def _rollback() -> None:
+        # A half-adopted checkout makes every later tick fail the same way; only
+        # the .git this function created is removed.
+        shutil.rmtree(dir_path / ".git", ignore_errors=True)
+
+    rc, err = await _git(["remote", "add", "origin", url], dir_path)
+    if rc != 0:
+        _rollback()
+        return f"adopt failed (git remote add) in {dir_path}: {err or 'unknown error'}"
+    if two_way:
+        await _configure_identity(dir_path)
+
+    rc, status = await _git(["status", "--porcelain"], dir_path)
+    if rc != 0:
+        _rollback()
+        return f"adopt failed (git status) in {dir_path}: {status or 'unknown error'}"
+    local_content = bool(status.strip())
+    if local_content:
+        for args in (["add", "-A"], ["commit", "--quiet", "-m", _ADOPT_COMMIT_MESSAGE]):
             rc, err = await _git(args, dir_path)
             if rc != 0:
-                log.warning("Vault sync: git config failed in %s: %s", dir_path, err)
+                _rollback()
+                return f"adopt failed (git {args[0]}) in {dir_path}: {err or 'unknown error'}"
+
+    rc, err = await _git(["fetch", "--quiet", "origin", branch], dir_path)
+    if rc != 0:
+        _rollback()
+        return f"clone failed for {_redact(url)}: {(_redact(err) or 'unknown error')}"
+
+    if local_content:
+        rc, err = await _git(["pull", "--rebase", "--autostash", "--quiet", "origin", branch], dir_path)
+        if rc != 0:
+            # Local content is KEPT (commit + branch survive) and retried next tick.
+            await _git(["rebase", "--abort"], dir_path)
+            log.warning(
+                "Vault sync: adopting %s conflicts with %s — local content kept, "
+                "resolve in Obsidian or on the bot host if it persists: %s",
+                dir_path.name, _redact(url), err,
+            )
+            return f"adopt conflict for {dir_path.name} (local content kept): {err or 'unknown error'}"
+    else:
+        # Only empty folders here: nothing local can be lost.
+        rc, err = await _git(["reset", "--hard", "--quiet", f"origin/{branch}"], dir_path)
+        if rc != 0:
+            _rollback()
+            return f"adopt failed (checkout of origin/{branch}) in {dir_path}: {err or 'unknown error'}"
+
+    log.info(
+        "Vault sync: adopted pre-existing content in %s (branch %s, cloned remote history "
+        "underneath it; nothing deleted) — %s",
+        dir_path.name, branch, _redact(url).split("@")[-1][:80],
+    )
     return None
 
 
@@ -235,8 +382,8 @@ async def campaign_sync(
     rc, status = await _git(["status", "--porcelain", *scope_args], dir_path)
     if rc != 0:
         return False, False, f"status failed: {status}"
-    pushed = False
-    if status.strip():
+    dirty = bool(status.strip())
+    if dirty:
         for args in (
             ["add", "-A", *scope_args],
             ["commit", "--quiet", "-m", "session notes update"],
@@ -244,6 +391,15 @@ async def campaign_sync(
             rc, err = await _git(args, dir_path)
             if rc != 0:
                 return False, True, f"commit failed: {err or 'unknown error'}"
+
+    # A worktree can be clean and still be AHEAD of the remote: a commit whose
+    # push failed twice, and the commit _adopt_existing_dir() made, both leave
+    # nothing dirty — and the dirty check alone was what decided whether to push,
+    # so such a commit sat on the bot forever while the vault looked healthy and
+    # the notes it held never reached Obsidian (P5 §8).
+    unpushed = await _unpushed_commits(dir_path, branch)
+    pushed = False
+    if dirty or unpushed:
         rc, err = await _git(["push", "--quiet", "origin", branch], dir_path)
         if rc != 0:
             # Remote advanced meanwhile → rebase and retry once.
@@ -263,13 +419,23 @@ async def campaign_sync(
                 log.warning("Vault sync: %s push failed: %s", dir_path.name, err)
                 return False, True, f"push failed: {err or 'unknown error'}"
         pushed = True
-        log.info("Vault sync: %s pushed session-note commit to origin/%s", dir_path.name, branch)
+        log.info("Vault sync: %s pushed %s to origin/%s",
+                 dir_path.name, "session-note commit" if dirty else f"{unpushed} unpushed commit(s)",
+                 branch)
 
     _, after = await _git(["rev-parse", "HEAD"], dir_path)
-    index_changed = before.strip() != after.strip() or bool(status.strip())
+    index_changed = before.strip() != after.strip() or dirty or unpushed > 0
     if index_changed and not pushed:
         log.info("Vault sync: %s pulled remote changes", dir_path.name)
     return True, index_changed, None
+
+
+async def _unpushed_commits(dir_path: pathlib.Path, branch: str) -> int:
+    """How many local commits ``origin/<branch>`` does not have (0 when unanswerable)."""
+    rc, out = await _git(["rev-list", "--count", f"origin/{branch}..HEAD"], dir_path)
+    if rc != 0 or not out.strip().isdigit():
+        return 0
+    return max(0, int(out.strip()))
 
 
 async def vault_sync_loop() -> None:
