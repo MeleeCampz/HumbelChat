@@ -778,6 +778,190 @@ class TestRemindNextSessionEcho:
         assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
 
 
+class TestUploadKbReply:
+    """§C/§D/§F: the filename came back raw, the download error text came from a
+    transport, and the chunk estimate read the whole stored file back to count it."""
+
+    async def _upload(self, attachment, url=None, kb=None):
+        from unittest.mock import AsyncMock, patch
+        from commands.kb_commands import handle_upload_kb
+
+        ix = make_ix()
+        with patch("kb.storage.KB_PATH", kb), \
+             patch("kb.retrievers.update_kb_document", AsyncMock(return_value=True)):
+            await handle_upload_kb(ix, attachment=attachment, url=url)
+        return bodies(ix)
+
+    async def test_oversized_attachment_names_the_file_safely(self, tmp_path):
+        att = MagicMock()
+        att.filename = "@everyone.png"
+        att.size = 21 * 1024 * 1024
+        att.read = AsyncMock(return_value=b"x")
+        parts = await self._upload(att, kb=tmp_path)
+        assert any("too large" in p for p in parts)
+        assert not any("@everyone" in p for p in parts)
+
+    async def test_the_download_failure_does_not_quote_the_transport(self, tmp_path):
+        """§D: the transport's own words came back out of the reply.
+
+        The URL the user typed is theirs — echoing it (clamped) is fine. What is
+        not fine is the exception's sentence: a transport quotes the URL it
+        reached, and a redirect means that is not the URL that was typed. The
+        measured shape put a query string with a token into a public message.
+        """
+        from unittest.mock import patch
+        from commands.kb_commands import handle_upload_kb
+
+        ix = make_ix()
+        typed = "https://example.com/report.txt"
+        with patch(
+            "utils.url_fetch.fetch_url",
+            side_effect=OSError("connect to https://cdn.internal/get?token=sekret failed"),
+        ):
+            await handle_upload_kb(ix, attachment=None, url=typed)
+        assert any("Failed to download" in p for p in bodies(ix))
+        assert not any("sekret" in p for p in bodies(ix)), bodies(ix)
+        assert any(typed in p for p in bodies(ix)), "the user's own URL should still be named"
+
+    async def test_the_chunk_estimate_does_not_read_the_file_back(self, tmp_path):
+        """§F: the reply used to read the stored file back — up to the 20 MB the
+        upload guard above allows — only to divide its length by CHUNK_TARGET,
+        inside `except Exception: pass`. The byte count was already in hand
+        (`summary["size"]`, measured by the validator that wrote the file), the
+        read was a second full pass over the file for a display number, and when
+        it failed the chunk count silently disappeared from the reply.
+
+        The stand-in validator returns a summary for a path that is NOT on disk:
+        the estimate must come from the summary either way.
+        """
+        from unittest.mock import AsyncMock, patch
+        from config.settings import CHUNK_TARGET
+        from commands.kb_commands import handle_upload_kb
+
+        att = MagicMock()
+        att.filename = "big.txt"
+        att.size = 300_000
+        att.read = AsyncMock(return_value=b"a" * 300_000)
+
+        summary = {"name": "big.txt", "size": 300_000, "sha256": "abc123def"}
+        ix = make_ix()
+        with patch(
+            "commands.kb_commands.validate_upload_async",
+            new=AsyncMock(return_value=(tmp_path / "kb" / "big.txt", summary)),
+        ):
+            await handle_upload_kb(ix, attachment=att, url=None)
+
+        parts = bodies(ix)
+        assert any("stored" in p for p in parts), parts
+        expected = 300_000 // int(CHUNK_TARGET)
+        assert any(f"approx {expected} chunks" in p for p in parts), parts
+
+
+class TestKbReportAndListing:
+    """§A/§C: the two KB commands whose whole answer is a report."""
+
+    async def test_a_reindex_report_longer_than_one_message_is_not_truncated(
+        self, temp_kb_dir, monkeypatch, caplog
+    ):
+        """A rebuild report is assembled by interpolation — nothing bounds its
+        length by construction. Before this package the finished report was EDITED
+        as one string: everything past 2000 characters was silently cut on the one
+        command that reports the whole KB.
+        """
+        from tests._shared import Interaction
+        import commands.kb_commands as cmd
+
+        # `default_method` is imported inside the handler from kb.retrievers, so
+        # that is the attribute to aim at. A strategy name is normally short; this
+        # is how a report longer than one message reaches the delivery code at all.
+        monkeypatch.setattr("kb.retrievers.default_method", lambda: "s" * 3000)
+        idx = MagicMock()
+        idx.count.return_value = 1234
+        idx.is_empty.return_value = False
+        idx.search = AsyncMock(return_value=[MagicMock()])
+        store = AsyncMock()
+        store.load = AsyncMock(return_value=idx)
+        store.shutdown = AsyncMock()
+        store.get_index = MagicMock(return_value=idx)
+
+        ix = Interaction(channel_id=55, guild_id=1)
+        await ix.response.defer(ephemeral=True)
+        posted: list[str] = []
+
+        async def _chan(content, **kw):
+            posted.append(str(content))
+            return MagicMock()
+
+        ix.channel = MagicMock(id=55, send=_chan)
+
+        with patch("kb.index.KBIndexStore", return_value=store), \
+             patch("config.settings.KB_PATH", temp_kb_dir), \
+             patch("kb.retrievers.retrieve_kb_documents", new=AsyncMock(return_value=[MagicMock()])), \
+             caplog.at_level("INFO", logger="bot.commands.kb"):
+            await cmd.handle_reindex_kb(ix)
+
+        # What Discord was given: the placeholder, the part edited onto it, and
+        # the tail parts posted as ordinary messages.
+        texts = (
+            [m.content for m in ix.followup.messages]
+            + [e for m in ix.followup.messages for e in m.edits]
+            + posted
+        )
+        assert any("Successfully rebuilt" in t for t in texts), texts
+        assert all(len(t) <= 2000 for t in texts), [len(t) for t in texts]
+        # Nothing was cut: the report's own content survives the split in full.
+        assert "".join(texts).count("s") >= 3000, [len(t) for t in texts]
+        assert any("part 1 edited in place" in r.getMessage() for r in caplog.records), \
+            "the fan-out was not logged — a silently cut report is invisible in the logs"
+
+    async def test_an_empty_folder_says_so_rather_than_posting_a_bare_header(
+        self, temp_kb_dir, tmp_path
+    ):
+        from tests._shared import Interaction
+        import commands.kb_commands as cmd
+
+        empty = tmp_path / "empty_kb"
+        empty.mkdir()
+        ix = Interaction(channel_id=55, guild_id=1)
+        await ix.response.defer(ephemeral=True)
+        ix.channel = MagicMock(id=55)
+
+        with patch("config.settings.KB_PATH", empty):
+            await cmd.handle_list_kb_docs(ix)
+
+        assert any("(no files found)" in t for t in ix._sent), ix._sent
+        assert all(len(t) <= 2000 for t in ix._sent), [len(t) for t in ix._sent]
+
+    async def test_the_subfolder_view_quotes_the_requested_path_safely(self, temp_kb_dir):
+        from tests._shared import Interaction
+        import commands.kb_commands as cmd
+
+        ix = Interaction(channel_id=55, guild_id=1)
+        await ix.response.defer(ephemeral=True)
+        ix.channel = MagicMock(id=55)
+
+        with patch("config.settings.KB_PATH", temp_kb_dir):
+            await cmd.handle_list_kb_docs(ix, subfolder_path="subfolder")
+
+        assert any("subfolder" in t for t in ix._sent), ix._sent
+        assert all(len(t) <= 2000 for t in ix._sent), [len(t) for t in ix._sent]
+
+    async def test_a_subfolder_path_cannot_become_a_live_ping(self, temp_kb_dir):
+        """`subfolder_path` is a slash option and it is echoed in the header."""
+        from tests._shared import Interaction
+        import commands.kb_commands as cmd
+
+        ix = Interaction(channel_id=55, guild_id=1)
+        await ix.response.defer(ephemeral=True)
+        ix.channel = MagicMock(id=55)
+
+        with patch("config.settings.KB_PATH", temp_kb_dir):
+            await cmd.handle_list_kb_docs(ix, subfolder_path="docs` @everyone <@123456789>")
+
+        assert not any("@everyone" in t for t in ix._sent), ix._sent
+        assert not any("<@123456789>" in t for t in ix._sent), ix._sent
+
+
 class TestSessionEchoSites:
     """§B in the two session replies that quote an attachment name or a session name.
 

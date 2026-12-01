@@ -8,6 +8,7 @@ import pathlib
 import discord
 import httpx
 
+from bot_core import channel_delivery as cd
 from kb.storage import (
     ALLOWED_EXTENSIONS,
     _infer_extension,
@@ -45,9 +46,11 @@ async def handle_upload_kb(
         # reject oversized attachments from metadata instead of buffering the
         # whole file in memory before validate_upload_async checks it.
         if (attachment.size or 0) > UPLOAD_MAX_DOWNLOAD_BYTES:
-            await interaction.followup.send(
-                f"⚠️ `{fname}` is too large: {attachment.size:,} bytes "
-                f"(max {UPLOAD_MAX_DOWNLOAD_BYTES:,})."
+            await cd.reply_to_interaction(
+                interaction,
+                f"⚠️ `{cd.echo(fname, 120)}` is too large: {attachment.size:,} bytes "
+                f"(max {UPLOAD_MAX_DOWNLOAD_BYTES:,}).",
+                label="/upload_kb",
             )
             return
         data = await attachment.read()
@@ -63,20 +66,39 @@ async def handle_upload_kb(
                 timeout=UPLOAD_DOWNLOAD_TIMEOUT,
             )
         except url_fetch.UnsafeUrlError as exc:
-            await interaction.followup.send(f"⚠️ URL not allowed: {exc}")
+            await cd.reply_to_interaction(
+                interaction,
+                f"⚠️ URL not allowed: {cd.error_phrase(exc, own=True)}",
+                label="/upload_kb",
+            )
             return
         except url_fetch.UrlTooLargeError as exc:
-            await interaction.followup.send(f"⚠️ Remote file too large: {exc}")
+            await cd.reply_to_interaction(
+                interaction,
+                f"⚠️ Remote file too large: {cd.error_phrase(exc, own=True)}",
+                label="/upload_kb",
+            )
             return
         except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
-            await interaction.followup.send(
-                f"⚠️ Failed to download `{url[:120]}`: {exc.__class__.__name__}"
+            # §D: the URL is the user's, the exception text is a transport's — and
+            # a transport's text QUOTES THE URL BACK ("connect to
+            # https://host/path?token=… failed"), so echoing both put the option in
+            # the channel twice, the second time through a channel this command
+            # cannot control. The URL is echoed once, clamped; the reason is the
+            # class name, and the full text is in the log.
+            log.warning("/upload_kb: download of %r failed: %s", url, exc)
+            await cd.reply_to_interaction(
+                interaction,
+                f"⚠️ Failed to download `{cd.echo(url, 120)}`: {cd.error_phrase(exc)}",
+                label="/upload_kb",
             )
             return
         fname = url.split("?")[0].split("/")[-1] or "remote_file"
     else:
-        await interaction.followup.send(
-            "Please provide either a URL or file attachment for /upload_kb."
+        await cd.reply_to_interaction(
+            interaction,
+            "Please provide either a URL or file attachment for /upload_kb.",
+            label="/upload_kb",
         )
         return
 
@@ -84,32 +106,42 @@ async def handle_upload_kb(
     try:
         dest, summary, indexed = await store_upload_bytes(data, filename=fname, subfolder=subfolder)
     except ValueError as exc:
-        await interaction.followup.send(f"Upload rejected: **{exc}**")
+        await cd.reply_to_interaction(
+            interaction, f"Upload rejected: {cd.error_phrase(exc, own=True)}",
+            label="/upload_kb",
+        )
         return
     except FileNotFoundError as exc:
-        await interaction.followup.send(f"KB storage not found: **{exc}**")
+        await cd.reply_to_interaction(
+            interaction, f"KB storage not found: {cd.error_phrase(exc, own=True)}",
+            label="/upload_kb",
+        )
         return
 
     index_note = "Indexed for search." if indexed else "⚠️ Not auto-indexed — run `/reindex_kb` to make it searchable."
 
     # --- step 5: reply with summary ---
+    # §F: this used to read the file BACK off disk (up to the whole 20 MB the
+    # guard above allows) to divide its length by CHUNK_TARGET, inside
+    # `except Exception: pass` — a read that could only ever fail on a file this
+    # code had just written, and whose failure silently dropped the chunk count.
+    # summary["size"] is the byte count validate_upload_async already measured.
     approx_chunks_display = ""
     try:
         from config.settings import CHUNK_TARGET
-        n = len(await asyncio.to_thread(
-            pathlib.Path(dest).read_text, encoding="utf-8", errors="replace"
-        ))
         if CHUNK_TARGET:
-            approx_chunks_display = f" (approx {n // CHUNK_TARGET} chunks)"
-    except Exception:
+            approx_chunks_display = f" (approx {summary['size'] // CHUNK_TARGET} chunks)"
+    except Exception:  # noqa: BLE001 — a display number must not fail an upload
         pass
 
-    await interaction.followup.send(
-        f"✅ **upload_kb** stored `{summary['name']}` ({summary['size']:,} bytes)\n"
-        f"Location: ``{dest.name}``\n"
-        f"Hash SHA256 prefix: ``{summary['sha256']}...``\n"
+    await cd.reply_to_interaction(
+        interaction,
+        f"✅ **upload_kb** stored `{cd.echo(summary['name'], 120)}` ({summary['size']:,} bytes)\n"
+        f"Location: ``{cd.echo(dest.name, 160)}``\n"
+        f"Hash SHA256 prefix: ``{cd.echo(summary['sha256'], 64)}...``\n"
         f"Auto-chunked.{approx_chunks_display}\n"
-        f"{index_note}"
+        f"{index_note}",
+        label="/upload_kb",
     )
 
 
@@ -161,8 +193,13 @@ async def handle_message_uploads(message: discord.Message) -> None:
             )
             continue
         if (attachment.size or 0) > UPLOAD_MAX_DOWNLOAD_BYTES:
+            # §B/§C: the filename is the uploader's text, and this is a CHANNEL
+            # message (not ephemeral) — a 255-character name (Discord's own limit)
+            # made a 291-character reply Discord rejects, and a name containing
+            # `@everyone` would have been sent unescaped on a path that carries no
+            # mention policy at all.
             await channel.send(
-                f"⚠️ `{fname}` is too large: {attachment.size:,} bytes "
+                f"⚠️ `{cd.echo(fname, 160)}` is too large: {attachment.size:,} bytes "
                 f"(max {UPLOAD_MAX_DOWNLOAD_BYTES:,}). Use `/upload_kb` with a URL instead."
             )
             continue
@@ -170,10 +207,18 @@ async def handle_message_uploads(message: discord.Message) -> None:
         try:
             dest, summary, indexed = await store_upload_bytes(data, filename=fname)
         except ValueError as exc:
-            await channel.send(f"Upload rejected: **{exc}**")
+            # §B/§D: validate_upload's rejection sentence QUOTES THE FILENAME back
+            # ("… but that extension is not supported: @everyone.md"), and this is
+            # a channel message with no mention policy — the leak P6 §D closed in
+            # the validator was still open at this caller.
+            await channel.send(
+                f"Upload rejected: **{cd.echo(cd.error_phrase(exc, own=True), 600)}**"
+            )
             continue
         except FileNotFoundError as exc:
-            await channel.send(f"KB storage not found: **{exc}**")
+            await channel.send(
+                f"KB storage not found: **{cd.error_phrase(exc, own=True)}**"
+            )
             return
         index_note = ("Indexed for search." if indexed
                      else "⚠️ Not auto-indexed — run `/reindex_kb` to make it searchable.")
@@ -210,7 +255,6 @@ async def handle_list_kb_docs(interaction: discord.Interaction,
     """
     from config.settings import KB_PATH
     from kb.storage import kb_scan_root
-    from utils.response_splitter import send_long_response
 
     await interaction.response.defer()
 
@@ -218,20 +262,22 @@ async def handle_list_kb_docs(interaction: discord.Interaction,
         try:
             scan_root = kb_scan_root(KB_PATH, subfolder_path)
         except ValueError:
-            await interaction.followup.send(
-                "⚠️ That path is outside the knowledge base."
+            await cd.reply_to_interaction(
+                interaction,
+                f"⚠️ That path is outside the knowledge base: {cd.echo(subfolder_path, 120)}",
+                label="/list_kb_docs",
             )
             return
         # Subfolder view: recurse into that path (P0 #4: off the event loop)
         docs = await list_kb_files_async(KB_PATH, subfolder=subfolder_path, recursive=True)
         lines: list[str] = [
-            f"**Knowledge Base** documents — `{subfolder_path}`",
+            f"**Knowledge Base** documents — `{cd.echo(subfolder_path, 160)}`",
             "📂 **Subdirectories:**",
         ]
         # Show nested directories within the subfolder (already confined to KB_PATH)
         subdirs = await asyncio.to_thread(get_root_directories, scan_root)
         for d in sorted(subdirs):
-            lines.append(f"  📂 `{d}`")
+            lines.append(f"  📂 `{cd.echo(d, 160)}`")
     else:
         # Root view: show directories + root-level files only (P0 #4: off the event loop)
         docs = await list_kb_files_async(KB_PATH, subfolder=None, recursive=False)
@@ -241,12 +287,12 @@ async def handle_list_kb_docs(interaction: discord.Interaction,
             "📁 **Root directories:**",
         ]
         for d in sorted(dirs):
-            lines.append(f"  📂 `{d}`")
+            lines.append(f"  📂 `{cd.echo(d, 160)}`")
 
     if not docs:
         lines.append("")
         lines.append("(no files found)")
-        await send_long_response(interaction, "\n".join(lines))
+        await cd.reply_to_interaction(interaction, "\n".join(lines), label="/list_kb_docs")
         return
 
     # --- unified file listing (same format for both views) ---
@@ -261,12 +307,14 @@ async def handle_list_kb_docs(interaction: discord.Interaction,
         name = doc.get("name", doc.get("filename", "unknown"))
         sha8 = str(doc.get("sha256", "?"))[:8]
         date = str(doc.get("modified", "?"))[:10]
-        lines.append(f"  • `{name}` — {size_kb:.1f} KB — {date} — sha:`{sha8}...`")
+        lines.append(
+            f"  • `{cd.echo(name, 160)}` — {size_kb:.1f} KB — {date} — sha:`{sha8}...`"
+        )
 
     if len(docs) > 30:
         lines.append(f"\n… and {len(docs) - 30} more documents.")
 
-    await send_long_response(interaction, "\n".join(lines))
+    await cd.reply_to_interaction(interaction, "\n".join(lines), label="/list_kb_docs")
 
 
 async def handle_reindex_kb(interaction: discord.Interaction) -> None:
@@ -360,11 +408,13 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
                 else:
                     msg_parts.append("   • ⚠️ Retrieval returned 0 documents for a sample query")
             except Exception as re:
-                msg_parts.append(f"   • ⚠️ Retrieval sanity check failed: {re}")
+                msg_parts.append(
+                    f"   • ⚠️ Retrieval sanity check failed: {cd.error_phrase(re)}"
+                )
 
     except Exception as e:
         log.error("Reindexing failed: %s", e, exc_info=True)
-        msg_parts = [f"❌ Failed to reindex KB: **{e}**"]
+        msg_parts = [f"❌ Failed to reindex KB: {cd.error_phrase(e)}"]
 
     # Final result IN PLACE on the progress message; only if that edit fails
     # does it degrade — and it degrades OUTSIDE the interaction, not onto a
@@ -376,12 +426,26 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
     # by design — and that send was not even wrapped, so it raised (audit
     # 2026-11-30).  An ordinary channel message has no such window.
     text = "\n".join(msg_parts)
+    parts = cd.message_parts(text)
     try:
-        await progress_msg.edit(content=text)
+        await progress_msg.edit(content=parts[0])
+        edited = True
     except Exception as exc:  # noqa: BLE001 — degrade to a plain channel message
         log.warning("final in-place edit failed (%s) — posting the report as a channel message", exc)
-        from bot_core.channel_delivery import post_outside_interaction
-        if not await post_outside_interaction(interaction, text, label="/reindex_kb"):
+        edited = False
+    if edited and len(parts) > 1:
+        # An EDIT carries one message's worth of text. The rest of a long report
+        # has to leave as ordinary messages, or the report is silently truncated
+        # at 2000 characters on the one command that reports the whole KB. Each
+        # tail part is posted as itself, so its [i/n] counter stays true.
+        log.info("/reindex_kb: report is %d characters — part 1 edited in place, %d part(s) posted",
+                 len(text), len(parts) - 1)
+        for extra in parts[1:]:
+            if not await cd.post_outside_interaction(interaction, extra, label="/reindex_kb"):
+                log.error("/reindex_kb: part %r of the report could not be posted", extra[:20])
+                break
+    if not edited:
+        if not await cd.post_outside_interaction(interaction, text, label="/reindex_kb"):
             log.error("/reindex_kb: the finished report could not be posted to channel %s — "
                       "the rebuild itself is on disk and live, check the index with /sync_kb",
                       getattr(interaction, "channel_id", None))
@@ -403,7 +467,12 @@ async def handle_sync_kb(interaction: discord.Interaction) -> None:
         idx, report = await sync_kb_store()
     except Exception as e:
         log.error("KB sync failed: %s", e, exc_info=True)
-        await interaction.followup.send(f"❌ KB sync failed: **{e}**")
+        # §D: a sync failure is an OSError / embedder / sqlite error, and its text
+        # carries a filesystem path or a backend response. The traceback is logged
+        # above; the channel gets the class name.
+        await cd.reply_to_interaction(
+            interaction, f"❌ KB sync failed: {cd.error_phrase(e)}", label="/sync_kb",
+        )
         return
 
     changed = report.get("changed_count", 0)
@@ -456,13 +525,11 @@ async def handle_sync_kb(interaction: discord.Interaction) -> None:
             + " — run again or use `/reindex_kb`."
         )
 
-    # Hard ceiling on top of the caps: the report is sent in Discord-sized
-    # pieces, so an unexpectedly huge diff can never fail the send.
-    from utils.response_splitter import split_long_message
-    text = "\n".join(lines)
-    if len(text) <= 1990:
-        await interaction.followup.send(text)
-    else:
-        pieces = split_long_message(text, "")
-        for i, piece in enumerate(pieces, start=1):
-            await interaction.followup.send(f"[{i}/{len(pieces)}] {piece}")
+    # Hard ceiling on top of the caps: the report is sent in Discord-sized pieces,
+    # so an unexpectedly huge diff can never fail the send. P9 §G: this used to be
+    # the command's own 1990 constant plus its own split-and-number loop — the same
+    # three lines as two other commands, with a cap the delivery surface already
+    # publishes.
+    await cd.reply_to_interaction(
+        interaction, "\n".join(lines), label="/sync_kb",
+    )

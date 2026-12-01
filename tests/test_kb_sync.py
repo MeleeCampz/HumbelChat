@@ -260,12 +260,29 @@ class TestSyncKbCommand:
         assert any("backend may be down" in s and "`x.md`" in s for s in ix._sent)
 
     @pytest.mark.asyncio
-    async def test_exception_reported(self):
+    async def test_exception_reported(self, caplog):
         ix = Interaction()
-        with patch("kb.retrievers.sync_kb_store", AsyncMock(side_effect=RuntimeError("boom"))):
+        with caplog.at_level(logging.ERROR, logger="bot.commands.kb"):
+            with patch("kb.retrievers.sync_kb_store", AsyncMock(side_effect=RuntimeError("boom"))):
+                from commands.kb_commands import handle_sync_kb
+                await handle_sync_kb(ix)
+        # P9 §D changed WHAT the channel is told: the reply used to carry the raw
+        # exception text, so a transport failure inside a sync posted its message —
+        # with a URL, a backend response body, or a filesystem path in it. The
+        # channel gets that the sync failed and why in class terms; the reason goes
+        # to the log, which is where the traceback already was.
+        assert any("KB sync failed" in s for s in ix._sent)
+        assert any("boom" in r.getMessage() for r in caplog.records)
+
+    async def test_exception_text_not_posted_to_channel(self):
+        # P9 §D: the failure's own words stay out of the public reply.
+        ix = Interaction()
+        secret = "postgres://bot:hunter2@db.internal/kb"
+        with patch("kb.retrievers.sync_kb_store", AsyncMock(side_effect=OSError(secret))):
             from commands.kb_commands import handle_sync_kb
             await handle_sync_kb(ix)
-        assert any("KB sync failed" in s and "boom" in s for s in ix._sent)
+        assert any("KB sync failed" in s for s in ix._sent)
+        assert not any(secret in s for s in ix._sent)
 
     def test_handler_exists(self):
         from commands.kb_commands import handle_sync_kb
