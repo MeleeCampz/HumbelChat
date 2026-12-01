@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import bot_core.image_backend as backend  # the 4070 face (moved out of images.py in P11)
 import bot_core.images as images
 import bot_core.session_images as si
 from bot_core.channel_delivery import ChannelNotDeliverableError
@@ -126,7 +127,7 @@ def _chan(monkeypatch, *, deliverable: bool = True):
 def _enabled(monkeypatch):
     """Feature on + image model configured (per-test opt-out available)."""
     monkeypatch.setattr(si, "SESSION_IMAGES", True)
-    monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
+    monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
 
 
 # ── Gates ────────────────────────────────────────────────────────────────
@@ -141,7 +142,7 @@ class TestGates:
         chan.send.assert_not_awaited()
 
     async def test_no_image_model_does_nothing(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(images, "IMAGE_MODEL", "")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "")
         calls = _patch_pipeline(monkeypatch)
         chan, _p = _chan(monkeypatch)
         await si.generate_session_highlights(_session(tmp_path), 123)

@@ -420,7 +420,7 @@ async def on_ready() -> None:
     # between switch and restore, put it back to rag mode (reranker/embedder
     # up) — idempotent no-op when already rag. Tracked background task so a
     # slow helper/docker start never delays the gateway.
-    from bot_core.images import heal_gpu_mode_on_start
+    from bot_core.image_backend import heal_gpu_mode_on_start
     spawn_tracked_task(heal_gpu_mode_on_start(), name="gpu-mode-heal")
 
     # #19: Obsidian vault sync — clone/pull (and for the campaign vault,

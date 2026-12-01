@@ -294,7 +294,7 @@ class TestDenseLegGate:
 
     def test_images_notify_helper_drives_retrievers(self):
         """bot_core/images.py wires the switch result into retrieval."""
-        from bot_core.images import _notify_retrievers_gpu_mode
+        from bot_core.image_backend import _notify_retrievers_gpu_mode
         _notify_retrievers_gpu_mode("image")
         assert R.get_gpu_mode() == "image"
         _notify_retrievers_gpu_mode("rag")

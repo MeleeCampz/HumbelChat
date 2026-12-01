@@ -22,6 +22,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
+import bot_core.image_backend as backend
 import bot_core.images as images
 from bot_core import prompt_profile
 from commands.generate_image_command import handle_generate_image_command
@@ -71,18 +72,18 @@ def _resp_json(payload: dict, status: int = 200):
 
 @pytest.fixture(autouse=True)
 def _reset_gen_state():
-    images._gen_lock = type(images._gen_lock)()
-    images._mode_switched_at = 0.0
-    images._last_bot_switch_at = 0.0
-    images._hold_started_at = 0.0
-    images._bot_switched = False
-    images._background_tasks.clear()
+    backend._gen_lock = type(backend._gen_lock)()
+    backend._mode_switched_at = 0.0
+    backend._last_bot_switch_at = 0.0
+    backend._hold_started_at = 0.0
+    backend._bot_switched = False
+    backend._background_tasks.clear()
     yield
 
 
 class TestImageGenConfigured:
     def test_true_when_model_set(self, monkeypatch):
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
         assert images.image_gen_configured() is True
 
     def test_negative_prompt_suppresses_duplicate_figures(self):
@@ -95,7 +96,7 @@ class TestImageGenConfigured:
             assert needle in d, needle
 
     def test_false_when_empty(self, monkeypatch):
-        monkeypatch.setattr(images, "IMAGE_MODEL", "")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "")
         assert images.image_gen_configured() is False
 
 
@@ -121,9 +122,9 @@ class TestClientSplit:
     """Two backends, two clients — rewriting talks to CHAT, painting to IMAGE."""
 
     def test_image_client_uses_image_backend(self, monkeypatch):
-        monkeypatch.setattr(images, "IMAGE_INFER_URL", "http://image-host:8888/v1")
-        monkeypatch.setattr(images, "IMAGE_INFER_API_KEY", "img-key")
-        c = images._image_client()
+        monkeypatch.setattr(backend, "IMAGE_INFER_URL", "http://image-host:8888/v1")
+        monkeypatch.setattr(backend, "IMAGE_INFER_API_KEY", "img-key")
+        c = backend._image_client()
         assert str(c.base_url).rstrip("/") == "http://image-host:8888/v1"
         assert c.api_key == "img-key"
 
@@ -137,9 +138,9 @@ class TestClientSplit:
     def test_image_client_uses_image_backend_settings(self, monkeypatch):
         # The fallback to INFER_* happens in config/settings.py (import time);
         # the module must read the IMAGE_* settings, never the chat ones.
-        monkeypatch.setattr(images, "IMAGE_INFER_URL", "http://chat-host:8888/v1")
-        monkeypatch.setattr(images, "IMAGE_INFER_API_KEY", "chat-key")
-        c = images._image_client()
+        monkeypatch.setattr(backend, "IMAGE_INFER_URL", "http://chat-host:8888/v1")
+        monkeypatch.setattr(backend, "IMAGE_INFER_API_KEY", "chat-key")
+        c = backend._image_client()
         assert str(c.base_url).rstrip("/") == "http://chat-host:8888/v1"
 
 
@@ -695,105 +696,105 @@ class TestModeSwitching:
     """The gpu-switch helper contract (GPU_SWITCH_URL → POST/GET /mode)."""
 
     async def test_switch_to_image_mode_posts_helper(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
         calls: list[str] = []
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient(calls, [_resp_json({"ok": True, "mode": "image", "detail": "d"})]))
-        await images._switch_gpu_mode("image")
+        await backend._switch_gpu_mode("image")
         assert calls == ["POST http://gpu-switch:8080/mode"]
 
     async def test_switch_to_rag_hits_the_helper(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
         calls: list[str] = []
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient(calls))
-        await images._switch_gpu_mode("rag")
+        await backend._switch_gpu_mode("rag")
         assert calls == ["POST http://gpu-switch:8080/mode"]
 
     async def test_http_error_becomes_imagegenerror(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient([], [_resp_json({}, status=500)]))
         with pytest.raises(images.ImageGenError, match="gpu-switch"):
-            await images._switch_gpu_mode("image")
+            await backend._switch_gpu_mode("image")
 
     async def test_no_helper_url_image_mode_raises_manual_hint(self, monkeypatch):
         """Manual fallback contract: without GPU_SWITCH_URL the bot refuses to
         paint rather than generating in rag mode; the hint names the script."""
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "")
         with pytest.raises(images.ImageGenError, match="gpu_switch.sh image"):
-            await images._switch_gpu_mode("image")
+            await backend._switch_gpu_mode("image")
 
     async def test_rag_restore_is_best_effort_and_never_raises(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "_switch_gpu_mode",
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "_switch_gpu_mode",
                             AsyncMock(side_effect=images.ImageGenError("helper down")))
-        await images._restore_rag_after_painting()  # must NOT raise
+        await backend._restore_rag_after_painting()  # must NOT raise
 
 
 class TestEnsureImageMode:
     async def test_rag_mode_switches_then_loads(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
         calls: list[str] = []
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient(calls, [
                                 _resp_json({"mode": "rag"}),          # GET /mode
                                 _resp_json({"ok": True, "mode": "image"}),  # POST /mode
                             ]))
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": False}))
         loaded = AsyncMock()
-        monkeypatch.setattr(images, "_ensure_image_loaded", loaded)
-        await images.ensure_image_mode()
+        monkeypatch.setattr(backend, "_ensure_image_loaded", loaded)
+        await backend.ensure_image_mode()
         assert calls == ["GET http://gpu-switch:8080/mode",
                          "POST http://gpu-switch:8080/mode"]
         loaded.assert_awaited_once()
 
     async def test_image_mode_with_model_resident_skips_switch_and_load(self, monkeypatch):
         """Back-to-back generations inside the hold window: no switch, no load."""
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
         calls: list[str] = []
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient(calls, [_resp_json({"mode": "image"})]))
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": True, "resident_mib": 12456}))
         loaded = AsyncMock()
-        monkeypatch.setattr(images, "_ensure_image_loaded", loaded)
-        await images.ensure_image_mode()
+        monkeypatch.setattr(backend, "_ensure_image_loaded", loaded)
+        await backend.ensure_image_mode()
         assert calls == ["GET http://gpu-switch:8080/mode"]  # GET only — no POST
         loaded.assert_not_awaited()
 
     async def test_no_helper_url_delegates_to_manual_load(self, monkeypatch):
         """GPU_SWITCH_URL empty: ensure_image_mode skips the switch step and
         relies on the load path (the manual gpu_switch.sh image window)."""
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "")
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "")
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": False}))
         loaded = AsyncMock()
-        monkeypatch.setattr(images, "_ensure_image_loaded", loaded)
-        await images.ensure_image_mode()  # no switch attempted, no raise
+        monkeypatch.setattr(backend, "_ensure_image_loaded", loaded)
+        await backend.ensure_image_mode()  # no switch attempted, no raise
         loaded.assert_awaited_once()
 
 
 class TestGenerateImage:
     async def test_success_returns_png_and_restores_rag(self, monkeypatch):
         """Happy path: image mode ensured, image generated, rag mode restored."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
-        monkeypatch.setattr(images, "IMAGE_DEFAULT_SIZE", 512)
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "ensure_image_mode", AsyncMock())
-        monkeypatch.setattr(images, "_restore_rag_after_painting", AsyncMock())
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
+        monkeypatch.setattr(backend, "IMAGE_DEFAULT_SIZE", 512)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "ensure_image_mode", AsyncMock())
+        monkeypatch.setattr(backend, "_restore_rag_after_painting", AsyncMock())
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         out = await images.generate_image("a bird")
         assert out == _PNG
-        images.ensure_image_mode.assert_awaited_once()
-        images._restore_rag_after_painting.assert_awaited_once()
+        backend.ensure_image_mode.assert_awaited_once()
+        backend._restore_rag_after_painting.assert_awaited_once()
         # generation used the default size + configured model, on the image client
         _, kwargs = client.images.generate.call_args
         assert kwargs["model"] == "unsloth/Qwen-Image-2.1-Turbo-GGUF"
@@ -801,10 +802,10 @@ class TestGenerateImage:
 
     async def test_on_phase_reports_loading_then_painting(self, monkeypatch):
         """Stall visibility: callers get phase updates around the switch+load."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
-        monkeypatch.setattr(images, "IMAGE_DEFAULT_SIZE", 512)
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
+        monkeypatch.setattr(backend, "IMAGE_DEFAULT_SIZE", 512)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": False}))
 
         order: list[str] = []
@@ -815,14 +816,14 @@ class TestGenerateImage:
         async def fake_load() -> None:
             order.append("load")
 
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
-        monkeypatch.setattr(images, "_ensure_image_loaded", fake_load)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_ensure_image_loaded", fake_load)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         async def on_phase(name: str) -> None:
             order.append(name)
@@ -832,45 +833,45 @@ class TestGenerateImage:
         assert order == ["switch:image", "loading", "load", "painting", "switch:rag"]
 
     async def test_hold_zero_switches_back_immediately(self, monkeypatch):
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 0)
-        monkeypatch.setattr(images, "ensure_image_mode", AsyncMock())
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 0)
+        monkeypatch.setattr(backend, "ensure_image_mode", AsyncMock())
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         await images.generate_image("a")
         sw.assert_awaited_once_with("rag")
 
     async def test_hold_defers_the_switch_back_and_fires(self, monkeypatch):
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 0.2)
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 0.2)
 
         # The real ensure_image_mode switches the card (that is what earns the
         # hold) — the fake must do the same.
         async def fake_ensure(on_phase=None):
-            images._bot_switched = True
+            backend._bot_switched = True
 
-        monkeypatch.setattr(images, "ensure_image_mode", fake_ensure)
+        monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         await images.generate_image("a")
         sw.assert_not_awaited()  # held — the deferred task is pending
-        assert images._hold_started_at > 0
+        assert backend._hold_started_at > 0
         for _ in range(50):
             await asyncio.sleep(0.05)
             if sw.await_count:
@@ -880,27 +881,27 @@ class TestGenerateImage:
     async def test_hold_reentered_defers_restore_again(self, monkeypatch):
         """If a new generation re-entered image mode during the hold window,
         the pending restore must NOT kill it — it reschedules itself."""
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 0.2)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 0.2)
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
         now = __import__("time").monotonic()
-        images._hold_started_at = now - 0.1
-        images._mode_switched_at = now  # painting happened AFTER the hold was armed
-        await images.ensure_image_still_needed_or_restore()
+        backend._hold_started_at = now - 0.1
+        backend._mode_switched_at = now  # painting happened AFTER the hold was armed
+        await backend.ensure_image_still_needed_or_restore()
         sw.assert_not_awaited()
-        for t in list(images._background_tasks):
+        for t in list(backend._background_tasks):
             t.cancel()
 
     async def test_hold_window_skips_second_switch(self, monkeypatch):
         """IMAGE_MODE_HOLD_S: after a generation that switched INTO image mode
         the switch-back is skipped inside the hold window, and the next
         back-to-back generation finds image mode live — no second switch."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
-        monkeypatch.setattr(images, "IMAGE_DEFAULT_SIZE", 512)
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 300)
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "IMAGE_DEFAULT_SIZE", 512)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 300)
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": True}))
 
         order: list[str] = []
@@ -908,30 +909,30 @@ class TestGenerateImage:
         async def fake_switch(mode: str) -> None:
             order.append(f"switch:{mode}")
             if mode == "image":
-                images._bot_switched = True
+                backend._bot_switched = True
 
         async def fake_load() -> None:
             order.append("load")
 
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
-        monkeypatch.setattr(images, "_ensure_image_loaded", fake_load)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_ensure_image_loaded", fake_load)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         # Gen 1: helper reports rag mode → switch in + load; hold skips back.
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient([], [_resp_json({"mode": "rag"})]))
         await images.generate_image("a")
         assert order == ["switch:image", "load"]
-        assert images._mode_switched_at > 0
+        assert backend._mode_switched_at > 0
 
         # Gen 2: helper now reports image mode + resident model → no switch,
         # no load, no switch-back (still inside the hold window).
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient([], [_resp_json({"mode": "image"})]))
         await images.generate_image("b")
         assert order == ["switch:image", "load"]  # unchanged
@@ -939,17 +940,17 @@ class TestGenerateImage:
 
     async def test_on_phase_callback_error_never_fails_generation(self, monkeypatch):
         """A broken progress callback (e.g. Discord edit rejected) must not kill the gen."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
-        monkeypatch.setattr(images, "IMAGE_DEFAULT_SIZE", 512)
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "")
-        monkeypatch.setattr(images, "ensure_image_mode", AsyncMock())
-        monkeypatch.setattr(images, "_restore_rag_after_painting", AsyncMock())
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "IMAGE_DEFAULT_SIZE", 512)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "")
+        monkeypatch.setattr(backend, "ensure_image_mode", AsyncMock())
+        monkeypatch.setattr(backend, "_restore_rag_after_painting", AsyncMock())
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         async def broken(name: str) -> None:
             raise RuntimeError("discord edit failed")
@@ -964,7 +965,7 @@ class TestGenerateImagesBatch:
 
     def _patch(self, monkeypatch) -> tuple[MagicMock, list[str]]:
         """Fake the whole mode pipeline; returns (image client, order log)."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
         order: list[str] = []
 
         async def fake_ensure(on_phase=None) -> None:
@@ -980,14 +981,14 @@ class TestGenerateImagesBatch:
         async def fake_restore() -> None:
             order.append("restore")
 
-        monkeypatch.setattr(images, "ensure_image_mode", fake_ensure)
-        monkeypatch.setattr(images, "_restore_rag_after_painting", fake_restore)
+        monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
+        monkeypatch.setattr(backend, "_restore_rag_after_painting", fake_restore)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
         return client, order
 
     async def test_one_ensure_n_paints_one_restore(self, monkeypatch):
@@ -1016,7 +1017,7 @@ class TestGenerateImagesBatch:
         class _Fake4xx(Exception):
             status_code = 400
 
-        monkeypatch.setattr(images, "APIStatusError", _Fake4xx)
+        monkeypatch.setattr(backend, "APIStatusError", _Fake4xx)
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(
@@ -1034,7 +1035,7 @@ class TestGenerateImagesBatch:
         class _Fake4xx(Exception):
             status_code = 400
 
-        monkeypatch.setattr(images, "APIStatusError", _Fake4xx)
+        monkeypatch.setattr(backend, "APIStatusError", _Fake4xx)
         client.images.generate = AsyncMock(side_effect=_Fake4xx("down"))
 
         out = await images.generate_images(["a", "b"])
@@ -1226,11 +1227,11 @@ class TestBackendHardening:
     async def test_transient_failure_re_ensures_residency_before_retry(self, monkeypatch):
         from openai import APIStatusError as RealAPIStatusError
 
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
         # Mode entry is not what this test is about — patch it so the only
         # status/load calls come from the retry re-ensure itself.
-        monkeypatch.setattr(images, "ensure_image_mode", AsyncMock())
-        monkeypatch.setattr(images, "_restore_rag_after_painting", AsyncMock())
+        monkeypatch.setattr(backend, "ensure_image_mode", AsyncMock())
+        monkeypatch.setattr(backend, "_restore_rag_after_painting", AsyncMock())
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
@@ -1247,18 +1248,18 @@ class TestBackendHardening:
         err = RealAPIStatusError("boom", **kwargs)
         assert getattr(err, "status_code", 500) == 500
         client.images.generate = AsyncMock(side_effect=[err, resp])
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         status = AsyncMock(return_value={"loaded": False})
         load = AsyncMock()
-        monkeypatch.setattr(images, "_image_status", status)
-        monkeypatch.setattr(images, "_ensure_image_loaded", load)
+        monkeypatch.setattr(backend, "_image_status", status)
+        monkeypatch.setattr(backend, "_ensure_image_loaded", load)
         # _reensure_before_retry opens a real httpx.AsyncClient — stand in with
         # an async-context-manager double.
         cm = MagicMock()
         cm.__aenter__ = AsyncMock(return_value=MagicMock())
         cm.__aexit__ = AsyncMock(return_value=False)
-        monkeypatch.setattr(images.httpx, "AsyncClient", lambda **kw: cm)
+        monkeypatch.setattr(backend.httpx, "AsyncClient", lambda **kw: cm)
         monkeypatch.setattr(images.asyncio, "sleep", AsyncMock())
 
         out = await images.generate_image("a bird")
@@ -1269,9 +1270,9 @@ class TestBackendHardening:
     async def test_unreachable_backend_raises_user_safe_error(self, monkeypatch):
         client = MagicMock()
         client.request = AsyncMock(
-            side_effect=images.httpx.ConnectError("connection refused"))
+            side_effect=backend.httpx.ConnectError("connection refused"))
         with pytest.raises(images.ImageGenError, match="unreachable"):
-            await images._image_status(client)
+            await backend._image_status(client)
 
 
 class TestRewritePromptShape:
@@ -1729,38 +1730,38 @@ class TestHoldAndRefusalSemantics:
         """Manual gpu_switch.sh window: the bot painted in a mode it did not
         switch — it must restore rag IMMEDIATELY (no hold, no stamp), so a
         manually-opened window never leaves the card image-side by hold logic."""
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/x")
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 300)
-        monkeypatch.setattr(images, "_image_status",
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/x")
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 300)
+        monkeypatch.setattr(backend, "_image_status",
                             AsyncMock(return_value={"loaded": True}))
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient([], [_resp_json({"mode": "image"})]))
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
 
         client = MagicMock()
         resp = MagicMock()
         resp.data = [MagicMock(b64_json=_b64_png())]
         client.images.generate = AsyncMock(return_value=resp)
-        monkeypatch.setattr(images, "_image_client", lambda: client)
+        monkeypatch.setattr(backend, "_image_client", lambda: client)
 
         await images.generate_image("a bird")
         sw.assert_awaited_once_with("rag")      # immediate restore, not deferred
-        assert images._hold_started_at == 0.0   # hold never armed
-        assert images._last_bot_switch_at == 0.0  # no bot switch to earn a hold
+        assert backend._hold_started_at == 0.0   # hold never armed
+        assert backend._last_bot_switch_at == 0.0  # no bot switch to earn a hold
 
     async def test_helper_refusal_surfaces_as_error(self, monkeypatch):
         """Helper 200-OK with detail "refused: ..." (Studio down) must NOT be
         treated as a successful switch — painting would hit a card without the
         diffusion slot."""
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images.httpx, "AsyncClient",
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend.httpx, "AsyncClient",
                             lambda **kw: _FakeClient([], [_resp_json(
                                 {"ok": True, "mode": "rag",
                                  "detail": "refused: image backend unreachable"})]))
         with pytest.raises(images.ImageGenError, match="refused"):
-            await images._switch_gpu_mode("image")
+            await backend._switch_gpu_mode("image")
 
 
 class TestHoldEventuallyExpires:
@@ -1768,30 +1769,30 @@ class TestHoldEventuallyExpires:
     painting window looks 're-entered' and the restore defers forever."""
 
     async def test_second_deferred_check_restores_when_no_new_painting(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "IMAGE_MODE_HOLD_S", 0.05)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "IMAGE_MODE_HOLD_S", 0.05)
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
         now = time.monotonic()
-        images._hold_started_at = now - 0.1
-        images._mode_switched_at = now          # painted during the hold -> defer
-        await images.ensure_image_still_needed_or_restore()
+        backend._hold_started_at = now - 0.1
+        backend._mode_switched_at = now          # painted during the hold -> defer
+        await backend.ensure_image_still_needed_or_restore()
         sw.assert_not_awaited()
-        for t in list(images._background_tasks):
+        for t in list(backend._background_tasks):
             t.cancel()
-        images._background_tasks.clear()
+        backend._background_tasks.clear()
         # New generation during the deferred window: paint, no new switch.
-        images._mode_switched_at = time.monotonic()
-        await images.ensure_image_still_needed_or_restore()   # defers again (anchored)
+        backend._mode_switched_at = time.monotonic()
+        await backend.ensure_image_still_needed_or_restore()   # defers again (anchored)
         sw.assert_not_awaited()
-        for t in list(images._background_tasks):
+        for t in list(backend._background_tasks):
             t.cancel()
-        images._background_tasks.clear()
+        backend._background_tasks.clear()
         # No further painting -> the third check MUST restore rag.
         await asyncio.sleep(0.06)
-        await images.ensure_image_still_needed_or_restore()
+        await backend.ensure_image_still_needed_or_restore()
         sw.assert_awaited_once_with("rag")
-        assert images._hold_started_at == 0.0   # hold fully discharged
+        assert backend._hold_started_at == 0.0   # hold fully discharged
 
 
 class TestStartupHeal:
@@ -1799,30 +1800,30 @@ class TestStartupHeal:
     a crash must not stay rag-degraded for the whole session."""
 
     async def test_rag_switch_requested_when_switcher_enabled(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "GPU_HEAL_ON_START", True)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_HEAL_ON_START", True)
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
-        await images.heal_gpu_mode_on_start()
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
+        await backend.heal_gpu_mode_on_start()
         sw.assert_awaited_once_with("rag")
 
     async def test_noop_without_switcher_or_when_disabled(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "")
-        monkeypatch.setattr(images, "GPU_HEAL_ON_START", True)
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "")
+        monkeypatch.setattr(backend, "GPU_HEAL_ON_START", True)
         sw = AsyncMock()
-        monkeypatch.setattr(images, "_switch_gpu_mode", sw)
-        await images.heal_gpu_mode_on_start()
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "GPU_HEAL_ON_START", False)
-        await images.heal_gpu_mode_on_start()
+        monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
+        await backend.heal_gpu_mode_on_start()
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_HEAL_ON_START", False)
+        await backend.heal_gpu_mode_on_start()
         sw.assert_not_awaited()
 
     async def test_failure_never_raises_out_of_startup(self, monkeypatch):
-        monkeypatch.setattr(images, "GPU_SWITCH_URL", "http://gpu-switch:8080")
-        monkeypatch.setattr(images, "GPU_HEAL_ON_START", True)
-        monkeypatch.setattr(images, "_switch_gpu_mode",
+        monkeypatch.setattr(backend, "GPU_SWITCH_URL", "http://gpu-switch:8080")
+        monkeypatch.setattr(backend, "GPU_HEAL_ON_START", True)
+        monkeypatch.setattr(backend, "_switch_gpu_mode",
                             AsyncMock(side_effect=images.ImageGenError("helper down")))
-        await images.heal_gpu_mode_on_start()  # must not raise
+        await backend.heal_gpu_mode_on_start()  # must not raise
 
 
 def test_a_search_query_is_not_vault_evidence():
@@ -1912,7 +1913,7 @@ class TestDeferredLookup:
     @staticmethod
     async def _paint_window(events: list[str], hold_s: float) -> None:
         """Stand in for generate_image(): holds the lock, then restores rag."""
-        async with images._gen_lock:
+        async with backend._gen_lock:
             events.append("painting")
             await asyncio.sleep(hold_s)
             events.append("window-closed")
@@ -1948,12 +1949,12 @@ class TestDeferredLookup:
         events: list[str] = []
         window = asyncio.create_task(self._paint_window(events, 0.08))
         await asyncio.sleep(0.02)                      # the window takes the lock
-        assert images._gen_lock.locked()
+        assert backend._gen_lock.locked()
 
         async def fake_switch(mode):                   # no switcher in tests
             monkeypatch.setattr(retrievers, "_gpu_mode", "rag")
             events.append(f"switch-{mode}")
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             events, [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         phases: list[str] = []
@@ -1968,7 +1969,7 @@ class TestDeferredLookup:
         assert "the card is painting, so the lookup waits" in caplog.text
         assert "awaiting_lookup" in phases, "the pause was silent"
         assert "torch-lit" in out, out
-        assert not images._gen_lock.locked()
+        assert not backend._gen_lock.locked()
 
     async def test_a_finding_the_model_fixes_itself_never_waits(self, monkeypatch,
                                                                 caplog):
@@ -1980,11 +1981,11 @@ class TestDeferredLookup:
 
         async def fake_switch(mode):
             switched.append(mode)
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
         events: list[str] = ["painting"]
 
         async def hold_forever():
-            async with images._gen_lock:
+            async with backend._gen_lock:
                 await asyncio.sleep(5)
         window = asyncio.create_task(hold_forever())
         await asyncio.sleep(0.02)
@@ -1999,7 +2000,7 @@ class TestDeferredLookup:
             out = await asyncio.wait_for(
                 images.rewrite_prompt("die ganze Gruppe chillt am Lagerfeuer"),
                 timeout=10)
-        assert images._gen_lock.locked(), "the rewrite took the card it did not need"
+        assert backend._gen_lock.locked(), "the rewrite took the card it did not need"
         window.cancel()
         await asyncio.gather(window, return_exceptions=True)
 
@@ -2021,7 +2022,7 @@ class TestDeferredLookup:
         await asyncio.sleep(0.02)
         async def fake_switch(mode):
             events.append(f"switch-{mode}")
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             events, [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         with caplog.at_level(logging.WARNING, logger="bot.bot_core.images"):
@@ -2033,7 +2034,7 @@ class TestDeferredLookup:
         assert events.index("model-turn-2") < events.index("window-closed"), events
         assert "switch-rag" not in events, events        # the card was left alone
         await asyncio.sleep(0.05)
-        assert not images._gen_lock.locked(), "the late acquisition stayed held"
+        assert not backend._gen_lock.locked(), "the late acquisition stayed held"
 
     async def test_an_image_mode_the_bot_did_not_open_is_not_touched(self, monkeypatch,
                                                                      caplog):
@@ -2044,8 +2045,8 @@ class TestDeferredLookup:
 
         async def forbidden_switch(mode):
             raise AssertionError(f"the rewrite switched the card to {mode}")
-        monkeypatch.setattr(images, "_switch_gpu_mode", forbidden_switch)
-        assert not images._gen_lock.locked()
+        monkeypatch.setattr(backend, "_switch_gpu_mode", forbidden_switch)
+        assert not backend._gen_lock.locked()
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             [], [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         with caplog.at_level(logging.WARNING, logger="bot.bot_core.images"):
@@ -2067,7 +2068,7 @@ class TestDeferredLookup:
         async def fake_switch(mode):
             events.append(f"switch-{mode}")
             monkeypatch.setattr(retrievers, "_gpu_mode", "rag")
-        monkeypatch.setattr(images, "_switch_gpu_mode", fake_switch)
+        monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             events, [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED),
                      self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
@@ -2082,7 +2083,7 @@ class TestDeferredLookup:
         assert all(events.index(t) > events.index("window-closed")
                    for t in turns), events
         assert all("torch-lit" in o for o in outs), outs
-        assert not images._gen_lock.locked(), "a lookup window leaked the lock"
+        assert not backend._gen_lock.locked(), "a lookup window leaked the lock"
 
     async def test_a_lookup_that_needs_nothing_never_opens_the_window(self, monkeypatch,
                                                                       caplog):
@@ -2095,7 +2096,7 @@ class TestDeferredLookup:
         with caplog.at_level(logging.INFO, logger="bot.bot_core.images"):
             out = await images.rewrite_prompt("Boss Frey blockiert die Gruppe")
         assert "the card is painting, so the lookup waits" not in caplog.text
-        assert not images._gen_lock.locked()
+        assert not backend._gen_lock.locked()
         assert "torch-lit" in out, out
 
 

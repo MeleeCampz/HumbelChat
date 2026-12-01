@@ -23,7 +23,6 @@ import discord
 
 from bot_core import channel_delivery as cd
 from bot_core.images import (
-    IMAGE_DEFAULT_SIZE,
     ImageGenError,
     OpenAIError,
     generate_image,
@@ -31,6 +30,7 @@ from bot_core.images import (
     prepare_prompt,
     resolve_size,
 )
+from config.settings import IMAGE_DEFAULT_SIZE
 
 log = logging.getLogger("bot.commands.generate_image")
 

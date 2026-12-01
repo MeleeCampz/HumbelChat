@@ -24,6 +24,7 @@ import bot_core.session_images as si
 import bot_core.sessions as S
 import bot_core.turn_logger as tl
 import bot_core.vault_sync as vs
+import bot_core.image_backend as backend  # the 4070 face (moved out of images.py in P11)
 from bot_core import images as images
 
 
@@ -197,7 +198,7 @@ def _si_patch(monkeypatch, *, prepare_fails: set[int], png: bytes = b"\x89PNG\r\
     monkeypatch.setattr(images, "prepare_prompt", fake_prepare)
     monkeypatch.setattr(images, "generate_images", fake_batch)
     monkeypatch.setattr(si, "SESSION_IMAGES", True)
-    monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
+    monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
     chan = MagicMock()
     chan.send = AsyncMock(return_value=MagicMock(edit=AsyncMock(), delete=AsyncMock()))
     monkeypatch.setattr(si, "resolve_channel", AsyncMock(return_value=(chan, "cache")))
@@ -288,7 +289,7 @@ class TestGateIsCheap:
         monkeypatch.setattr(S, "session_documents_text", boom)
         monkeypatch.setattr(S, "_read_doc_head", boom)
         monkeypatch.setattr(si, "SESSION_IMAGES", True)
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
         s = _si_session(tmp_path)
         att = pathlib.Path(s["dir"]) / S.SUBDIR_ATTACHMENTS
         att.mkdir(parents=True)
@@ -297,7 +298,7 @@ class TestGateIsCheap:
 
     def test_will_generate_false_when_nothing_is_recorded(self, monkeypatch, tmp_path):
         monkeypatch.setattr(si, "SESSION_IMAGES", True)
-        monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
+        monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
         s = _si_session(tmp_path)
         s["notes"] = []
         s["merged_log"] = None

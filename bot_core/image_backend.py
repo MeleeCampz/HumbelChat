@@ -1,0 +1,550 @@
+"""The 4070 face of image generation — Unsloth Studio + the gpu-switch helper.
+
+bot_core/images.py decides WHAT to paint: the request goes through the chat
+model, the plan, the composer and the rewrite fallback, and comes out as a
+prompt string. Everything in THIS module is what it takes to put that prompt on
+the card that paints it — the Studio management API (status / load / unload),
+the gpu-switch helper (rag ⇄ image on the 4070), the exclusive generation
+window, the IMAGE_MODE_HOLD_S hold and its deferred restore, and the
+``images.generate`` call itself.
+
+The seam is one-directional: nothing here composes or rewrites a prompt, and
+bot_core/images.py talks to the card through nothing else.
+
+Topology (GPU split, 2026-11) — the reason this exists as its own module:
+- The image backend (Studio, 4070 Ti SUPER / GPU 0) is a SEPARATE server from
+  chat (Strata on the 5070 / GPU 1). Chat never evicts the image model and
+  image work never evicts chat — the two cards are independent.
+- The 4070 hosts ONE mode at a time: "rag" (reranker-llama + embedder-llama,
+  the default steady state) or "image" (the diffusion model resident, measured
+  ~12.5 GiB at Q4_K_M). The bot switches to image mode right BEFORE painting
+  and back to rag afterwards (finally, even on failure) via the gpu-switch
+  helper (``GPU_SWITCH_URL``; scripts/gpu_switch_helper.py + gpu_switch.sh).
+- **Prompt rewriting always runs FIRST, while rag mode is live** — the rewrite
+  uses the KB agent tools (incl. the reranker), so it must not run mid-switch.
+- ``IMAGE_MODE_HOLD_S`` briefly keeps image mode so back-to-back generations
+  skip the double switch; :data:`_gen_lock` serialises every switch/paint window.
+- The 5070 (chat/Strata) is NEVER touched by any of this.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import time
+from typing import Any, Callable
+
+import httpx
+from openai import APIStatusError, AsyncOpenAI
+
+from config.settings import (
+    GPU_HEAL_ON_START,
+    GPU_SWITCH_TIMEOUT_S,
+    GPU_SWITCH_URL,
+    IMAGE_DEFAULT_SIZE,
+    IMAGE_GEN_TIMEOUT_S,
+    IMAGE_GGUF_FILENAME,
+    IMAGE_GPU_IDS,
+    IMAGE_INFER_API_KEY,
+    IMAGE_INFER_URL,
+    IMAGE_LOAD_TIMEOUT_S,
+    IMAGE_MODE_HOLD_S,
+    IMAGE_MODEL,
+    IMAGE_NEGATIVE_PROMPT,
+)
+
+log = logging.getLogger("bot.bot_core.image_backend")
+
+class ImageGenError(Exception):
+    """Image generation / GPU-mode orchestration failure (user-safe message)."""
+
+
+def image_gen_configured() -> bool:
+    return bool(IMAGE_MODEL)
+# ── Studio management API base (IMAGE_INFER_URL is .../v1; mgmt endpoints
+# live on the bare image-backend host) ────────────────────────────────────────────────────────────
+_STUDIO_BASE = IMAGE_INFER_URL.removesuffix("/v1").removesuffix("/")
+_STUDIO_HEADERS = {"Authorization": f"Bearer {IMAGE_INFER_API_KEY}"}
+
+
+async def _studio(client: httpx.AsyncClient, method: str, path: str, **kwargs) -> dict:
+    try:
+        resp = await client.request(method, f"{_STUDIO_BASE}{path}", headers=_STUDIO_HEADERS, **kwargs)
+    except (httpx.HTTPError, OSError) as e:
+        # Connection-level failure (refused/timeout/reset) must surface as the
+        # user-safe ImageGenError the command layer catches — not a raw httpx
+        # traceback (the image backend being down is an operational state,
+        # not a bug).
+        raise ImageGenError(f"image backend unreachable at {_STUDIO_BASE}: {e}")
+    if resp.status_code >= 400:
+        raise ImageGenError(f"Studio {path} -> HTTP {resp.status_code}: {resp.text[:200]}")
+    return resp.json()
+
+
+async def _image_status(client: httpx.AsyncClient) -> dict:
+    return await _studio(client, "GET", "/api/inference/images/status")
+
+
+async def _ensure_image_loaded() -> None:
+    """Load the diffusion model on the image backend unless already resident.
+
+    Hardened 2026-10-27 after back-to-back generation runs: Studio's diffusion
+    slot bookkeeping can be mid-load when we ask (409 'A diffusion load is
+    already in progress') or a
+    load can STALL without ever reaching ready. Both observed live. Handling:
+    409 → just poll for ready; stalled attempt → unload to clear the stuck
+    state and retry once (speed is not a concern — reliability is).
+    """
+    last_err = ""
+    for attempt in (1, 2):
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            st = await _image_status(client)
+            if st.get("loaded"):
+                return
+            log.info("loading image model %s (attempt %d)", IMAGE_MODEL, attempt)
+            try:
+                await _studio(client, "POST", "/api/inference/images/load", json={
+                    "model_path": IMAGE_MODEL,
+                    "model_kind": "gguf",
+                    "gguf_filename": IMAGE_GGUF_FILENAME,
+                    "gpu_ids": IMAGE_GPU_IDS,
+                })
+            except ImageGenError as e:
+                # 409: a load is already in progress (slot bookkeeping) — the
+                # model will become ready; just fall through to polling.
+                if "HTTP 409" not in str(e):
+                    raise
+                log.warning("image load already in progress — polling for ready")
+            deadline = time.monotonic() + IMAGE_LOAD_TIMEOUT_S
+            while time.monotonic() < deadline:
+                await asyncio.sleep(10)
+                fresh = await _image_status(client)
+                if fresh.get("loaded"):
+                    log.info("image model loaded (attempt %d, resident=%s MiB)",
+                             attempt, fresh.get("resident_mib"))
+                    return
+            last_err = f"attempt {attempt}: not ready within {IMAGE_LOAD_TIMEOUT_S:.0f}s"
+        # Not ready in time — clear whatever stuck state Studio holds and retry.
+        log.warning("image load %s — unloading stuck state and retrying", last_err)
+        try:
+            await _studio(client, "POST", "/api/inference/images/unload")
+        except Exception as ue:  # noqa: BLE001 — best-effort state clear
+            log.warning("stuck-state unload failed (retrying anyway): %s", ue)
+        await asyncio.sleep(15)
+    raise ImageGenError(f"image model did not load ({last_err})")
+# ── GPU mode switching (rag ⇄ image on the 4070) ──────────────────────
+# rag mode (default)  = reranker-llama + embedder-llama loaded on the 4070
+# image mode          = the diffusion model resident on the 4070 (~12.5 GiB)
+# The 5070 (chat/Strata) is NEVER touched by any of this. The helper service
+# (scripts/gpu_switch_helper.py) wraps the compose stop/start + Studio
+# images/load|unload calls; scripts/gpu_switch.sh is its manual CLI twin.
+_mode_switched_at: float = 0.0   # end of the last painting window (mono time)
+_last_bot_switch_at: float = 0.0 # end of the last window where the BOT switched the card
+_hold_started_at: float = 0.0    # when the current deferred restore was scheduled
+_bot_switched = False            # the current window performed a mode switch
+
+
+def _switcher_enabled() -> bool:
+    return bool(GPU_SWITCH_URL)
+
+
+def _hold_active() -> bool:
+    """Is an IMAGE_MODE_HOLD_S window currently open (armed by a bot switch and
+    not yet expired)?"""
+    return (_hold_started_at > 0.0
+            and (time.monotonic() - _hold_started_at) < IMAGE_MODE_HOLD_S)
+
+
+def _stamp_painting_window() -> None:
+    """Record the end of a painting window for the IMAGE_MODE_HOLD_S check.
+
+    Always stamp the window end (the defer check in
+    :func:`ensure_image_still_needed_or_restore` uses it to spot generations
+    that painted during a hold). Separately stamp the last BOT-switched
+    window — only those earn an IMAGE_MODE_HOLD_S hold at all: a window where
+    someone else (manual gpu_switch.sh) had already put the card in image mode
+    gets no hold, so the bot switches straight back to rag after it.
+    """
+    global _mode_switched_at, _last_bot_switch_at
+    now = time.monotonic()
+    _mode_switched_at = now
+    if _bot_switched:
+        _last_bot_switch_at = now
+
+
+def card_lock() -> asyncio.Lock:
+    """The process-wide exclusive window on the 4070 (:data:`_gen_lock`).
+
+    Read through a function, not the name: a caller (or a test) that rebinds
+    ``_gen_lock`` must not end up holding one lock while a second caller waits
+    on another. bot_core.images._LookupWindow queues on this same lock.
+    """
+    return _gen_lock
+
+
+async def restore_rag_mode() -> None:
+    """Put the card back in rag mode (the steady state) — raises ImageGenError.
+
+    Public because bot_core.images needs it: a rewrite whose fix is reading the
+    vault cannot run while the sidecars are stopped (see _LookupWindow), so it
+    ends a painting window that outlived the wait.
+    """
+    await _switch_gpu_mode("rag")
+
+
+_background_tasks: set[asyncio.Task] = set()  # strong refs — the loop only
+                                              # keeps weak refs to tasks
+
+
+def _spawn_restore_after_hold() -> None:
+    """Fire-and-forget: switch back to rag mode once IMAGE_MODE_HOLD_S expires.
+
+    Serialized on _gen_lock, so it can never interleave with a live painting
+    window — a new generation that arrives first either wins (the hold keeps
+    image mode for it) or queues behind this switch cleanly.
+    """
+    async def _later() -> None:
+        try:
+            await asyncio.sleep(IMAGE_MODE_HOLD_S)
+            async with _gen_lock:
+                await ensure_image_still_needed_or_restore()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — best-effort by design
+            log.error("deferred rag restore failed: %s — reranker/embedder "
+                      "may be down; run: scripts/gpu_switch.sh rag", e)
+
+    task = asyncio.create_task(_later())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def heal_gpu_mode_on_start() -> None:
+    """Bot-startup heal: if the switcher is configured, make sure the 4070 is
+    in rag mode.
+
+    rag mode is the bot's steady state; image mode only ever exists around a
+    painting window. A crash / restart between switch and restore (or a hold
+    task killed with the loop) would otherwise leave the reranker/embedder
+    stopped for the whole session with no trigger to bring them back.
+    Idempotent and cheap when already rag (helper no-ops). Never raises.
+    """
+    if not (GPU_HEAL_ON_START and _switcher_enabled()):
+        return
+    try:
+        async with _gen_lock:  # serialize with painting windows like every
+            await _switch_gpu_mode("rag")  # other mode mutation
+    except Exception as e:  # noqa: BLE001 — startup must not fail on this
+        log.warning("startup GPU heal failed (continuing; run "
+                    "scripts/gpu_switch.sh rag if RAG stays degraded): %s", e)
+
+
+async def ensure_image_still_needed_or_restore() -> None:
+    """After the hold window: if another painting window already re-entered
+    image mode more recently than the hold started, stay put; else restore.
+
+    On re-defer the hold anchor MOVES to now — without that, every later
+    painting window would always look "re-entered" (its stamp is newer than
+    the original arm time) and the restore would defer itself forever,
+    leaving image mode stuck on permanently.
+    """
+    global _hold_started_at
+    if _hold_started_at and _mode_switched_at > _hold_started_at:
+        log.info("image mode re-entered during the hold window — deferring "
+                 "the switch-back again")
+        _hold_started_at = time.monotonic()
+        _spawn_restore_after_hold()
+        return
+    _hold_started_at = 0.0
+    await _switch_gpu_mode("rag")
+
+
+async def _helper(client: httpx.AsyncClient, method: str, path: str,
+                  **kwargs) -> dict:
+    """Call the gpu-switch helper; raise ImageGenError on any HTTP failure."""
+    try:
+        resp = await client.request(method, f"{GPU_SWITCH_URL}{path}", **kwargs)
+    except (httpx.HTTPError, OSError) as e:
+        raise ImageGenError(
+            f"gpu-switch helper unreachable at {GPU_SWITCH_URL}: {e} "
+            "(start it with `docker compose up -d gpu-switch`, or unset "
+            "GPU_SWITCH_URL for manual mode via scripts/gpu_switch.sh)")
+    if resp.status_code >= 400:
+        raise ImageGenError(f"gpu-switch {path} -> HTTP {resp.status_code}: "
+                                 f"{resp.text[:200]}")
+    return resp.json()
+
+
+def _notify_retrievers_gpu_mode(mode: str) -> None:
+    """Tell kb.retrievers which mode the switched RAG card is in.
+
+    Review 2026-11 (R2b): during an image window the reranker/embedder
+    sidecars are STOPPED — retrieval should skip the dense leg outright
+    (lexical-only) instead of discovering that via failing ladders every
+    turn. Best-effort: a notification failure never affects generation.
+    """
+    try:
+        from kb.retrievers import set_gpu_mode
+        set_gpu_mode(mode)
+    except Exception as e:  # noqa: BLE001 — notification must never break the switch
+        log.debug("could not notify retrievers of gpu mode %r: %s", mode, e)
+
+
+async def _switch_gpu_mode(mode: str) -> None:
+    """Ask the helper to put the 4070 into "image" or "rag" mode.
+
+    Idempotent switch: the helper no-ops when already in the requested mode
+    (its own state check), so a failed previous restore is healed by the
+    next switch attempt. On failure into image mode: log loudly — the card
+    stays in rag mode and RAG keeps working (no half-switch state).
+    """
+    if not _switcher_enabled():
+        if mode == "image":
+            raise ImageGenError(
+                "GPU_SWITCH_URL not set — run scripts/gpu_switch.sh image "
+                "on the host before generating images")
+        return
+    t0 = time.monotonic()
+    async with httpx.AsyncClient(timeout=GPU_SWITCH_TIMEOUT_S) as client:
+        out = await _helper(client, "POST", "/mode", json={"mode": mode})
+    detail = str(out.get("detail", out))
+    if "refused" in detail:
+        # The helper deliberately kept the card in rag mode because the image
+        # backend is unreachable — do NOT proceed to paint against a card
+        # that never got the diffusion slot.
+        raise ImageGenError(f"gpu-switch refused the switch to {mode}: {detail[:200]}")
+    global _bot_switched
+    if mode == "image":
+        _bot_switched = True
+    log.info("gpu mode -> %s (%.1f s): %s", mode, time.monotonic() - t0, detail[:160])
+    _notify_retrievers_gpu_mode(mode)
+def _image_client() -> AsyncOpenAI:
+    """OpenAI client for the IMAGE backend (Studio; IMAGE_INFER_URL).
+
+    bot_core.ai_client's singleton is private; a small dedicated client
+    keeps this module independently testable.
+    """
+    return AsyncOpenAI(api_key=IMAGE_INFER_API_KEY,
+                       base_url=IMAGE_INFER_URL, max_retries=0)
+# ── Generation (the image-mode window) ─────────────────────────────────────────
+_gen_lock = asyncio.Lock()  # one generation at a time (mode switches +
+                          # diffusion jobs are card-global state)
+async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
+    """One ``images.generate`` call with one retry on transient 5xx.
+
+    Observed live: Studio 'Image generation failed' (HTTP 500) mid-run,
+    recovered on the next attempt. 4xx is a real config/prompt error →
+    no retry.
+    """
+    # #66: full debug trail of exactly what goes to the backend —
+    # dev.log runs at DEBUG so the complete prompt + negative prompt
+    # are inspectable after the fact.
+    log.debug("final image prompt (%d chars): %s", len(prompt), prompt)
+    if IMAGE_NEGATIVE_PROMPT:
+        log.debug("image negative prompt: %s", IMAGE_NEGATIVE_PROMPT)
+    log.info("generating image (%dx%d): %s", side, side, prompt[:80])
+    t0 = time.monotonic()
+    for gen_attempt in (1, 2):
+        try:
+            resp = await asyncio.wait_for(
+                client.images.generate(
+                    model=IMAGE_MODEL,
+                    prompt=prompt,
+                    n=1,
+                    size=f"{side}x{side}",  # SDK maps this to width/height
+                    response_format="b64_json",
+                    # Studio's /v1 spec accepts negative_prompt; this
+                    # openai SDK version has no native kwarg for it →
+                    # extra_body passthrough.
+                    extra_body={"negative_prompt": IMAGE_NEGATIVE_PROMPT}
+                    if IMAGE_NEGATIVE_PROMPT
+                    else None,
+                ),
+                timeout=IMAGE_GEN_TIMEOUT_S,
+            )
+            b64 = resp.data[0].b64_json
+            if not b64:
+                raise ImageGenError("backend returned no image data")
+            png = base64.b64decode(b64)
+            log.info("image generated in %.1f s (%d bytes)",
+                     time.monotonic() - t0, len(png))
+            return png
+        except (APIStatusError, ImageGenError) as e:
+            transient = (
+                isinstance(e, APIStatusError) and e.status_code is not None
+                and e.status_code >= 500
+            ) or isinstance(e, ImageGenError)
+            if gen_attempt == 2 or not transient:
+                raise
+            log.warning("image generation attempt 1 failed (%s: %s) — retrying",
+                       e.__class__.__name__, str(e)[:120])
+            await asyncio.sleep(5.0)
+            # A 500 is sometimes the backend having DROPPED the diffusion
+            # model (Studio crash / manual unload) — re-ensure residency so
+            # the retry does not just fail the same way. A status read is
+            # cheap; a reload only happens if actually needed.
+            await _reensure_before_retry()
+
+
+async def _reensure_before_retry() -> None:
+    """Best-effort re-load of the diffusion model before a retry (see
+    _generate_one). Never raises — a failure here must not mask the original
+    error; the rag-restore in the caller's finally still runs."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            if (await _image_status(client)).get("loaded"):
+                return
+        log.info("image model no longer resident before retry — reloading")
+        await _ensure_image_loaded()
+    except Exception as e:  # noqa: BLE001
+        log.warning("re-ensure before retry failed (continuing): %s", e)
+async def ensure_image_mode(on_phase: Callable[[str], Any] | None = None) -> None:
+    """Put the 4070 into image mode with the diffusion model ready to paint.
+
+    Cheap when already in image mode with the model loaded (status 200-OK:
+    no switch, no load, no phase emitted — the back-to-back generation
+    case). Otherwise: switch via the helper (stops reranker/embedder), then
+    ensure the model is resident. Raises ImageGenError on failure — the
+    card may still be mid-switch; the next generation's rag restore heals it.
+    """
+    need_load = True
+    if _switcher_enabled():
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                mode = (await _helper(client, "GET", "/mode")).get("mode", "")
+            except ImageGenError:
+                mode = ""  # helper state unknown — ask for the switch anyway
+        if mode == "image":
+            # A MANUAL image window (gpu_switch.sh / helper already in image
+            # mode without the bot switching it): the sidecars are down just
+            # the same — retrieval must know (R2b).
+            _notify_retrievers_gpu_mode("image")
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                need_load = not (await _image_status(client)).get("loaded")
+        else:
+            await _switch_gpu_mode("image")
+    if need_load:
+        await emit_phase(on_phase, "loading")
+        await _ensure_image_loaded()
+    else:
+        log.debug("image mode already live — no switch, no load")
+
+
+async def _restore_rag_after_painting() -> None:
+    """Switch the 4070 back to rag mode after painting — ALWAYS attempted,
+    even when painting failed, so the reranker/embedder are never left down.
+
+    IMAGE_MODE_HOLD_S: after a generation where the BOT itself switched the
+    card into image mode, the switch-back is deferred by the hold window so a
+    back-to-back generation finds image mode still live (GET /mode says
+    "image", model resident → no switch, no load). The window is measured
+    from the END of painting. Windows where the card was ALREADY in image mode
+    (manual gpu_switch.sh overlap) are not held — the bot restores rag
+    immediately. Best-effort: never raises.
+    """
+    try:
+        global _hold_started_at
+        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and _hold_active():
+            # A hold from an earlier bot switch is still open — extend it
+            # (back-to-back generations pay no switch) and let the deferred
+            # restore judge whether painting re-entered image mode.
+            _spawn_restore_after_hold()
+            return
+        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and _bot_switched:
+            _hold_started_at = max(time.monotonic(), _mode_switched_at)
+            log.info("image mode held %.0f s after painting "
+                     "(IMAGE_MODE_HOLD_S) — deferred switch-back scheduled",
+                     IMAGE_MODE_HOLD_S)
+            _spawn_restore_after_hold()
+            return
+        await _switch_gpu_mode("rag")
+    except Exception as e:  # noqa: BLE001 — best-effort by design
+        log.error("switch back to rag mode FAILED: %s — reranker/embedder "
+                  "may be down; run: scripts/gpu_switch.sh rag", e)
+
+
+async def emit_phase(on_phase: Callable[[str], Any] | None, name: str) -> None:
+    """Await an optional sync-or-async phase callback; a callback error is
+    logged and NEVER fails the generation (progress must not kill work)."""
+    if on_phase is None:
+        return
+    try:
+        res = on_phase(name)
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception as exc:  # noqa: BLE001 — progress must never kill the gen
+        log.debug("on_phase(%s) failed: %s", name, exc)
+async def generate_image(
+    prompt: str,
+    size: int | None = None,
+    on_phase: Callable[[str], Any] | None = None,
+) -> bytes:
+    """Generate one image and return PNG bytes.
+
+    Holds the generation lock for the whole switch→paint→restore window.
+    The CALLER must have prepared the prompt BEFORE this call (prompt
+    rewriting needs rag mode live — its KB tools include the reranker).
+    Chat is unaffected: it runs on a different backend/card throughout.
+
+    ``on_phase`` (optional, #stall-visibility): awaited with ``"loading"``
+    only when the mode switch / model load actually happens (a back-to-back
+    generation in held image mode emits nothing until ``"painting"``). A
+    callback error is logged and never fails the generation.
+    """
+    side = size or IMAGE_DEFAULT_SIZE
+    global _bot_switched
+    async with _gen_lock:
+        _bot_switched = False
+        client = _image_client()
+        try:
+            await ensure_image_mode(on_phase)
+            await emit_phase(on_phase, "painting")
+            png = await _generate_one(client, prompt, side)
+            _stamp_painting_window()
+            return png
+        finally:
+            await _restore_rag_after_painting()
+
+
+async def generate_images(
+    prompts: list[str],
+    size: int | None = None,
+    on_phase: Callable[[str], Any] | None = None,
+) -> list[bytes | ImageGenError]:
+    """Batch variant of :func:`generate_image` (#69): paint every prompt in
+    ONE image-mode window — switch + load once, paint all while the image
+    model is resident (a single failure does NOT abort the rest), switch
+    back to rag mode exactly once.
+
+    The caller must have PREPARED ALL PROMPTS before this call (moment
+    selection + rewriting need rag mode live).  ``on_phase`` is awaited with
+    ``"loading"`` only when an actual switch/load happens, then
+    ``"painting i/n"`` per image.  Returns one entry per prompt, in order:
+    PNG bytes or the exception that killed it (:class:`ImageGenError` or a
+    non-transient :class:`APIStatusError` — both are reported per image so
+    ONE bad moment never aborts the rest of the batch).
+
+    An EMPTY batch is a true no-op — no mode switch is paid for nothing.
+    """
+    side = size or IMAGE_DEFAULT_SIZE
+    total = len(prompts)
+    results: list[bytes | Exception] = []
+    if not prompts:
+        return results
+    global _bot_switched
+    async with _gen_lock:
+        _bot_switched = False
+        client = _image_client()
+        try:
+            await ensure_image_mode(on_phase)
+            for i, prompt in enumerate(prompts, 1):
+                await emit_phase(on_phase, f"painting {i}/{total}")
+                try:
+                    results.append(await _generate_one(client, prompt, side))
+                except (ImageGenError, APIStatusError) as exc:
+                    log.error("batch image %d/%d failed: %s", i, total, exc, exc_info=True)
+                    results.append(exc)
+            _stamp_painting_window()
+        finally:
+            await _restore_rag_after_painting()
+    return results
