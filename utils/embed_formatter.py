@@ -114,6 +114,10 @@ def _is_separator_row(line: str) -> bool:
 # column until words get cut off mid-way.
 _MAX_TABLE_ROW_WIDTH: int = 78
 
+# A table continuation piece must leave at least this much room for ROW content
+# on top of the header block it repeats. Below it the piece is all decoration.
+_MIN_TABLE_PIECE_BODY: int = 120
+
 
 def _render_table(header: list[str], rows: list[list[str]]) -> tuple[str, list[str]]:
     """Render a table as (field_name, [fenced monospace pieces]).
@@ -237,6 +241,18 @@ def _render_table(header: list[str], rows: list[list[str]]) -> tuple[str, list[s
         head_len = sum(len(l) for l in head_block) + len(head_block)  # + newlines
 
         budget = MAX_FIELD_VALUE - head_len - 8  # fences+newlines overhead
+        if budget < _MIN_TABLE_PIECE_BODY:
+            # The repeated header block alone nearly fills the field, which is
+            # what a header cell long enough to wrap into tens of lines does.
+            # Repeating it anyway leaves a NEGATIVE budget: `step = max(1,
+            # budget)` then emitted a piece per CHARACTER of body, each carrying
+            # the whole header block (measured: a 1200-char header cell gave 92
+            # pieces of 1380 chars — every one already over the 1024 field cap —
+            # and the rows themselves were gone). Drop the in-body repeat
+            # instead: the field NAME already carries these column names, and the
+            # rows are what a table is for.
+            head_block, head_len = [], 0
+            budget = MAX_FIELD_VALUE - 8
         cur: list[str] = []
         cur_len = 0
 
@@ -404,29 +420,44 @@ def _split_field_value(value: str, limit: int = MAX_FIELD_VALUE) -> list[str]:
 
 
 def _group_lines(lines: list[str], limit: int = MAX_FIELD_VALUE) -> list[list[str]]:
-    """Group lines into chunks whose joined length stays ≤ *limit*."""
+    """Group lines into chunks whose joined length stays ≤ *limit*.
+
+    Every group returned obeys the limit, including the hard-split of a single
+    line that is longer than it — see the split branch.
+    """
     groups: list[list[str]] = []
     cur: list[str] = []
     cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur, cur_len
+        if cur:
+            groups.append(cur)
+            cur, cur_len = [], 0
+
     for line in lines:
         add = len(line) + (1 if cur else 0)
         if cur and cur_len + add > limit:
-            groups.append(cur)
-            cur, cur_len = [], 0
+            flush()
             add = len(line)
-        # A single line longer than the limit is hard-split.
-        while add > limit:
-            if cur:
-                groups.append(cur)
-                cur, cur_len = [], 0
-            cur = [line[:limit]]
-            cur_len = min(limit, len(line))
-            line = line[limit:]
-            add = len(line)
+        if add > limit:
+            # One line longer than the whole limit: hard-split it, every piece
+            # standing as a group of its own. The tail used to be APPENDED to the
+            # last full piece, so that group came back `limit + 1 + tail` long: a
+            # 2500-char line returned a 1477-char group against a 1024 limit. The
+            # caller re-splits at the cap, which is where a bullet or a table row
+            # got cut at an arbitrary character.
+            flush()
+            while len(line) > limit:
+                groups.append([line[:limit]])
+                line = line[limit:]
+            if line:
+                cur, cur_len = [line], len(line)
+            continue
         cur.append(line)
         cur_len += add
-    if cur:
-        groups.append(cur)
+
+    flush()
     return groups
 
 
@@ -812,6 +843,52 @@ _CHUNK_TARGET: int = 3500
 _MAX_SPLIT_DEPTH: int = 4
 
 
+def _para_units(para: str) -> list[str]:
+    """Split one paragraph into units, keeping a fenced region whole.
+
+    A ``` region is ONE unit even when it is longer than the chunk target, so a
+    hard cut can never land between a fence and its closing fence. An unclosed
+    region in the source itself is passed through as the single unit it is.
+    """
+    units: list[str] = []
+    prose: list[str] = []
+    fence: list[str] = []
+    in_fence = False
+
+    for line in para.split("\n"):
+        if _FENCE_OPEN_RE.match(line.strip()):
+            if not in_fence:
+                if prose:
+                    units.append("\n".join(prose))
+                    prose = []
+                in_fence = True
+                fence = [line]
+            else:
+                fence.append(line)
+                in_fence = False
+                units.append("\n".join(fence))
+                fence = []
+        elif in_fence:
+            fence.append(line)
+        else:
+            prose.append(line)
+
+    if fence:
+        units.append("\n".join(fence))
+    if prose:
+        units.append("\n".join(prose))
+    return units
+
+
+def _starts_a_fence(unit: str) -> bool:
+    """True when *unit* begins with a fence-opening line.
+
+    ``_FENCE_OPEN_RE`` is anchored with ``$``, so it matches ONE line — asking it
+    about a whole multi-line block answers False for every fence there is.
+    """
+    return bool(_FENCE_OPEN_RE.match(unit.strip().split("\n", 1)[0]))
+
+
 def _split_into_chunks(text: str) -> list[str]:
     """Split *text* into chunks of ≤ ``_CHUNK_TARGET`` chars.
 
@@ -836,10 +913,24 @@ def _split_into_chunks(text: str) -> list[str]:
         for para in section.split("\n\n"):
             if len(para) <= _CHUNK_TARGET:
                 pieces.append(para)
-            else:
-                # One absurdly long paragraph/line — hard character cut.
-                for i in range(0, len(para), _CHUNK_TARGET):
-                    pieces.append(para[i : i + _CHUNK_TARGET])
+                continue
+            # One absurdly long paragraph/line — hard character cut, but never
+            # through a code fence (see _para_units).
+            for unit in _para_units(para):
+                if len(unit) <= _CHUNK_TARGET:
+                    pieces.append(unit)
+                elif _starts_a_fence(unit):
+                    # A fence block larger than the target is passed WHOLE: the
+                    # embed builder already splits oversized code into pieces
+                    # that each REOPEN their fence (_extract_blocks →
+                    # _split_code_block). Cutting here instead produced chunks
+                    # that open a fence and never close it — the reader sees the
+                    # following text as code, and the next chunk opens a fence
+                    # that never existed.
+                    pieces.append(unit)
+                else:
+                    for i in range(0, len(unit), _CHUNK_TARGET):
+                        pieces.append(unit[i : i + _CHUNK_TARGET])
 
     # Greedily pack pieces into chunks.
     chunks: list[str] = []

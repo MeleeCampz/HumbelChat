@@ -16,6 +16,7 @@ from utils.embed_formatter import (
     build_embed,
     build_embeds_for_channel,
     _extract_blocks,
+    _group_lines,
     _render_table,
     _split_code_block,
     _split_into_chunks,
@@ -242,6 +243,62 @@ class TestRenderTable:
             assert len(p) <= MAX_FIELD_VALUE
         joined = "\n".join(pieces)
         assert joined.count("x") >= 1200, f"lost x: {joined.count('x')}"
+
+    def test_huge_header_cell_still_delivers_its_rows(self):
+        """A header block too big to repeat is NOT repeated.
+
+        A 1200-char header cell wraps into ~30 lines, and repeating that block on
+        every continuation piece left a negative body budget: 92 pieces of 1380
+        chars each — every one already over the 1024 field cap, so add_field
+        re-split them — carrying one character of the table apiece. The rows were
+        effectively gone. The field NAME already says what the columns are.
+        """
+        name, pieces = _render_table(
+            ["H" * 1200, "B"], [["r1c1", "r1b"], ["r2c1", "r2b"]]
+        )
+        assert pieces
+        assert "H" * 40 in name, "the header should still be named"
+        for p in pieces:
+            assert len(p) <= MAX_FIELD_VALUE, \
+                f"{len(p)}-char table piece the field cap would reject"
+        joined = "\n".join(pieces)
+        for probe in ("r1c1", "r1b", "r2c1", "r2b"):
+            assert probe in joined, f"lost cell {probe!r}"
+        assert len(pieces) <= 4, [len(p) for p in pieces]
+
+    def test_header_block_is_repeated_when_it_fits(self):
+        """The normal case is unchanged: every piece re-states its own columns."""
+        name, pieces = _render_table(
+            ["Name", "Species", "Role"],
+            [["Bubo", "owl", "scout"], ["Colum", "owl", "courier"]],
+        )
+        assert len(pieces) == 1
+        assert "Name" in pieces[0] and "Species" in pieces[0] and "Role" in pieces[0]
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  Line grouping
+# ════════════════════════════════════════════════════════════════════════
+
+class TestGroupLines:
+
+    def test_every_group_obeys_the_limit(self):
+        """A single line over the limit must not drag its group over it too."""
+        groups = _group_lines(["x" * 2500], limit=1024)
+        sizes = [len("\n".join(g)) for g in groups]
+        assert all(s <= 1024 for s in sizes), sizes
+        assert "".join("".join(g) for g in groups) == "x" * 2500
+
+    def test_many_long_lines_obeys_the_limit(self):
+        lines = ["- " + "word " * 30 for _ in range(12)] + ["tail"]
+        groups = _group_lines(lines, limit=1024)
+        sizes = [len("\n".join(g)) for g in groups]
+        assert all(s <= 1024 for s in sizes), sizes
+        assert sum(len(g) for g in groups) == len(lines)
+
+    def test_short_lines_stay_grouped_together(self):
+        groups = _group_lines(["a", "b", "c"], limit=1024)
+        assert groups == [["a", "b", "c"]]
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -565,6 +622,37 @@ class TestMultiEmbed:
         text = "\n\n".join(f"Section {i} body " * 20 for i in range(50))
         chunks = _split_into_chunks(text)
         assert all(len(c) <= 3500 + 10 for c in chunks), [len(c) for c in chunks]
+
+    def test_split_chunks_never_opens_a_fence_it_does_not_close(self):
+        """A code block bigger than the chunk target is passed WHOLE, not sliced.
+
+        The hard cut used to run straight through the fence: one chunk opened ```
+        and never closed it (so everything after it rendered AS code, headings
+        included), and the next chunk opened a fence that had never existed.
+        """
+        fence = "```python\n" + "\n".join(f"value_{i} = {i}" for i in range(400)) + "\n```"
+        text = "## Section A\nintro para\n\n" + fence + "\n\n## Section B\ntrailing para"
+        chunks = _split_into_chunks(text)
+        assert len(chunks) > 1
+        for c in chunks:
+            assert c.count("```") % 2 == 0, f"unterminated fence in a {len(c)}-char chunk: {c[-60:]!r}"
+        joined = "\n".join(chunks)
+        for i in (0, 200, 399):
+            assert f"value_{i} = {i}" in joined, f"lost code line {i}"
+
+    def test_long_fenced_reply_renders_balanced_embeds(self):
+        """End to end: an oversized fence comes out as self-contained fields."""
+        fence = "```python\n" + "\n".join(f"value_{i} = {i}" for i in range(400)) + "\n```"
+        text = "## Section A\nintro para\n\n" + fence + "\n\n## Section B\ntrailing para"
+        embeds = build_embeds_for_channel(text)
+        fields = [f.value for e in embeds for f in e.fields]
+        assert fields, "the reply produced no fields at all"
+        for value in fields:
+            assert value.count("```") % 2 == 0
+            assert len(value) <= MAX_FIELD_VALUE
+        whole = "\n".join([(e.description or "") for e in embeds] + fields)
+        for probe in ("intro para", "trailing para", "value_0 = 0", "value_399 = 399"):
+            assert probe in whole, f"lost {probe!r}"
 
 
 # ════════════════════════════════════════════════════════════════════════
