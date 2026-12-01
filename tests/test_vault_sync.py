@@ -328,6 +328,10 @@ class TestSessionsScope:
 class TestScopedCommits:
     async def test_dirty_outside_scope_not_committed(self, tmp_path, fake_git):
         vdir = make_checkout(tmp_path, "v", head="a1", fake_git=fake_git)
+        # The scoped folder exists (it has session notes in it): `git add` refuses
+        # a pathspec for a folder that is not on disk, and campaign_sync now drops
+        # those instead of failing the tick (P5 §11).
+        (vdir / "HumbleWood" / "SessionLogs").mkdir(parents=True)
         fake_git.remote_head = "a1"
         fake_git.dirty_outside.add(str(vdir))  # e.g. manual edit in PlayerHandbook/
         ok, changed, err = await vault_sync.campaign_sync(
@@ -342,6 +346,7 @@ class TestScopedCommits:
 
     async def test_scoped_add_used_when_dirty(self, tmp_path, fake_git):
         vdir = make_checkout(tmp_path, "v", head="a1", fake_git=fake_git)
+        (vdir / "HumbleWood" / "SessionLogs").mkdir(parents=True)   # see above
         fake_git.dirty.add(str(vdir))
         ok, changed, err = await vault_sync.campaign_sync(
             vdir, sessions_relpath="HumbleWood/SessionLogs"

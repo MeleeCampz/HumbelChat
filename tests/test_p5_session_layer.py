@@ -714,6 +714,146 @@ class TestVaultAdoption:
         assert await vs._unpushed_commits(vault, "main") == 0
 
 
+# ── §11 — the bot writes in TWO vault folders; the sync knew only one ──────
+# Found by the offline rehearsal and CONFIRMED on the live vault:
+#   data/knowledge/humblewood $ git status --porcelain HumbleWood/Images
+#   ?? HumbleWood/Images/Session_11_moment-1.png   (and -2, -3)
+# while 25 older images in that folder ARE tracked. A session's highlights are
+# archived to …/HumbleWood/Images — one level ABOVE …/HumbleWood/SessionLogs, and
+# campaign_sync scoped `add -A` to the session-log folder only. So every highlight
+# was written to disk, its `![[Session_11_moment-1.png]]` line was pushed inside
+# notes.md, and the image itself never left the bot host: on any other machine the
+# vault shows a broken embed for a moment the session log says happened.
+
+@pytestmark_git
+class TestVaultSyncCoversWhatTheBotWrites:
+    async def _vault(self, tmp_path) -> pathlib.Path:
+        """A vault cloned the normal way, holding the production layout."""
+        remote = tmp_path / "vault.git"
+        rc, out = await vs._git(["init", "--bare", "-q", "-b", "main", str(remote)], tmp_path)
+        assert rc == 0, out
+        seed = tmp_path / "seed2"
+        seed.mkdir()
+        (seed / "index.md").write_text("# vault\n", encoding="utf-8")
+        (seed / "HumbleWood").mkdir()
+        (seed / "HumbleWood" / "World").mkdir()
+        (seed / "HumbleWood" / "World" / "Alderheart.md").write_text("# Alderheart\n", encoding="utf-8")
+        for args in (["init", "-q", "-b", "main"], ["add", "-A"],
+                     ["-c", "user.name=s", "-c", "user.email=s@s", "commit", "-q", "-m", "home"]):
+            rc, out = await vs._git(args, seed)
+            assert rc == 0, (args, out)
+        rc, out = await vs._git(["push", "-q", str(remote), "main"], seed)
+        assert rc == 0, out
+        vault = tmp_path / "kb" / "humblewood"
+        vault.parent.mkdir(parents=True)
+        assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
+        return vault
+
+    def test_the_image_folder_is_named_from_the_session_log_folder(self, monkeypatch):
+        """The two helpers must answer the SAME folder, or the scope the sync
+        adds is not the folder the highlights are written into."""
+        from bot_core import sessions as sess
+        from config import settings
+        monkeypatch.setattr(settings, "SESSION_IMAGES_DIR", "")
+        logs = pathlib.Path("/kb/humblewood/HumbleWood/SessionLogs")
+        session = logs / "SESSION_07_We_fucked_up"
+        assert sess.session_images_root(logs) == sess.session_images_dir(session), \
+            "…/HumbleWood/Images from both sides"
+        assert vs.sessions_scope(pathlib.Path("/kb/humblewood"), sess.session_images_root(logs)) \
+            == "HumbleWood/Images"
+
+    def test_an_override_outside_the_vault_adds_no_scope(self, monkeypatch, tmp_path):
+        from bot_core import sessions as sess
+        from config import settings
+        monkeypatch.setattr(settings, "SESSION_IMAGES_DIR", "/elsewhere/images")
+        vault = tmp_path / "kb" / "humblewood"
+        logs = vault / "HumbleWood" / "SessionLogs"
+        assert sess.session_images_root(logs) == pathlib.Path("/elsewhere/images")
+        assert vs.sessions_scope(vault, sess.session_images_root(logs)) is None
+
+    async def test_highlights_reach_the_remote_with_the_session_log(self, tmp_path):
+        vault = await self._vault(tmp_path)
+        logs = vault / "HumbleWood" / "SessionLogs"
+        (logs / "SESSION_11_Bridge").mkdir(parents=True)
+        (logs / "SESSION_11_Bridge" / "notes.md").write_text(
+            "# Session: Bridge\n\n## Momente\n\n![[Session_11_moment-1_the_bridge.png]]\n",
+            encoding="utf-8")
+        images = vault / "HumbleWood" / "Images"
+        images.mkdir(parents=True)
+        (images / "Session_11_moment-1_the_bridge.png").write_bytes(b"\x89PNG fake")
+
+        ok, changed, err = await vs.campaign_sync(
+            vault, sessions_relpath="HumbleWood/SessionLogs",
+            extra_relpaths=("HumbleWood/Images",))
+        assert ok, err
+        assert changed is True
+        names = (await vs._git(["ls-tree", "-r", "--name-only", "HEAD"], vault))[1].splitlines()
+        assert "HumbleWood/SessionLogs/SESSION_11_Bridge/notes.md" in names, names
+        assert "HumbleWood/Images/Session_11_moment-1_the_bridge.png" in names, \
+            "the embed in notes.md must not point at a file only the bot host has"
+        rc, out = await vs._git(["ls-tree", "-r", "--name-only", "main", vault], vault)
+        assert "HumbleWood/Images/Session_11_moment-1_the_bridge.png" in out.splitlines(), out
+
+    async def test_without_the_extra_scope_the_highlight_is_left_behind(self, tmp_path):
+        """The pre-fix shape, pinned: the same run scoped to the session logs
+        alone pushes the embed and NOT the image it points at."""
+        vault = await self._vault(tmp_path)
+        logs = vault / "HumbleWood" / "SessionLogs"
+        (logs / "SESSION_11_Bridge").mkdir(parents=True)
+        (logs / "SESSION_11_Bridge" / "notes.md").write_text(
+            "# Session: Bridge\n\n## Momente\n\n![[Session_11_moment-1.png]]\n", encoding="utf-8")
+        images = vault / "HumbleWood" / "Images"
+        images.mkdir(parents=True)
+        (images / "Session_11_moment-1.png").write_bytes(b"\x89PNG fake")
+
+        ok, _changed, err = await vs.campaign_sync(vault, sessions_relpath="HumbleWood/SessionLogs")
+        assert ok, err
+        rc, out = await vs._git(["ls-tree", "-r", "--name-only", "main", vault], vault)
+        names = out.splitlines()
+        assert "HumbleWood/SessionLogs/SESSION_11_Bridge/notes.md" in names
+        assert "HumbleWood/Images/Session_11_moment-1.png" not in names, \
+            "this is the bug: the notes.md embed reached the vault, the image did not"
+
+    async def test_a_scope_whose_folder_does_not_exist_yet_does_not_break_the_tick(self, tmp_path):
+        """A fresh vault has no Images/ folder until the first highlight is
+        painted. Asking git about it used to fail the whole commit step —
+        ``fatal: pathspec 'HumbleWood/Images' did not match any files`` — which
+        would have stopped the session notes from syncing on every tick."""
+        vault = await self._vault(tmp_path)
+        logs = vault / "HumbleWood" / "SessionLogs"
+        (logs / "SESSION_12").mkdir(parents=True)
+        (logs / "SESSION_12" / "notes.md").write_text("# Session\n", encoding="utf-8")
+
+        ok, changed, err = await vs.campaign_sync(
+            vault, sessions_relpath="HumbleWood/SessionLogs",
+            extra_relpaths=("HumbleWood/Images",))
+        assert ok, err
+        assert changed is True
+        assert not (vault / "HumbleWood" / "Images").exists()
+        rc, out = await vs._git(["ls-tree", "-r", "--name-only", "main", vault], vault)
+        assert "HumbleWood/SessionLogs/SESSION_12/notes.md" in out.splitlines(), out
+
+    async def test_a_local_edit_outside_the_scopes_is_still_left_alone(self, tmp_path):
+        """The scope rule survives the widening: a hand edit elsewhere in the
+        vault is the user's, and the bot must not commit it."""
+        vault = await self._vault(tmp_path)
+        (vault / "HumbleWood" / "World" / "Alderheart.md").write_text(
+            "# Alderheart\n\nHand-edited on the bot host.\n", encoding="utf-8")
+        logs = vault / "HumbleWood" / "SessionLogs"
+        (logs / "SESSION_12").mkdir(parents=True)
+        (logs / "SESSION_12" / "notes.md").write_text("# Session\n", encoding="utf-8")
+
+        ok, _changed, err = await vs.campaign_sync(
+            vault, sessions_relpath="HumbleWood/SessionLogs",
+            extra_relpaths=("HumbleWood/Images",))
+        assert ok, err
+        rc, out = await vs._git(["ls-tree", "-r", "--name-only", "main", vault], vault)
+        names = out.splitlines()
+        assert "HumbleWood/SessionLogs/SESSION_12/notes.md" in names
+        rc, status = await vs._git(["status", "--porcelain"], vault)
+        assert "HumbleWood/World/Alderheart.md" in status, "still uncommitted, as it was"
+
+
 # ── §9 — one malformed queue entry poisoned every future delivery ──────────
 
 class TestNextSessionReminderQueueHardened:

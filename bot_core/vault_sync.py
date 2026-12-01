@@ -35,6 +35,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+from typing import Sequence
 
 log = logging.getLogger("bot.vault_sync")
 
@@ -341,7 +342,9 @@ def sessions_scope(vault_dir: pathlib.Path, sessions_dir: pathlib.Path) -> str |
 
 
 async def campaign_sync(
-    dir_path: pathlib.Path, sessions_relpath: str | None = None
+    dir_path: pathlib.Path,
+    sessions_relpath: str | None = None,
+    extra_relpaths: Sequence[str] = (),
 ) -> tuple[bool, bool, str | None]:
     """Two-way (campaign vault) tick: pull remote edits, push local commits.
 
@@ -349,9 +352,14 @@ async def campaign_sync(
       1. ``fetch`` + ``pull --rebase --autostash`` — bring in the user's
          Obsidian edits from other machines.
       2. If the worktree is dirty (the bot wrote session notes since the last
-         tick) → ``add -A`` + commit + push.  When *sessions_relpath* is given
-         the status check and ``add`` are scoped to that subpath, so local
-         changes anywhere else in the vault are never committed by the bot.
+         tick) → ``add -A`` + commit + push.  When *sessions_relpath* /
+         *extra_relpaths* are given the status check and ``add`` are scoped to
+         those subpaths, so local changes anywhere else in the vault are never
+         committed by the bot.  The extra paths exist because the bot writes in
+         more than one place: a session's key-moment images land in the vault's
+         ``Images/`` folder, one level ABOVE the session-log folder, so a commit
+         scoped to the session logs left every highlight on the bot host while
+         the ``![[…]]`` line that references it was pushed (P5 §11).
          A rejected push gets one retry after a fresh rebase; a conflicting
          rebase is aborted, local changes are KEPT, and the tick ends with a
          warning (retried next tick).
@@ -359,7 +367,16 @@ async def campaign_sync(
     Returns ``(ok, index_changed, error)`` — *index_changed* covers both
     pulled remote changes and locally committed notes.
     """
-    scope_args = ["--", sessions_relpath] if sessions_relpath else []
+    paths = [p for p in (sessions_relpath, *extra_relpaths) if p]
+    # A pathspec for a folder that does not exist YET (a fresh vault: no session
+    # written, no highlight painted) makes `git add` fail outright —
+    # "pathspec 'HumbleWood/Images' did not match any files" — which would report
+    # "commit failed" on every tick and stop the notes that COULD be pushed. Only
+    # scopes that are on disk are asked about; when none are, the bot has written
+    # nothing and the commit step is skipped.
+    live = [p for p in paths if p == "." or (dir_path / p).is_dir()]
+    scope_args = ["--", *live] if live else []
+    nothing_written_yet = bool(paths) and not live
     rc, branch = await _git(["rev-parse", "--abbrev-ref", "HEAD"], dir_path)
     if rc != 0 or not branch.strip():
         return False, False, f"cannot determine branch: {branch}"
@@ -386,10 +403,13 @@ async def campaign_sync(
         return False, False, f"pull conflict (local changes kept): {err}"
 
     # 2. Commit + push anything the bot wrote since the last tick.
-    rc, status = await _git(["status", "--porcelain", *scope_args], dir_path)
-    if rc != 0:
-        return False, False, f"status failed: {status}"
-    dirty = bool(status.strip())
+    if nothing_written_yet:
+        dirty = False
+    else:
+        rc, status = await _git(["status", "--porcelain", *scope_args], dir_path)
+        if rc != 0:
+            return False, False, f"status failed: {status}"
+        dirty = bool(status.strip())
     if dirty:
         for args in (
             ["add", "-A", *scope_args],
@@ -427,7 +447,7 @@ async def campaign_sync(
                 return False, True, f"push failed: {err or 'unknown error'}"
         pushed = True
         log.info("Vault sync: %s pushed %s to origin/%s",
-                 dir_path.name, "session-note commit" if dirty else f"{unpushed} unpushed commit(s)",
+                 dir_path.name, "session-data commit" if dirty else f"{unpushed} unpushed commit(s)",
                  branch)
 
     _, after = await _git(["rev-parse", "HEAD"], dir_path)
@@ -471,18 +491,34 @@ async def vault_sync_loop() -> None:
         )
         campaign = ""
 
-    # Scope the campaign vault's commits to the session-notes subpath so bot
-    # commits only ever contain session data (None = whole-tree fallback).
+    # Scope the campaign vault's commits to what the bot WRITES inside the vault
+    # (None = whole-tree fallback): the session-log folder, and the Images/ folder
+    # its highlights are archived into — one level above the logs, so it is not
+    # covered by the session-log scope on its own (P5 §11).
     scope: str | None = None
+    extra_scopes: tuple[str, ...] = ()
     if campaign:
+        from bot_core.sessions import session_images_root
         from config.settings import SESSIONS_NOTES_DIR
-        scope = sessions_scope(pathlib.Path(KB_PATH) / campaign, pathlib.Path(SESSIONS_NOTES_DIR))
+        vault_dir = pathlib.Path(KB_PATH) / campaign
+        scope = sessions_scope(vault_dir, pathlib.Path(SESSIONS_NOTES_DIR))
         if scope is None:
             log.warning(
                 "Vault sync: SESSIONS_NOTES_DIR (%s) is outside the campaign vault "
                 "(%s) — committing whole-tree changes instead",
                 SESSIONS_NOTES_DIR, KB_PATH / campaign,
             )
+        else:
+            images_dir = session_images_root(SESSIONS_NOTES_DIR)
+            image_scope = sessions_scope(vault_dir, images_dir)
+            if image_scope and image_scope not in (scope, "."):
+                extra_scopes = (image_scope,)
+            elif image_scope is None:
+                log.info(
+                    "Vault sync: the session image folder (%s) is outside the campaign "
+                    "vault (%s) — highlights are archived on disk and not pushed",
+                    images_dir, vault_dir,
+                )
 
     interval = OBSIDIAN_VAULT_PULL_INTERVAL
     log.info(
@@ -502,7 +538,8 @@ async def vault_sync_loop() -> None:
                     log.warning("Vault sync: %s: %s (retrying next tick)", name, _redact(err))
                     continue
                 if name == campaign:
-                    ok, changed, err = await campaign_sync(vdir, sessions_relpath=scope)
+                    ok, changed, err = await campaign_sync(
+                        vdir, sessions_relpath=scope, extra_relpaths=extra_scopes)
                 else:
                     ok, changed, err = await mirror_pull(vdir)
                 if not ok and err:

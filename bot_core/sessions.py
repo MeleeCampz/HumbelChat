@@ -114,6 +114,22 @@ def session_images_dir(session_dir: str | pathlib.Path) -> pathlib.Path:
     return pathlib.Path(session_dir).parent.parent / "Images"
 
 
+def session_images_root(sessions_dir: str | pathlib.Path) -> pathlib.Path:
+    """The image folder the highlights of ANY session under *sessions_dir* land in.
+
+    The same folder :func:`session_images_dir` resolves for a session inside it
+    (``…/HumbleWood/SessionLogs/SESSION_07`` and ``…/HumbleWood/SessionLogs`` both
+    answer ``…/HumbleWood/Images``), expressed without inventing a session folder.
+    Exists because the vault sync has to know where the bot WRITES, not only where
+    it writes notes: the highlight images sit one level above the session logs,
+    which is outside the session-log commit scope (P5 §11).
+    """
+    from config.settings import SESSION_IMAGES_DIR
+    if SESSION_IMAGES_DIR:
+        return pathlib.Path(SESSION_IMAGES_DIR)
+    return pathlib.Path(sessions_dir).parent / "Images"
+
+
 def session_number_from_folder(folder_name: str) -> str | None:
     """Zero-padded running number from a session folder name (``SESSION_NN…``;
     the legacy ``YYYY-MM-DD_NN…`` layout as fallback)."""
