@@ -55,14 +55,15 @@
     },
     "P3_delivery": {
       "files": {
-        "bot_core/channel_delivery.py": 93.2,
-        "bot_core/history.py": 84.5,
-        "bot_core/perms_report.py": 89.4,
-        "bot_core/reminders.py": 89.2
+        "bot_core/channel_delivery.py": 93.9,
+        "bot_core/history.py": 86.3,
+        "bot_core/perms_report.py": 89.5,
+        "bot_core/reminders.py": 91.4
       },
-      "floor_pct": 89.2,
-      "missing": 63,
-      "stmts": 584
+      "floor_pct": 90.5,
+      "missing": 69,
+      "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md",
+      "stmts": 723
     },
     "P4_ai": {
       "files": {
@@ -146,9 +147,9 @@
   },
   "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
   "swept_total": {
-    "missing": 1453,
-    "note": "measured on qa/p2-config (P1 utils fixes are on qa/p1-utils, not yet merged into the trunk)",
-    "pct": 87.2,
-    "stmts": 11392
+    "missing": 1448,
+    "note": "measured on qa/p3-delivery @ trunk refactor/quality-sweep after P1+P2+P3 landed (source list bot_core/commands/kb/utils/config; main.py still excluded \u2014 P10/P12 decision)",
+    "pct": 87.5,
+    "stmts": 11594
   }
 }
