@@ -378,7 +378,12 @@ async def _send_plain_channel_message(
 async def handle_end_session(interaction: discord.Interaction, name: str | None = None) -> None:
     """End the current session and write its AI recap (what happened + next steps).
 
-    The reply is SPLIT in two (2026-11-30): a status follow-up sent the instant
+    Two guards answer two different failures. **One end per session**: the claim
+    from :func:`bot_core.sessions.claim_session_end` — a second ``/end_session``
+    while the first is inside its AI calls used to run the whole ending again
+    (two recaps, two merges, two highlight batches, two posts). **The reply never
+    waits for the interaction token**: the reply is SPLIT in two (2026-11-30):
+    a status follow-up sent the instant
     the interaction is deferred, and the recap posted later as a plain channel
     message.  One follow-up at the very end of this handler used to be the only
     output, and the two AI calls sat between the defer and it — measured on the
@@ -396,6 +401,42 @@ async def handle_end_session(interaction: discord.Interaction, name: str | None 
             "⚠️ There is no active session to end. Start one with `/start_session`."
         )
         return
+
+    # One end per session (see sessions.claim_session_end): the AI work below
+    # takes minutes, and the session is still active for all of it, so without
+    # a claim a second /end_session in that window ended the SAME session twice.
+    if not S.claim_session_end(session):
+        log.info("/end_session refused: an end for %r is already running",
+                 session.get("name") or "(untitled)")
+        await interaction.response.send_message(
+            f"⚠️ **{session.get('name') or '(untitled)'}** is already being ended — the recap "
+            "and session log are being written right now. Wait for its recap to post; "
+            "there is nothing to end twice."
+        )
+        return
+
+    try:
+        await _end_session_body(interaction, session, name)
+    except Exception as e:  # noqa: BLE001 — an end must not die silently
+        log.error("/end_session failed mid-run for %r: %s",
+                  session.get("name") or "(untitled)", e, exc_info=True)
+        # The session is deliberately left ACTIVE: nothing half-written is
+        # presented as an ended session, and the user can run the command again.
+        await _send_plain_channel_message(
+            interaction, interaction.channel_id,
+            f"⚠️ Ending **{session.get('name') or '(untitled)'}** ran into a problem "
+            f"({e.__class__.__name__}) — the session is still active, nothing was lost, "
+            "and it can be ended again.",
+        )
+    finally:
+        S.release_session_end(session)
+
+
+async def _end_session_body(
+    interaction: discord.Interaction, session: dict[str, Any], name: str | None,
+) -> None:
+    """The end itself, under :func:`handle_end_session`'s in-flight claim."""
+    from bot_core import sessions as S
 
     # Defer first — the AI recap call can exceed Discord's 15 s window.
     await interaction.response.defer()

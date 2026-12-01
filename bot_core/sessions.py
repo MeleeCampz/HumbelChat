@@ -1138,6 +1138,55 @@ def _apply_folder_renames(raw: dict[str, Any], renames: dict[str, str]) -> bool:
 
 # ── Public API — session lifecycle ───────────────────────────────────────
 
+#: Session ids whose end is currently running (see :func:`claim_session_end`).
+#: Memory-only ON PURPOSE: a claim that survived a restart would leave a session
+#: that was mid-end when the bot died unendable forever.
+_end_in_flight: set[str] = set()
+
+
+def _session_claim_key(session: dict[str, Any]) -> str:
+    """Stable identity of a session for the end guard (survives the AI calls)."""
+    key = str(session.get("id") or session.get("file") or session.get("dir") or "")
+    return key or f"obj-{id(session)}"
+
+
+def claim_session_end(session: dict[str, Any] | None) -> bool:
+    """Reserve the right to run *session*'s end; False when one is already running.
+
+    Why this exists — the defect the P3 live checkpoint left for this package
+    (“a second ``/end_session`` while the first is running still runs twice —
+    the per-session in-flight guard is scheduled for P5”): the command defers
+    the interaction, then spends minutes in two AI calls (measured live
+    2026-11-24, SESSION_12: recap 4 m 53 s, then the merge 15 m 26 s) before
+    :func:`end_session` is ever called.  The session is still ACTIVE for all of
+    that, so a second ``/end_session`` in the window passed the
+    “is a session active?” check and ran the whole ending again — two recaps, two
+    log merges, two GPU highlight batches, two channel posts, and the second
+    :func:`end_session` overwriting the first one's stored overview.
+    """
+    if not isinstance(session, dict):
+        return False
+    key = _session_claim_key(session)
+    if key in _end_in_flight:
+        return False
+    _end_in_flight.add(key)
+    return True
+
+
+def end_in_progress(session: dict[str, Any] | None) -> bool:
+    """True while an end for *session* is running (see :func:`claim_session_end`)."""
+    if not isinstance(session, dict):
+        return False
+    return _session_claim_key(session) in _end_in_flight
+
+
+def release_session_end(session: dict[str, Any] | None) -> None:
+    """Give the claim back — the end finished, failed, or was refused."""
+    if not isinstance(session, dict):
+        return
+    _end_in_flight.discard(_session_claim_key(session))
+
+
 def get_current_session() -> dict[str, Any] | None:
     """The current session if one is active, else None."""
     s: dict[str, Any] | None = _state.get("session")
@@ -1186,6 +1235,15 @@ def start_session(name: str | None = None) -> tuple[dict[str, Any], dict[str, An
     if current is not None:
         age = now - current["started_at"]
         if age >= STALE_SESSION_SEC:
+            if end_in_progress(current):
+                # The 12 h auto-end is a SECOND end of the same session; the
+                # guard that stops /end_session from doubling must stop this one
+                # too, or a stale session gets merged/posted twice.
+                msg = (f"An end for **{current.get('name') or 'Untitled'}** is already running "
+                       "(recap and log merge in progress) — wait for its recap to post, "
+                       "then start a new session.")
+                log.info("start_session refused: session %s is already being ended", current.get("name"))
+                raise ValueError(msg)
             # Stale session — end it without an AI overview and start fresh.
             closed = _end_session_internal(current, overview=None)
             closed_info = {"kind": "stale", "session": closed}
@@ -1253,6 +1311,8 @@ def _end_session_internal(session: dict[str, Any], overview: str | None,
         session["merged_log"] = merged_log
     _state["last_ended"] = session
     _state["session"] = None
+    release_session_end(session)   # the guard is released here too, so no path
+                                   # can leave a finished session claimed
     _write_session_files(session)
     _index_session_paths(session)
     _save()

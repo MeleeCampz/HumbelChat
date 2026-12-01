@@ -176,7 +176,15 @@ def _isolate_sessions(tmp_path, monkeypatch):
     _sess._state["last_ended"] = None
     _sess._state["last_start_at"] = None
     _sess._state["next_session_reminders"] = []
+    # /end_session's in-flight claim (P5 §1) is module state too: a test that
+    # abandoned a run mid-flight must not leave the next test's session claimed.
+    _claims = getattr(_sess, "_end_in_flight", None)
+    if isinstance(_claims, (set, list, dict)):
+        _claims.clear()
     yield
+    _claims = getattr(_sess, "_end_in_flight", None)
+    if isinstance(_claims, (set, list, dict)):
+        _claims.clear()
 
 
 @pytest.fixture(autouse=True)
