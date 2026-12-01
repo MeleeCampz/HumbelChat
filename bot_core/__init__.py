@@ -1,8 +1,10 @@
 """Bot core — AI client + conversation history."""
 from .ai_client import (
     ask_ai,
-    RateLimitError,
 )
+# P4: the error taxonomy owns RateLimitError (bot_core/errors.py); ai_client
+# only re-exports it for the older import path.
+from .errors import RateLimitError
 from .history import (
     clear_history,
     ensure_history,

@@ -6,7 +6,8 @@ retry logic:
 - ``TimeoutError``  — backend did not answer in time
 - ``ModelNotFoundError`` — model slug does not exist on the backend
 - ``BackendDownError`` — backend unreachable / connection error
-- ``RateLimitError`` — already defined in ``bot_core.ai_client`` (429)
+- ``RateLimitError`` — per-user limiter trip or backend 429 (defined HERE;
+  ``bot_core.ai_client`` re-exports it — see the class docstring)
 
 ``classify_ai_error()`` inspects an arbitrary exception (from the ``openai``
 SDK, ``httpx``, or any other source) and returns a concrete subclass of
@@ -80,6 +81,63 @@ class BackendDownError(AIError):
     def __init__(self, message: str = "The AI backend is unreachable.", **kw: Any):
         kw.setdefault("user_message", "🔌 The AI backend is unreachable right now. Please try again in a minute.")
         super().__init__(message, **kw)
+
+
+class RateLimitError(AIError):
+    """Raised when a user exceeds the per-user AI request limit (or the
+    backend answers 429).
+
+    P4 moved this here from ``bot_core.ai_client`` (which re-exports it, so
+    every existing ``from bot_core.ai_client import RateLimitError`` keeps
+    working). Two reasons:
+
+    * **The cycle.** ``ai_client`` is the only caller of this taxonomy and the
+      taxonomy imported the caller — twice, in function bodies. At the 429
+      branch the import was UNGUARDED, so a function whose own docstring says
+      it is a pure classifier could raise ``ImportError`` instead.
+    * **The taxonomy was incomplete.** Every other category in this module is
+      an ``AIError`` subclass with a ``user_message``; the rate-limit case was
+      a bare ``Exception`` with no category, so ``classify_ai_error`` had to
+      exempt it from its own ``isinstance(exc, AIError)`` rule.
+
+    The message text and the ``(user_id, retry_after)`` signature are
+    unchanged: handlers show ``str(e)``.
+    """
+
+    category = "rate_limit"
+
+    def __init__(self, user_id: str, retry_after: int) -> None:
+        self.user_id = user_id
+        self.retry_after = retry_after
+        super().__init__(f"Rate limit exceeded. Try again in {retry_after}s.")
+        self.user_message = f"⏳ You're sending messages too quickly. Try again in {retry_after}s."
+
+
+class DeadlineExceededError(AIError):
+    """A request WE cancelled because it ran past its total wall-clock ceiling.
+
+    Not :class:`TimeoutError` ("the backend went silent for AI_TIMEOUT_S").
+    This is the other failure shape: the backend kept producing tokens and the
+    call still outstayed its budget — what the SESSION_12 post-mortem recorded
+    (recap 4m53s, merged-log call 15m26s, neither bounded; the merge outlived
+    the interaction token that was waiting for it). ``complete_text`` enforces
+    it via ``AI_CALL_DEADLINE_S``.
+    """
+
+    category = "deadline"
+
+    def __init__(self, limit_s: float, *, model: str = "", elapsed_s: float = 0.0,
+                 user_message: str | None = None) -> None:
+        self.limit_s = limit_s
+        self.model = model
+        self.elapsed_s = elapsed_s
+        super().__init__(
+            f"AI call exceeded its {limit_s:g}s total deadline "
+            f"(model={model}, ran {elapsed_s:.0f}s)",
+            user_message=(user_message or
+                          f"⏱️ That request ran past its {limit_s:g}-second limit "
+                          "and I stopped it. Try a shorter question or split it up."),
+        )
 
 
 class AIBackendError(AIError):
@@ -184,32 +242,30 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
     """Inspect *exc* and return a concrete :class:`AIError` subclass.
 
     Heuristics (checked in order):
-      1. Already an ``AIError`` (or the bot's own ``RateLimitError``) → return as-is
-         (wrapped if necessary).
-      2. openai ``APITimeoutError`` / ``openai.APIConnectionError`` / message
+      1. Already an ``AIError`` (``RateLimitError`` included) → return as-is.
+      2. HTTP 429 → :class:`RateLimitError` carrying the backend's
+         ``Retry-After`` (parsed + clamped; see :func:`_parse_retry_after`)
+      3. openai ``APITimeoutError`` / ``openai.APIConnectionError`` / message
          contains "timed out" → :class:`TimeoutError`
-      3. HTTP 404, or a 400 whose message mentions the model,
+      4. HTTP 404, or a 400 whose message mentions the model,
          → :class:`ModelNotFoundError`; any other HTTP 400
          → :class:`BadRequestError` (e.g. context-length overflow)
-      4. ``httpx.ConnectError`` / message contains "connection" → :class:`BackendDownError`
-      5. HTTP 429 → ``RateLimitError`` carrying the backend's ``Retry-After``
-         (parsed + clamped; see :func:`_parse_retry_after`)
+      5. ``httpx.ConnectError`` / message contains "connection" → :class:`BackendDownError`
       6. Anything else → generic :class:`AIError`
+
+    The 429 check sits ABOVE the type-name/prose rules (P4): a saturated
+    llama.cpp answers 429 with body prose that says "timed out", and the prose
+    rule used to win — the turn was filed as a timeout, the retry helper
+    backed off 1.5 s instead of the ``Retry-After`` the backend had just given
+    (see ``ai_client._call_completion_with_retry``), and the user was told the
+    backend was slow when it had said "slow down" in words.
     """
-    # 1. Already classified (or the bot's own rate-limit exception).
+    # 1. Already classified — every category in this taxonomy is an AIError,
+    # including RateLimitError since P4 moved it here.
     # The classifier is a *pure* function: it never raises — callers decide
     # how to handle a returned RateLimitError.
     if isinstance(exc, AIError):
         return exc
-
-    try:
-        from bot_core.ai_client import RateLimitError
-
-        if isinstance(exc, RateLimitError):
-            # Intentional: return the bot's RateLimitError as-is (see above).
-            return exc  # type: ignore[return-value]
-    except ImportError:
-        pass
 
     error_msg = str(exc).lower()
     status_code = (
@@ -217,7 +273,16 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
         or getattr(exc, "status_code", None)
     )
 
-    # 2. Timeouts
+    # 2. Rate limit (429) — returned, never raised (see docstring).
+    if status_code == 429:
+        from config.settings import AI_RETRY_AFTER_FALLBACK_S
+        raw = _extract_retry_after(exc)
+        retry_after = _parse_retry_after(raw, fallback=AI_RETRY_AFTER_FALLBACK_S)
+        if raw:
+            log.info("429 retry-after: header=%r -> %ds", raw, retry_after)
+        return RateLimitError("ai", retry_after=retry_after)
+
+    # 3. Timeouts
     _exc_type_name = type(exc).__name__
     if (
         _exc_type_name in ("APITimeoutError", "ReadTimeout", "ConnectTimeout", "Timeout")
@@ -226,7 +291,7 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
     ):
         return TimeoutError(str(exc), cause=exc)
 
-    # 3. Model-not-found. A bare 400 is NOT enough: context-length and other
+    # 4. Model-not-found. A bare 400 is NOT enough: context-length and other
     # request-validation failures also arrive as 400 and must not be blamed on
     # the model slug (see BadRequestError). Prose like "this model's maximum
     # context length" mentions *model* without being a model error, so match
@@ -250,7 +315,7 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
     if status_code == 400:
         return BadRequestError(str(exc), cause=exc)
 
-    # 4. Backend down / connection
+    # 5. Backend down / connection
     if (
         _exc_type_name in ("APIConnectionError", "ConnectError", "ConnectionError", "RemoteProtocolError")
         or "connection" in error_msg
@@ -259,7 +324,7 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
     ):
         return BackendDownError(str(exc), cause=exc)
 
-    # 4b. HTTP 5xx — the backend answered, but its side failed. Surfaces a
+    # 5b. HTTP 5xx — the backend answered, but its side failed. Surfaces a
     # friendly "try again" instead of a raw SDK exception (P1 #7).
     if isinstance(status_code, int) and 500 <= status_code < 600:
         return BackendDownError(
@@ -267,21 +332,6 @@ def classify_ai_error(exc: BaseException, *, model: str = "", backend_url: str =
             user_message="🔌 The AI backend had a problem processing your request. Please try again in a moment.",
             cause=exc,
         )
-
-    # 5. Rate limit (429) — return a RateLimitError so callers can handle it
-    # uniformly. The classifier is a *pure* function (never raises). P1 #6:
-    # honour the backend's Retry-After header instead of a hardcoded 30 s.
-    if status_code == 429:
-        from bot_core.ai_client import RateLimitError
-        from config.settings import AI_RETRY_AFTER_FALLBACK_S
-        raw = _extract_retry_after(exc)
-        retry_after = _parse_retry_after(raw, fallback=AI_RETRY_AFTER_FALLBACK_S)
-        if raw:
-            log.info("429 retry-after: header=%r -> %ds", raw, retry_after)
-        # Intentional: the classifier is a pure function that returns the
-        # bot's RateLimitError (a plain Exception, not an AIError) as-is so
-        # callers can handle it uniformly; see docstring rule 5.
-        return RateLimitError("ai", retry_after=retry_after)  # type: ignore[return-value]
 
     # 6. Fallback
     return AIError(str(exc), cause=exc)
@@ -355,6 +405,8 @@ __all__ = [
     "BackendDownError",
     "AIBackendError",
     "AIResponseTruncatedError",
+    "RateLimitError",
+    "DeadlineExceededError",
     "extract_reply_text",
     "classify_ai_error",
 ]

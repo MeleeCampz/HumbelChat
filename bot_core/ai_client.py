@@ -16,6 +16,21 @@ P5 additions:
     watchdog for streams (any chunk resets it; no total wall-clock cap)
   - The shared client is created with ``max_retries=0`` so the bot's own
     policy (exactly ONE retry on transient failure) is the only retry layer
+
+P4 additions (quality sweep):
+  - ``RateLimitError`` is defined in ``bot_core.errors`` and re-exported here:
+    the taxonomy used to import this module back (twice, one of those imports
+    unguarded), which made the cycle a runtime dependency and let a function
+    documented "never raises" raise ``ImportError``
+  - ONE reasoning-param 4xx fallback (``_create_with_reasoning_fallback``) and
+    ONE transient-retry policy (``_call_completion_with_retry``); the /ai path
+    used to keep a second inline copy of the first that also retried 401/403
+  - a 429 retry defers to the backend's own ``Retry-After`` instead of firing
+    a fixed 1.5 s later
+  - ``AI_CALL_DEADLINE_S`` adds the total wall-clock ceiling ``AI_TIMEOUT_S``
+    deliberately never was: it bounds the NON-interactive summary calls
+    (``complete_text``), while the interactive /ai paths keep idle semantics
+    and cancellation as the escape hatch
 """
 from __future__ import annotations
 
@@ -35,7 +50,27 @@ from openai.types.chat import ChatCompletionMessageParam
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from config.characters import Character
 
-from bot_core.agent_loop import AgentTurnMeta
+from bot_core.agent_loop import AgentTurnMeta, run_agent_loop
+# P4: RateLimitError is OWNED by the error taxonomy and re-exported here, so
+# ``from bot_core.ai_client import RateLimitError`` keeps working while
+# bot_core.errors no longer imports this module (it used to, twice, from
+# inside classify_ai_error). The ``X as X`` form is the explicit re-export:
+# a bare import makes this name private to the module for type checkers.
+#
+# Everything else this module needs from the taxonomy is imported HERE. Those
+# six imports used to sit in function bodies because errors.py was reachable
+# only through a cycle; with the cycle broken they are ordinary imports, and
+# hoisting them is what makes the layering visible instead of scattered.
+from bot_core.errors import (
+    AIBackendError,
+    AIResponseTruncatedError,
+    DeadlineExceededError,
+    RateLimitError as RateLimitError,
+    _extract_retry_after,
+    _parse_retry_after,
+    classify_ai_error,
+    extract_reply_text,
+)
 from bot_core.history import ensure_history, get_history, set_history
 from config.settings import (
     INFER_URL,
@@ -86,15 +121,6 @@ def _make_client() -> AsyncOpenAI:
 # ─────────────────────────────────────────────────────────────────────────
 #  P2-2: Per-user sliding-window rate limiter
 # ─────────────────────────────────────────────────────────────────────────
-
-class RateLimitError(Exception):
-    """Raised when a user exceeds the per-user AI request limit."""
-
-    def __init__(self, user_id: str, retry_after: int) -> None:
-        self.user_id = user_id
-        self.retry_after = retry_after
-        super().__init__(f"Rate limit exceeded. Try again in {retry_after}s.")
-
 
 class _SlidingWindowRateLimiter:
     """Thread-safe sliding-window rate limiter keyed by user identifier."""
@@ -982,9 +1008,6 @@ async def _run_agent_turn(
     answer with the normal AI_REASONING_EFFORT. The loop NEVER raises —
     every failure degrades to a single-turn answer over the tool transcript.
     """
-    from bot_core.agent_loop import run_agent_loop
-    from bot_core.errors import extract_reply_text
-
     async def _agent_complete(
         messages: list[dict[str, Any]],
         model: str,
@@ -1038,7 +1061,6 @@ def _friendly_ai_error(e: BaseException, *, model: str, backend_url: str) -> Non
     retry-after message); known categories become a ``ValueError`` carrying the
     friendly message; anything else propagates.
     """
-    from bot_core.errors import classify_ai_error
     classified = classify_ai_error(e, model=model, backend_url=backend_url)
     log.error("AI request failed (%s): %s", getattr(classified, "category", "unknown"), e,
               exc_info=True)
@@ -1201,8 +1223,6 @@ async def ask_ai(
         agent_reason: str | None = None
         agent_meta: AgentTurnMeta | None = None
         try:
-            from bot_core.errors import extract_reply_text
-
             # ── Agent mode (#39 §3.4): trigger, don't default ───────────────
             agent_reason = agent_trigger_reason(user_message, ctx.rerank_top)
             if agent_reason is not None:
@@ -1453,7 +1473,6 @@ async def ask_ai_stream(
                 # finish_reason "length" means the thinking model spent its whole
                 # max_tokens budget with nothing left for the answer — report that
                 # honestly instead of the generic empty-response message.
-                from bot_core.errors import AIBackendError, AIResponseTruncatedError
                 if getattr(stream, "_final_finish_reason", None) == "length":
                     limit_desc = (
                         f"max_tokens={ctx.max_tokens}"
