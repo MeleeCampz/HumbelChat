@@ -314,6 +314,28 @@ class TestOneReasoningFallbackImplementation:
 # ───────────── 4. names that describe the prompt that was sent ─────────────
 
 
+class TestRagContextLogTellsTheTruth:
+    def test_attaching_line_lists_only_documents_that_were_attached(
+        self, monkeypatch, caplog,
+    ):
+        """The log claimed it was attaching every retrieved document, then the
+        very next loop skipped one for the char budget."""
+        monkeypatch.setattr(ac, "RAG_MAX_CHARS", 120)
+        docs = [("big.md", "x" * 300), ("small.md", "y" * 30)]
+        with caplog.at_level(logging.INFO, logger="bot.bot_core"):
+            ctx, names = ac._build_rag_context(docs)
+        assert names == ["small.md"]
+        assert "--- small.md ---" in ctx and "big.md" not in ctx
+        attached = [r.getMessage() for r in caplog.records
+                    if "Attaching" in r.getMessage()]
+        assert len(attached) == 1
+        assert "1 KB document" in attached[0]
+        assert "small.md" in attached[0] and "big.md" not in attached[0]
+
+
+# ───────────────── 5. the agent loop keeps its promises ─────────────────
+
+
 def _ctx(**over) -> ac._AIRequestContext:
     kw: dict = dict(
         effective_model="test-model",

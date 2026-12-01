@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -221,14 +221,16 @@ def _build_rag_context(kb_docs: list[tuple[str, str]]) -> tuple[str, list[str]]:
     """Build the RAG context string from retrieved docs.
 
     Returns (rag_context_str, list_of_doc_names_included).
+
+    The "Attaching" line is logged AFTER the per-document char filter, so it
+    lists the documents that really went into the prompt — it used to list the
+    retrieved ones, including the ones the very next loop skipped for budget
+    (a log that contradicted the prompt it described).
     """
     if not kb_docs:
         return "", []
 
     limit = RAG_MAX_DOCS
-    doc_names = [name for name, _ in kb_docs[:limit]]
-    log.info("RAG: Attaching %d KB document(s) to context: [%s]",
-             len(doc_names), ", ".join(f'"{n}"' for n in doc_names))
 
     max_chars = RAG_MAX_CHARS
     parts = ["=== Knowledge Base ===\n"]
@@ -248,6 +250,8 @@ def _build_rag_context(kb_docs: list[tuple[str, str]]) -> tuple[str, list[str]]:
         included_names.append(display_name)
 
     rag_context = "\n".join(parts) if docs_added else ""
+    log.info("RAG: Attaching %d KB document(s) to context: [%s]",
+             len(included_names), ", ".join(f'"{n}"' for n in included_names))
     if docs_added < len(kb_docs):
         log.info("RAG: included %d/%d documents (~%.0fK chars) — budget cap reached",
                  docs_added, len(kb_docs), chars_used / 1024)
@@ -279,15 +283,28 @@ def _apply_prompt_budget(
     system_p: str,
     username: str,
     user_message: str,
+    session_context: str = "",
 ) -> tuple[list[ChatCompletionMessageParam], list[tuple[str, str]], str, list[str]]:
     """Trim *recent_history* / *kb_docs* until the estimated prompt fits.
 
-    The estimate uses the *exact* same message shapes that
-    ``_build_ai_request`` assembles (system prompt + history + the final user
-    message with RAG), so no part of the prompt is under-counted.  Returns
-    the possibly-reduced ``(history, kb_docs, rag_context, included_names)``.
-    The last user turn + RAG context are never trimmed; history is dropped
-    oldest-first, then lowest-ranked RAG docs (see the policy note above).
+    The estimate is the SUM OF WHAT IS ACTUALLY SENT: it runs the same two
+    assemblers ``_build_ai_request`` uses — :func:`_render_history_block` (the
+    ``<history_context>`` wrapper, its "background only" instruction line and
+    the per-turn ``<turn>/<user>`` tags) and :func:`_append_user_message` with
+    the previous-session block included — so nothing the model receives is
+    under-counted.
+
+    Before P4 it summed the RAW stored history contents and passed only the
+    RAG block to the user-message builder, so two real parts of the prompt
+    were invisible to the budget: the history block's wrapper/tag overhead,
+    and ``[Previous session context]`` (up to ``LAST_SESSION_MAX_CHARS``,
+    4000 chars by default). The budget exists to keep the prompt under the
+    model's context window, so an under-count is the one way it can miss.
+
+    Returns the possibly-reduced ``(history, kb_docs, rag_context,
+    included_names)``. The last user turn + RAG context are never trimmed;
+    history is dropped oldest-first, then lowest-ranked RAG docs (see the
+    policy note above).
     """
     history = list(recent_history)
     docs = list(kb_docs)
@@ -298,8 +315,10 @@ def _apply_prompt_budget(
         total = (len(system_p) if system_p else 0)
         # History content is always a plain str at runtime (see _persist_turn);
         # the openai TypedDict union also allows part-lists, which we never store.
-        total += sum(len(cast(str, m.get("content", ""))) for m in hist)
-        total += len(_append_user_message(username, user_message, ctx))
+        if hist:
+            total += len(_render_history_block(hist))
+        total += len(_append_user_message(username, user_message, ctx,
+                                          session_context))
         return total
 
     if _est(history, context) <= PROMPT_BUDGET_CHARS:
@@ -333,10 +352,14 @@ def _apply_prompt_budget(
     dropped = 0
     while over > 0 and docs:
         docs = docs[:-1]
-        if names:
-            names = names[:-1]
         dropped += 1
-        context, _ = _build_rag_context(docs)
+        # names comes from the REBUILD, not from popping the old list: dropping
+        # a doc frees budget, so a doc the first build skipped for size can come
+        # back IN. Popping the old list (the old code) left names describing a
+        # set of documents the rebuilt context no longer contained — and the
+        # citation list / turn record is what the answer's "Sources" line and
+        # every later prompt audit are read from.
+        context, names = _build_rag_context(docs)
         over = _est(history, context) - PROMPT_BUDGET_CHARS
     log.info(
         "Prompt budget: dropped %d lowest-ranked RAG doc(s); %d doc(s) remain "
@@ -761,7 +784,7 @@ def _build_last_session_context(session: object) -> str:
         return ""
 
 
-def _render_history_block(history_msgs: list[dict[str, Any]]) -> str:
+def _render_history_block(history_msgs: Sequence[Mapping[str, Any]]) -> str:
     """Render stored chat history as ONE XML-tagged context block.
 
     The block travels as a single ``user``-role message ahead of the current
@@ -933,6 +956,7 @@ async def _build_ai_request(
         recent_history, _kept_docs, rag_context, included_names = _apply_prompt_budget(
             recent_history, kb_docs, rag_context, included_names,
             system_p, username, user_message,
+            session_context=session_ctx,
         )
 
     messages: list[ChatCompletionMessageParam] = []
