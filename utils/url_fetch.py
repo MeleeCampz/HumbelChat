@@ -29,6 +29,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import time
 from urllib.parse import ParseResult, urljoin, urlparse
 
 import httpx
@@ -204,19 +205,41 @@ async def fetch_url(
     that only look public until they are resolved. Each redirect hop is
     checked the same way before a connection is opened.
 
+    ``timeout`` is a TOTAL budget for the whole fetch — redirects, headers and
+    body streaming together — not a per-phase allowance. httpx applies its
+    timeout per connect/read, so handing it to the client alone gave every
+    redirect hop a fresh allowance and let a response that drips one chunk
+    every few seconds hold the request (and ``max_bytes`` of memory) open for
+    as long as it liked.
+
     Raises :class:`UnsafeUrlError` for a bad scheme/host (before or after
-    redirects), :class:`UrlTooLargeError` when the body is too big, and the
-    underlying :class:`httpx.HTTPError` / ``TimeoutError`` on transport failure.
+    redirects), :class:`UrlTooLargeError` when the body is too big, and
+    :class:`httpx.TimeoutException` when the budget runs out — which both call
+    sites already catch, since it is an ``httpx.HTTPError``.
     """
     if max_bytes <= 0:
         max_bytes = 10 * 1024 * 1024  # sane default if caller passes <= 0
 
+    deadline = time.monotonic() + timeout
     current = validate_url(url, block_private=block_private)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for _hop in range(5):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise httpx.TimeoutException(
+                    f"Fetch of {urlparse(current).hostname or current} did not finish "
+                    f"within {timeout:.0f} s."
+                )
             pinned, headers, extensions = _pinned_request(current, block_private=block_private)
             async with client.stream(
                 "GET", pinned, headers=headers, extensions=extensions, follow_redirects=False,
+                # What is LEFT of the budget, not a fresh copy of it.
+                timeout=httpx.Timeout(
+                    connect=min(10.0, remaining),
+                    read=remaining,
+                    write=min(10.0, remaining),
+                    pool=min(10.0, remaining),
+                ),
             ) as resp:
                 if resp.status_code in {301, 302, 303, 307, 308}:
                     location = resp.headers.get("location")
@@ -237,6 +260,11 @@ async def fetch_url(
                 resp.raise_for_status()
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
+                    if time.monotonic() > deadline:
+                        raise httpx.TimeoutException(
+                            f"Fetch of {getattr(resp.url, 'host', None) or current} stalled: "
+                            f"no body within {timeout:.0f} s (got {len(buf)} bytes)."
+                        )
                     if len(buf) + len(chunk) > max_bytes:
                         raise UrlTooLargeError(
                             f"Response is larger than {max_bytes // (1024 * 1024)} MB "

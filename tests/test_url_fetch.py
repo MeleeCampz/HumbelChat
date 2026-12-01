@@ -159,6 +159,80 @@ class TestFetchUrlStreaming:
         assert not called  # client was never constructed
 
     @pytest.mark.asyncio
+    async def test_slow_drip_hits_the_total_budget(self, monkeypatch):
+        """A body that keeps dripping must stop at ``timeout``, not run on.
+
+        httpx applies its timeout per connect/read, so a response that sends one
+        byte every few seconds never trips it — the request (and ``max_bytes`` of
+        memory) just stays open. ``timeout`` here is a TOTAL budget.
+        """
+        resp = MagicMock()
+        resp.url = httpx.URL("https://example.com/drip")
+        resp.raise_for_status = lambda: None
+
+        async def aiter():
+            for _ in range(4000):      # far more than max_bytes would allow
+                yield b"x"
+        resp.aiter_bytes = aiter
+        monkeypatch.setattr(url_fetch.httpx, "AsyncClient", _client_factory(resp))
+
+        class FakeClock:
+            def __init__(self) -> None:
+                self.t = 100.0
+            def monotonic(self) -> float:
+                self.t += 5.0
+                return self.t
+        monkeypatch.setattr(url_fetch, "time", FakeClock())
+
+        with pytest.raises(httpx.TimeoutException):
+            await url_fetch.fetch_url("https://example.com/drip", max_bytes=10_000, timeout=20)
+
+    @pytest.mark.asyncio
+    async def test_redirect_hops_share_one_budget(self, monkeypatch):
+        """Each hop gets what is LEFT of the budget, never a fresh copy of it."""
+        hops: list[object] = []
+
+        ok = MagicMock()
+        ok.url = httpx.URL("https://other.example.com/x")
+        ok.status_code = 200
+        ok.raise_for_status = lambda: None
+        async def aiter():
+            yield b"ok"
+        ok.aiter_bytes = aiter
+
+        redirect = MagicMock()
+        redirect.url = httpx.URL("https://example.com/a")
+        redirect.status_code = 302
+        redirect.headers = {"location": "https://other.example.com/x"}
+
+        class FakeClient:
+            def __init__(self, *a, **k) -> None: ...
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            def stream(self, method, url, **kw):
+                hops.append(kw.get("timeout"))
+                return _FakeStream(redirect if len(hops) == 1 else ok)
+
+        monkeypatch.setattr(url_fetch.httpx, "AsyncClient", FakeClient)
+
+        class FakeClock:
+            def __init__(self) -> None:
+                self.t = 100.0
+            def monotonic(self) -> float:
+                self.t += 2.0
+                return self.t
+        monkeypatch.setattr(url_fetch, "time", FakeClock())
+
+        body = await url_fetch.fetch_url("https://example.com/a", max_bytes=100, timeout=20)
+        assert body == b"ok"
+        assert len(hops) == 2, hops
+        reads = [h.read for h in hops]
+        assert all(r <= 20 for r in reads), reads
+        assert reads[1] < reads[0], f"hop 2 got a fresh allowance: {reads}"
+
+    @pytest.mark.asyncio
     async def test_redirect_to_internal_host_rejected(self, monkeypatch):
         """A redirect to a link-local host must be re-validated and blocked."""
         import httpx
