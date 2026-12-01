@@ -23,10 +23,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 
 from bot_core.channel_delivery import (
+    EMBED_FIELD_VALUE_CHARS,
+    EMBED_MAX_FIELDS,
+    EMBED_TOTAL_CHARS,
+    MAX_COMPONENTS,
     ChannelNotDeliverableError,
     can_post_in_channel,
+    clamp_field,
+    clamp_with_tail,
+    fit_fields,
+    fit_text,
     get_bot,
     resolve_channel,
+    safe_text,
     send_to_channel,
 )
 
@@ -745,3 +754,64 @@ class TestBotRegistration:
                 elif isinstance(node, ast.ImportFrom) and node.module == "main":
                     offenders.append(f"{path.name}:{node.lineno} from main import")
         assert offenders == [], f"library→entry edges reintroduced: {offenders}"
+
+
+# ── P8 §8/§11: the reply-surface budgets ────────────────────────────────────
+
+
+class TestReplySurfaceBudgets:
+    def test_the_caps_are_discords_own_numbers(self):
+        # discord.py enforces only the component count client-side
+        # (``View.add_item`` raises at the 26th child); the embed numbers arrive
+        # as an HTTP 400, which is why they are written down here.
+        import discord
+
+        view = discord.ui.View(timeout=None)
+        for i in range(MAX_COMPONENTS):
+            view.add_item(discord.ui.Button(label=f"b{i}", custom_id=f"c{i}"))
+        with pytest.raises(ValueError):
+            view.add_item(discord.ui.Button(label="b26", custom_id="c26"))
+
+    def test_fit_text_clamps_inside_the_limit_not_beyond_it(self):
+        out = fit_text("x" * 5000)
+        assert len(out) == 2000 and out.endswith("…")
+        assert fit_text("short") == "short"
+
+    def test_clamp_field_keeps_the_ellipsis_inside_the_cap(self):
+        out = clamp_field("n" * (EMBED_FIELD_VALUE_CHARS + 500))
+        assert len(out) == EMBED_FIELD_VALUE_CHARS and out.endswith("…")
+
+    def test_clamp_with_tail_never_cuts_the_part_the_user_clicks(self):
+        tail = "[Item page](https://example.com/item/1)"
+        out = clamp_with_tail("note " * 4000, tail)
+        assert len(out) <= EMBED_FIELD_VALUE_CHARS
+        assert out.endswith(tail), out[-80:]
+
+    def test_fit_fields_drops_whole_fields_and_reports_the_count(self):
+        fields = [(f"name {i}", "v" * 900) for i in range(20)]
+        kept, dropped = fit_fields(fields, title="t" * 100, footer_reserve=80)
+        assert dropped == len(fields) - len(kept) > 0
+        total = 100 + sum(len(n) + len(v) for n, v in kept) + 80
+        assert total <= EMBED_TOTAL_CHARS
+        # Never a half-shown field: everything kept is whole and from the head.
+        assert [n for n, _ in kept] == [f"name {i}" for i in range(len(kept))]
+
+    def test_fit_fields_also_enforces_the_field_count(self):
+        fields = [(f"n{i}", "short") for i in range(EMBED_MAX_FIELDS + 9)]
+        kept, dropped = fit_fields(fields)
+        assert len(kept) == EMBED_MAX_FIELDS and dropped == 9
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["@everyone", "@here", "<@123456789>", "<@&123456789>", "<#123456789>"],
+    )
+    def test_every_mention_shape_discord_parses_is_made_inert(self, raw):
+        out = safe_text(raw)
+        assert raw not in out
+        # Nothing was deleted: a zero-width space splits the token, so the
+        # text a human reads is the text they wrote.
+        assert out.replace("\u200b", "") == raw
+
+    def test_safe_text_leaves_ordinary_text_alone(self):
+        assert safe_text("Bag of Holding") == "Bag of Holding"
+        assert safe_text(17) == "17"

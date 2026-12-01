@@ -18,7 +18,8 @@ actually write to (fail fast, at schedule time).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Sequence
 from types import ModuleType
 from typing import Any, cast
 
@@ -270,6 +271,113 @@ async def resolve_channel(
         )
 
     return cast(discord.abc.Messageable, chan), via
+
+
+# ── Reply-surface budgets (P8 §A/§B) ────────────────────────────────────
+# Discord answers ``400 Invalid Form Body`` for an oversized embed and the
+# finished answer is lost as a class — the same failure :func:`message_parts`
+# exists for, on the embed side. The numbers are Discord's published caps,
+# cross-checked against the installed discord.py 2.7 (``View.add_item`` raises
+# at the 26th child; the embed numbers are enforced server-side only, which is
+# exactly why they have to be written down somewhere a test can check).
+
+#: Embed title.
+EMBED_TITLE_CHARS = 256
+#: One embed field's name.
+EMBED_FIELD_NAME_CHARS = 256
+#: One embed field's value.
+EMBED_FIELD_VALUE_CHARS = 1024
+#: Embed fields in one embed.
+EMBED_MAX_FIELDS = 25
+#: Title + description + every field name and value, across ALL embeds of one message.
+EMBED_TOTAL_CHARS = 6000
+#: A plain text message (also ``utils.response_splitter.DISCORD_MSG_LIMIT``).
+MESSAGE_TEXT_CHARS = 2000
+#: Buttons/selects on one message.
+MAX_COMPONENTS = 25
+
+#: ``<@``, ``<@&`` and ``<#`` — the mention forms discord.py's escaper leaves.
+_BRACKETED_MENTION = re.compile(r"<([@#])")
+
+
+def safe_text(text: object) -> str:
+    """Stringify text this bot did **not** write, with mentions made inert.
+
+    A slash-command option and a user-edited CSV row are both user text. Discord
+    parses ``@everyone`` and ``<@id>`` inside embed titles and field values, and
+    a query wrapped in an inline-code span is only safe until the query contains
+    a backtick — that closes the span early and the mention after it is live.
+
+    ``discord.utils.escape_mentions`` alone is not enough: the installed
+    discord.py 2.7 rewrites ``@everyone``, ``@here``, ``@!id``, ``@&id`` and
+    ``@id``, but leaves the **bracketed** forms ``<@id>``, ``<@&id>`` and
+    ``<#id>`` untouched — a CSV cell containing one pings that user, role or
+    channel every time the item is searched. Breaking the ``<`` from the ``@`` is
+    the same trick discord.py uses (a zero-width space), applied where its
+    pattern does not look.
+    """
+    s = discord.utils.escape_mentions(str(text))
+    # "\1" is the group reference; the zero-width space is a literal character.
+    return _BRACKETED_MENTION.sub("<\u200b\\1", s)
+
+
+def fit_text(text: object, limit: int = MESSAGE_TEXT_CHARS) -> str:
+    """Clamp a plain-message body to the length Discord accepts."""
+    s = safe_text(text)
+    if len(s) <= limit:
+        return s
+    return s[:max(0, limit - 1)] + "…"
+
+
+def clamp_field(text: str, limit: int = EMBED_FIELD_VALUE_CHARS) -> str:
+    """Clamp one embed field name/value, keeping the ellipsis inside the cap."""
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 1)] + "…"
+
+
+def clamp_with_tail(text: str, tail: str, limit: int = EMBED_FIELD_VALUE_CHARS) -> str:
+    """Clamp *text* to *limit* characters INCLUDING a *tail* that must survive.
+
+    An item field ends with its ``[Item page](url)`` link: slicing the finished
+    value cuts the link off, which is the part the user clicks. So the body is
+    sized from what the tail leaves.
+    """
+    body_limit = limit - len(tail) - (1 if tail and text else 0)
+    body = clamp_field(text, max(0, body_limit))
+    return "\n".join(x for x in (body, tail) if x)
+
+
+def fit_fields(
+    fields: "Sequence[tuple[str, str]]",
+    *,
+    title: str = "",
+    total: int = EMBED_TOTAL_CHARS,
+    max_fields: int = EMBED_MAX_FIELDS,
+    footer_reserve: int = 0,
+) -> tuple[list[tuple[str, str]], int]:
+    """The fields one embed can actually carry, and how many had to be dropped.
+
+    Each field is clamped to its own caps first, then whole fields are kept from
+    the head until ``title + fields + footer_reserve`` fits ``total``. Dropping a
+    WHOLE field (rather than slicing the last one mid-item) is what keeps an
+    item list honest: a cut field would show half of one item and hide the rest.
+    The caller is responsible for saying what was dropped — the count is returned
+    for exactly that.
+    """
+    budget = total - len(title) - footer_reserve
+    kept: list[tuple[str, str]] = []
+    for name, value in fields:
+        if len(kept) >= max_fields:
+            break
+        name = clamp_field(name, EMBED_FIELD_NAME_CHARS)
+        value = clamp_field(value, EMBED_FIELD_VALUE_CHARS)
+        cost = len(name) + len(value)
+        if cost > budget:
+            break
+        budget -= cost
+        kept.append((name, value))
+    return kept, len(fields) - len(kept)
 
 
 def message_parts(text: str) -> list[str]:
