@@ -21,6 +21,7 @@ import time
 
 import discord
 
+from bot_core import channel_delivery as cd
 from bot_core.images import (
     IMAGE_DEFAULT_SIZE,
     ImageGenError,
@@ -57,16 +58,21 @@ async def _send_dry_run_prompt(interaction: discord.Interaction, final_prompt: s
     and the chunk budget is reserved against the LONGEST header either form can
     produce plus the two fence lines.
     """
-    from utils.response_splitter import DISCORD_MSG_LIMIT, split_long_message
+    from utils.response_splitter import split_long_message
 
     worst_head = max(len(_DRY_HEAD_SINGLE), len(_DRY_HEAD_PART_MAX))
-    budget = max(1, DISCORD_MSG_LIMIT - worst_head - 1 - len(_FENCE_OPEN) - len(_FENCE_CLOSE))
+    budget = max(1, cd.MAX_MESSAGE_CHARS - worst_head - 1 - len(_FENCE_OPEN) - len(_FENCE_CLOSE))
     pieces = split_long_message(final_prompt, "", limit=budget)
     total = len(pieces)
     for i, piece in enumerate(pieces, start=1):
         head = (_DRY_HEAD_SINGLE if total == 1
                 else f"🔍 **Dry run — final prompt** (part {i}/{total}):")
-        await interaction.followup.send(f"{head}\n{_FENCE_OPEN}{piece}{_FENCE_CLOSE}")
+        # Every part goes through the reply surface: escaped, mention-safe, and —
+        # if this command's own window has already closed — posted in the channel
+        # instead of dying as a 50027.
+        await cd.reply_to_interaction(
+            interaction, f"{head}\n{_FENCE_OPEN}{piece}{_FENCE_CLOSE}", label="/image",
+        )
 
 
 async def handle_generate_image_command(
@@ -90,28 +96,40 @@ async def handle_generate_image_command(
     await interaction.response.defer()
 
     if not image_gen_configured():
-        await interaction.followup.send(
+        await cd.reply_to_interaction(
+            interaction,
             "⚠️ Image generation is not configured. Set `IMAGE_MODEL` in `.env` "
-            "(e.g. `unsloth/Qwen-Image-2.1-Turbo-GGUF`) and restart the bot."
+            "(e.g. `unsloth/Qwen-Image-2.1-Turbo-GGUF`) and restart the bot.",
+            label="/image",
         )
         return
 
     prompt = (prompt or "").strip()
     if not prompt:
-        await interaction.followup.send("⚠️ Nothing to paint — give me a prompt.")
+        await cd.reply_to_interaction(
+            interaction, "⚠️ Nothing to paint — give me a prompt.", label="/image",
+        )
         return
 
     try:
         side = resolve_size(size)
     except ImageGenError as e:
-        await interaction.followup.send(f"⚠️ {e}")
+        # §D: resolve_size raises our own sentence about the size the user asked
+        # for — safe to show, but it goes through the surface so it is escaped and
+        # measured like everything else this command echoes.
+        await cd.reply_to_interaction(
+            interaction, f"⚠️ {cd.error_phrase(e, own=True)}", label="/image",
+        )
         return
 
     # Progress message (after the early-return checks above): edited per phase
     # AND it is the final answer — edit() can add attachments (Discord API +
     # discord.py 2.7), so the finished text+image replace the last update
     # in place: ONE message, live feedback preserved.
-    progress_msg = await interaction.followup.send("🎨 Preparing prompt…")
+    # Annotated because discord.py's followup.send is typed loosely enough that
+    # mypy infers None for the awaited result, and every progress update below is a
+    # .edit()/.delete() on it.
+    progress_msg: discord.WebhookMessage = await interaction.followup.send("🎨 Preparing prompt…")
 
     async def _progress(text: str) -> None:
         try:
@@ -124,6 +142,35 @@ async def handle_generate_image_command(
             await progress_msg.delete()
         except Exception as exc:  # noqa: BLE001 — cosmetic only
             log.debug("progress cleanup failed: %s", exc)
+
+    async def _fail(text: str) -> None:
+        """Answer a failed /image, whatever state the interaction window is in.
+
+        §E, measured against the shape this command already knows about: the
+        SUCCESS path degrades to an ordinary channel message when the 15-minute
+        webhook token is gone (a rewrite waiting on the previous paint window plus
+        the queue behind `_gen_lock` can spend it). The two FAILURE replies here
+        went straight onto `followup.send`. On that same expired window the send
+        raised `NotFound`, which escaped the handler — and `await _cleanup()` on
+        the line after it never ran. The command ended having deleted its own
+        "🖌️ Painting…" message and posted nothing: silence, about a failure that
+        was in the log and nowhere the user could see it.
+
+        So: deliver first, retire the placeholder only once something actually
+        landed. If nothing can land, the placeholder stays as the trace.
+        """
+        if await cd.reply_to_interaction(interaction, text, label="/image"):
+            await _cleanup()
+            return
+        # Last resort: an EDIT of a message that already exists is not bound by
+        # the interaction window either.
+        try:
+            await progress_msg.edit(content=text)
+            log.info("/image: the failure notice was written onto the progress message instead")
+        except Exception as exc:  # noqa: BLE001 — nothing left to try
+            log.error("/image: could not deliver the failure notice to channel %s (%s) — "
+                      "leaving the progress message as the only trace",
+                      getattr(interaction, "channel_id", None), exc)
 
     # 1) Rewrite FIRST, on the chat backend while rag mode is live (its KB
     #    tools include the reranker — a mode switch would take it offline).
@@ -170,17 +217,17 @@ async def handle_generate_image_command(
         png = await generate_image(final_prompt, size=side, on_phase=_phase)
     except ImageGenError as e:
         log.error("image generation failed: %s", e, exc_info=True)
-        await interaction.followup.send(f"⚠️ Image generation failed ({e}). Try again in a moment.")
-        await _cleanup()
+        await _fail(f"⚠️ Image generation failed: {cd.error_phrase(e, own=True)} "
+                    "Try again in a moment.")
         return
     except (OpenAIError, asyncio.TimeoutError) as e:
         # Backend connectivity / non-transient API errors / per-image timeout —
-        # user-safe reply instead of an unhandled slash-command exception.
+        # user-safe reply instead of an unhandled slash-command exception. §D:
+        # the library's own words (which quote the request they failed on) stay
+        # in the log; the channel gets the class name.
         log.error("image generation backend error: %s", e, exc_info=True)
-        await interaction.followup.send(
-            f"⚠️ Image generation failed ({type(e).__name__}: {str(e)[:120]}). "
-            "Try again in a moment.")
-        await _cleanup()
+        await _fail("⚠️ Image generation failed "
+                    f"({cd.error_phrase(e)}). Try again in a moment.")
         return
 
     preview = prompt[:_PROMPT_PREVIEW_CHARS]

@@ -1600,7 +1600,12 @@ class TestCommandHandler:
         reply = followups[1]
         assert "Dry run" in reply["content"]
         assert "rich bird" in reply["content"]
-        assert "file" not in reply
+        # No attachment. P9 moved this reply onto the shared reply surface, which
+        # passes the kwargs explicitly — `file=None` IS "no attachment", and the
+        # mention policy now travels with it (a raw dry-run echoes the caller's
+        # own text, so `@everyone` typed into a prompt used to be echoed live).
+        assert reply.get("file") is None
+        assert reply["allowed_mentions"].everyone is False
         assert followups[0]["deleted"] is True
 
     async def test_painting_update_shows_effective_size_not_none(self, monkeypatch):

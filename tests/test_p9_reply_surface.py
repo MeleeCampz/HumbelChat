@@ -33,6 +33,8 @@ import pytest
 
 from bot_core import channel_delivery as cd
 
+# A PNG-shaped payload for the /image tests — the delivery layer never decodes it.
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -855,6 +857,225 @@ class TestUploadKbReply:
         assert any("stored" in p for p in parts), parts
         expected = 300_000 // int(CHUNK_TARGET)
         assert any(f"approx {expected} chunks" in p for p in parts), parts
+
+
+class TestImageFailureDelivery:
+    """§E: /image's success path knows the interaction window can close mid-command;
+    its two failure replies did not.
+
+    A rewrite that waits on the previous paint window, plus the queue behind
+    `_gen_lock`, spends the 15-minute token. The finished PNG then goes out as an
+    ordinary channel message (that fallback was fixed in 2026-11). A FAILED paint
+    on the same expired window answered with `followup.send`, which raises
+    `NotFound` — and the handler then ran `_cleanup()`, deleting the "Painting…"
+    placeholder. The command ends having deleted its only message and posted
+    nothing: silence, after a failure the bot logged.
+    """
+
+    def _expired_interaction(self):
+        """An interaction whose window closes AFTER the command's first message.
+
+        That is the measured shape: the placeholder goes out at defer time, the
+        rewrite and the paint window spend the token, and the answer — or the
+        failure — is the send that finds it gone.
+        """
+        ix = make_ix(response_done=True)
+        state = {"n": 0}
+
+        async def _expired(content, **kw):
+            state["n"] += 1
+            if state["n"] == 1:
+                return MagicMock()  # the placeholder lands
+            raise discord.NotFound(MagicMock(status=401), "Invalid Webhook Token")
+
+        ix.followup.send = _expired
+        chan_sends: list[str] = []
+
+        async def _chan(content, **kw):
+            chan_sends.append(content)
+            return MagicMock()
+
+        ix.channel.send = _chan
+        ix._chan_sends = chan_sends
+        return ix
+
+    async def test_a_failure_after_the_window_closed_still_reaches_the_channel(
+        self, monkeypatch
+    ):
+        import commands.generate_image_command as cmd
+        from bot_core.images import ImageGenError
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=ImageGenError("Studio unreachable")))
+
+        ix = self._expired_interaction()
+        await cmd.handle_generate_image_command(ix, prompt="a bird")
+
+        # The failure is said out loud — in the channel, because the interaction
+        # window is the thing that died.
+        assert any("Image generation failed" in c for c in ix._chan_sends), ix._chan_sends
+
+    async def test_the_placeholder_does_not_outlive_a_failure(self, monkeypatch):
+        import commands.generate_image_command as cmd
+        from bot_core.images import ImageGenError
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=ImageGenError("Studio unreachable")))
+
+        ix = self._expired_interaction()
+        # discord.py turns an exception raised by a command into a logged
+        # "Ignoring exception"; the placeholder it left behind is the bug.
+        await cmd.handle_generate_image_command(ix, prompt="a bird")
+        assert ix._chan_sends, "the command raised out of a failure path"
+
+    async def test_the_backend_exception_text_is_not_posted(self, monkeypatch):
+        import commands.generate_image_command as cmd
+
+        from bot_core.images import OpenAIError as _OpenAIError
+
+        class _Backend(_OpenAIError):
+            def __str__(self) -> str:
+                return "400 bad request: body={'api_key': 'sekret'}"
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=_Backend()))
+
+        ix = make_ix(response_done=True)
+        await cmd.handle_generate_image_command(ix, prompt="a bird")
+        bodies_ = bodies(ix)
+        assert any("Image generation failed" in b for b in bodies_)
+        assert not any("sekret" in b for b in bodies_), bodies_
+
+
+class TestImageFailureDeliveryLastResort:
+    """§E's third branch: when neither the interaction nor a fresh channel post can
+    carry the notice, the failure is written ONTO the progress message — and when
+    even that fails, the placeholder stays as the only trace."""
+
+    def _window_closed_mid_command(self):
+        """Placeholder lands; every later interaction send finds the token dead;
+        the REST-fallback channel send is dead too.
+
+        This is what a long paint window plus a channel the bot cannot post to
+        looks like from inside the failure path.
+        """
+        ix = make_ix(response_done=True)
+        progress = MagicMock()
+        progress.edit = AsyncMock()
+        progress.delete = AsyncMock()
+        state = {"n": 0}
+
+        async def _expired(content, **kw):
+            state["n"] += 1
+            if state["n"] == 1:
+                return progress          # the placeholder lands
+            raise discord.NotFound(MagicMock(status=401), "Invalid Webhook Token")
+
+        ix.followup.send = _expired
+        ix.channel.send = AsyncMock(side_effect=RuntimeError("REST fallback down too"))
+        return ix, progress
+
+    async def test_the_progress_message_is_edited_when_nothing_else_works(self, monkeypatch):
+        import commands.generate_image_command as cmd
+        from bot_core.images import ImageGenError
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "generate_image",
+                            AsyncMock(side_effect=ImageGenError("Studio unreachable")))
+
+        ix, progress = self._window_closed_mid_command()
+        await cmd.handle_generate_image_command(ix, prompt="a bird")
+
+        texts = [c.args[1].get("content") if len(c.args) > 1 else c.kwargs.get("content")
+                 for c in progress.edit.await_args_list]
+        assert any(t and "Image generation failed" in t for t in texts), texts
+        progress.delete.assert_not_awaited()  # the placeholder IS the notice now
+
+    async def test_a_last_resort_that_also_fails_leaves_the_placeholder_as_the_trace(
+        self, monkeypatch, caplog
+    ):
+        import commands.generate_image_command as cmd
+        from bot_core.images import ImageGenError
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "generate_image",
+                            AsyncMock(side_effect=ImageGenError("Studio unreachable")))
+
+        ix, progress = self._window_closed_mid_command()
+        progress.edit = AsyncMock(side_effect=RuntimeError("window closed"))
+
+        with caplog.at_level("ERROR", logger="bot.commands.generate_image"):
+            await cmd.handle_generate_image_command(ix, prompt="a bird")
+
+        progress.delete.assert_not_awaited()
+        assert any("could not deliver the failure notice" in r.getMessage()
+                   for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+    async def test_a_long_prompt_is_previewed_within_the_cap(self, monkeypatch):
+        """The dry-run answer is a PREVIEW (80 chars + ellipsis), not the prompt."""
+        import commands.generate_image_command as cmd
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="p" * 400))
+
+        ix = make_ix(response_done=False)
+        await cmd.handle_generate_image_command(ix, prompt="x" * 500, dry_run=True)
+
+        parts = bodies(ix)
+        assert any(p.endswith("…") for p in parts), parts
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+
+    async def test_a_png_the_edit_cannot_carry_is_posted_as_a_channel_message(self, monkeypatch):
+        """The final answer is an EDIT of the progress message (text + image in one
+        message). When the webhook token is gone the fresh follow-up is bound by the
+        same token, so the painted PNG goes out as an ordinary channel message
+        instead of being lost with a text-only 'command failed'."""
+        import commands.generate_image_command as cmd
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "resolve_size", lambda *a, **kw: 1024)  # called positionally
+        monkeypatch.setattr(cmd, "generate_image", AsyncMock(return_value=_PNG))
+
+        ix, progress = self._window_closed_mid_command()
+        progress.edit = AsyncMock(side_effect=discord.NotFound(MagicMock(status=401), "token dead"))
+        chan_sends: list = []
+
+        async def _chan(content, **kw):
+            chan_sends.append(kw)
+            return MagicMock()
+
+        ix.channel.send = _chan
+        await cmd.handle_generate_image_command(ix, prompt="a bird")
+
+        assert chan_sends, "the finished PNG was not posted as a channel message"
+        assert chan_sends[0].get("file") is not None, chan_sends[0]
+        progress.delete.assert_awaited_once()  # the placeholder sits above the answer
+
+    async def test_a_png_that_can_neither_be_edited_nor_posted_is_said_to_be_lost(
+        self, monkeypatch, caplog
+    ):
+        import commands.generate_image_command as cmd
+
+        monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
+        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "resolve_size", lambda *a, **kw: 1024)  # called positionally
+        monkeypatch.setattr(cmd, "generate_image", AsyncMock(return_value=_PNG))
+
+        ix, progress = self._window_closed_mid_command()
+        progress.edit = AsyncMock(side_effect=RuntimeError("edit failed"))
+        with caplog.at_level("ERROR", logger="bot.commands.generate_image"):
+            await cmd.handle_generate_image_command(ix, prompt="a bird")
+
+        assert any("could not be posted" in r.getMessage() for r in caplog.records), [
+            r.getMessage() for r in caplog.records
+        ]
+        progress.delete.assert_not_awaited()
 
 
 class TestKbReportAndListing:
