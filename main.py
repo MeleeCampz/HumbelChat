@@ -37,6 +37,7 @@ from config.settings import (
 )
 from config.characters import load_characters, default_character, get_character_choices
 from bot_core.ai_runs import clear_run
+from bot_core import channel_delivery
 from commands.ai_command import (
     notify_if_queued,
     resolve_turn_character,
@@ -192,6 +193,13 @@ bot = commands.Bot(
     command_prefix=BOT_PREFIX,
     intents=INTENTS,
 )
+# Every background sender (reminders, session highlights, saved roll views,
+# the dead-webhook fallback) resolves the client through
+# bot_core.channel_delivery.get_bot().  Declaring it HERE, at the moment the
+# object exists, is what lets that resolver stop importing main to find it:
+# that import was the one library→entry edge in the runtime and the mechanism
+# of the 2026-08-28 duplicate-bot incident (see register_bot's docstring).
+channel_delivery.register_bot(bot)
 # §4.4: Strong references to background tasks live in utils/background_tasks.
 # This list exists only for diagnostics and direct cancellation if needed.
 # Dynamic attribute on the live bot (list[asyncio.Task[Any]]); commands.Bot
@@ -991,8 +999,8 @@ async def _post_error_to_channel(interaction: discord.Interaction, user_msg: str
     # Same delivery path as /end_session's recap: cached channel object, then the
     # REST fallback, forum parents named rather than crashed on, and never raises
     # (this handler is the last resort — a raise here would swallow the report).
-    from bot_core.channel_delivery import post_outside_interaction
-    await post_outside_interaction(interaction, text, label="on_app_command_error")
+    await channel_delivery.post_outside_interaction(interaction, text,
+                                                    label="on_app_command_error")
 
 
 @bot.tree.error

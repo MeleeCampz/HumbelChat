@@ -697,3 +697,51 @@ class TestMessageParts:
         assert await post_outside_interaction(ix, text, label="/image", file=f) is True
         with_file = [c for c in ix.channel.send.await_args_list if c.kwargs.get("file") is f]
         assert len(with_file) == 1, "an attachment must not be duplicated across parts"
+
+
+class TestBotRegistration:
+    """get_bot() used to FIND the client from outside, its last resort being
+    `import main` — the only library→entry edge in the runtime, and the exact
+    mechanism of the 2026-08-28 incident (a mid-process re-import of main.py
+    re-ran its module level and returned a fresh, never-logged-in duplicate).
+    main.py now declares the client with register_bot() and the library no
+    longer imports the entry module."""
+
+    def test_registered_logged_in_bot_is_found(self, monkeypatch):
+        live = _bot()
+        monkeypatch.setattr("bot_core.channel_delivery._registered", [live])
+        assert get_bot() is live
+
+    def test_registration_is_idempotent(self, monkeypatch):
+        from bot_core.channel_delivery import register_bot
+        registered: list = []
+        monkeypatch.setattr("bot_core.channel_delivery._registered", registered)
+        live = _bot()
+        register_bot(live)
+        register_bot(live)
+        assert registered == [live]
+
+    def test_a_registered_but_unlogged_client_is_not_handed_out(self, monkeypatch):
+        """Returning it would turn a clean 'no bot' (which the reminder layer
+        retries in-session) into a doomed REST call."""
+        fresh = MagicMock()
+        fresh.user = None
+        monkeypatch.setattr("bot_core.channel_delivery._registered", [fresh])
+        monkeypatch.delitem(sys.modules, "main", raising=True)
+        monkeypatch.delitem(sys.modules, "__main__", raising=False)
+        assert get_bot() is None
+
+    def test_no_library_module_imports_the_entry_module(self):
+        """Architecture guard, read off the AST: bot_core must never import main."""
+        import ast
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        offenders = []
+        for path in sorted((root / "bot_core").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import) and any(a.name == "main" for a in node.names):
+                    offenders.append(f"{path.name}:{node.lineno} import main")
+                elif isinstance(node, ast.ImportFrom) and node.module == "main":
+                    offenders.append(f"{path.name}:{node.lineno} from main import")
+        assert offenders == [], f"library→entry edges reintroduced: {offenders}"

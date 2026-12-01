@@ -38,17 +38,50 @@ class ChannelNotDeliverableError(Exception):
         self.reason = reason
 
 
+#: The client recorded by the process that created it.  main.py calls
+#: :func:`register_bot` the moment the bot object exists, so a background
+#: sender never has to go looking for it in another module.
+_registered: list[discord.Client] = []
+
+
+def register_bot(bot: discord.Client) -> None:
+    """Declare the live client for background delivery (called by main.py).
+
+    Until this existed, :func:`get_bot` had to FIND the bot from the outside —
+    a ``sys.modules`` hunt whose last resort was ``import main``.  That import
+    was the only edge in the whole runtime that pointed from a library module
+    back into the entry script (the main ↔ channel_delivery cycle), and it is
+    the exact mechanism of the 2026-08-28 incident: a mid-process re-import of
+    main.py re-ran its module level and handed back a fresh, never-logged-in
+    duplicate instead of the live client.  Registration inverts the dependency
+    (the entry module knows the library, never the other way round) and the
+    hunt is now a fallback for hosts that do not register, not the design.
+    """
+    if not any(bot is b for b in _registered):
+        _registered.append(bot)
+        log.debug("register_bot: client registered for background delivery")
+
+
+def clear_registered_bots() -> None:
+    """Forget registered clients (test isolation only)."""
+    _registered.clear()
+
+
 def get_bot() -> discord.Client | None:
     """Resolve the running, logged-in bot WITHOUT any side effects.
 
     Resolution order (first usable hit wins):
+      0. the client handed to :func:`register_bot` — the normal production path;
       1. ``sys.modules["__main__"]`` — when the app runs as a script
          (``python main.py``, the normal case) the fully-loaded entry module
          IS ``__main__``; reading its ``bot`` global never triggers an import;
       2. ``sys.modules["main"]`` — hosts that loaded ``main`` as a regular
-         module (the test suite imports it via conftest);
-      3. a fresh ``import main`` — last resort only, if neither cached copy
-         exists yet.
+         module (the test suite imports it via conftest).
+
+    There is deliberately NO ``import main`` here: a library module importing
+    the entry script is what produced the duplicate-bot incident above, and with
+    :func:`register_bot` in place nothing needs it.  A host that registers
+    nothing AND caches nothing gets ``None`` plus a loud log naming the reason.
 
     Usability rule: a bot is usable once it has logged in (``bot.user`` is
     set) — we deliberately do NOT gate on ``is_ready()``.  discord.py sets
@@ -58,11 +91,8 @@ def get_bot() -> discord.Client | None:
     2026-08-28).  By contrast ``bot.user`` IS set before on_ready dispatches,
     which is why it's the correct "real bot" signal.
 
-    Every miss is logged (with traceback on import errors) so a silent
-    ``None`` can never hide the real cause again — that was the 2026-08-28
-    "no bot object available" mystery: a lazy ``from main import bot`` inside
-    a running script re-executed main.py's module level and returned the fresh
-    (never-logged-in) duplicate instead of the live bot.
+    Every miss is logged so a silent ``None`` can never hide the real cause
+    again — that was the 2026-08-28 "no bot object available" mystery.
     """
     import sys
 
@@ -73,6 +103,13 @@ def get_bot() -> discord.Client | None:
             if mod is not None and id(mod) not in seen:
                 seen.add(id(mod))
                 yield name, mod
+
+    # Pass 0: the registered client.  Same login rule as everywhere else: a
+    # registered-but-not-yet-logged-in client is not a delivery target, it is
+    # the startup window the __main__ pass below exists to cover.
+    for bot in _registered:
+        if getattr(bot, "user", None) is not None:
+            return bot
 
     # Pass 1: a logged-in bot from any already-cached module.  Login state is
     # the "this is the real, live client" signal — a stray fresh duplicate
@@ -97,21 +134,17 @@ def get_bot() -> discord.Client | None:
         log.warning("get_bot(): '%s.bot' exists but is not logged in yet (user=None) — ignoring secondary copy",
                     name)
 
-    # Pass 3: exotic hosts that haven't cached main at all.
-    try:
-        import main as _m
-        imported_bot: discord.Client | None = getattr(_m, "bot", None)
-        if imported_bot is not None:
-            return imported_bot
-    except Exception:
-        log.exception("get_bot(): could not import 'main' to find the bot — "
-                      "delivery will fail for this event")
-        return None
-
+    # A registered-but-not-logged-in client is deliberately NOT returned: it
+    # cannot send yet, and handing it over would turn a clean 'no bot' (which
+    # the reminder layer treats as transient and retries in-session) into a
+    # doomed REST call.  Production startup is already covered — `python main.py`
+    # means the entry module IS __main__, and the pass above trusts it without
+    # requiring a login.
     log.warning(
-        "get_bot(): no bot found in %s — is main.py still starting up, or did "
-        "something restart the process?",
-        [name for name, _ in _cached()] or "no cached modules")
+        "get_bot(): no bot found — registered=%d, cached modules=%s. "
+        "Either main.py never reached register_bot(), or the process is still "
+        "starting up. Delivery will fail for this event.",
+        len(_registered), [name for name, _ in _cached()] or "none")
     return None
 
 
