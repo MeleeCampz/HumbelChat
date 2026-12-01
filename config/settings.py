@@ -1227,3 +1227,19 @@ AI_RATE_LIMIT_WINDOW: int = _loud_zero(
 )
 
 
+
+# ════════════════════════════════════════════════════════════════
+#  PROCESS LIFECYCLE (P10)
+# ════════════════════════════════════════════════════════════════
+# How long on_shutdown waits for background tasks it has cancelled before it
+# closes the sidecars anyway (main.py::on_shutdown, P10 §E). Cancelling a task is
+# a REQUEST: the task only stops at its next await, and a task that swallows
+# CancelledError never stops at all. Without a bound the shutdown was not
+# observable — measured on the shipped tree, right after `await on_shutdown()`
+# the task was still done()=False cancelled=False and still in the registry, which
+# is after discord.py has already closed the event loop under it.
+# This is NOT an AI clock (AI_TIMEOUT_S / *_AGENT_BUDGET_S / AI_CALL_DEADLINE_S
+# are about generation); it is the window in which the process says goodbye.
+BOT_SHUTDOWN_DRAIN_S: float = _positive_float(
+    "BOT_SHUTDOWN_DRAIN_S", os.getenv("BOT_SHUTDOWN_DRAIN_S"), 5.0
+)

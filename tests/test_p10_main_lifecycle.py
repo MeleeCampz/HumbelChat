@@ -338,6 +338,114 @@ class TestCommandNotFound:
 #  §E  shutdown must be observable, not just a request to stop
 # ════════════════════════════════════════════════════════════════════════
 
+class TestShutdownWaitsForItsTasks:
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_background_task_has_finished_when_shutdown_returns(self):
+        """Measured on the shipped tree: right after `await main.on_shutdown()`
+        the task was `done()=False cancelled=False` and still in the registry —
+        it only reached `cancelled` one loop iteration later, which is after
+        discord.py has already closed the loop."""
+        import main
+        from utils.background_tasks import spawn_tracked_task
+
+        main.bot.typing_tasks = []
+        async def writer():
+            await asyncio.sleep(0.4)
+
+        task = spawn_tracked_task(writer(), name="qa-p10-writer")
+        await asyncio.sleep(0.05)
+        with patch("kb.retrievers.shutdown_vector_store", new=AsyncMock()), \
+             patch("kb.embedder.close_client", new=AsyncMock()), \
+             patch("kb.reranker.close_client", new=AsyncMock()):
+            await main.on_shutdown()
+        assert task.done(), "on_shutdown returned while a background task was still unwinding"
+        assert task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_refuses_to_stop_does_not_hang_shutdown(self):
+        """The wait is bounded, and a straggler is REPORTED — the alternative is
+        a shutdown that either hangs or silently drops the evidence."""
+        import main
+        from utils.background_tasks import spawn_tracked_task
+
+        main.bot.typing_tasks = []
+        warnings: list[str] = []
+        stop = {"v": False}
+
+        async def stubborn():
+            # The worst case for a shutdown: a loop that swallows cancellation.
+            # The test stops it through its own exit condition, so the outcome
+            # below does not depend on how on_shutdown chooses to cancel.
+            while not stop["v"]:
+                try:
+                    await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    pass
+
+        task = spawn_tracked_task(stubborn(), name="qa-p10-stubborn")
+        await asyncio.sleep(0.05)
+        started = time.perf_counter()
+
+        def fake_warning(msg, *args):
+            warnings.append(msg % args if args else msg)
+
+        with patch("kb.retrievers.shutdown_vector_store", new=AsyncMock()), \
+             patch("kb.embedder.close_client", new=AsyncMock()), \
+             patch("kb.reranker.close_client", new=AsyncMock()), \
+             patch.object(main.log, "warning", fake_warning):
+            await main.on_shutdown()
+        elapsed = time.perf_counter() - started
+        try:
+            assert elapsed < 30.0, f"shutdown waited for a task that will never stop ({elapsed:.1f}s)"
+            assert any("qa-p10-stubborn" in w for w in warnings), (
+                f"a task still running at the end of shutdown must be named; saw {warnings}")
+        finally:
+            stop["v"] = True
+            await asyncio.wait_for(task, timeout=5)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_still_flushes_the_store_when_a_task_is_stranded(self):
+        """Ordering promise: closing the clients is not skipped because a task
+        would not stop."""
+        import main
+        from utils.background_tasks import spawn_tracked_task
+
+        main.bot.typing_tasks = []
+        stop = {"v": False}
+
+        async def stubborn():
+            while not stop["v"]:
+                try:
+                    await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    pass
+
+        task = spawn_tracked_task(stubborn(), name="qa-p10-stubborn-2")
+        await asyncio.sleep(0.05)
+        with patch("kb.retrievers.shutdown_vector_store", new=AsyncMock()) as shut, \
+             patch("kb.embedder.close_client", new=AsyncMock()) as emb, \
+             patch("kb.reranker.close_client", new=AsyncMock()) as rer:
+            await main.on_shutdown()
+        try:
+            shut.assert_awaited_once()
+            emb.assert_awaited_once()
+            rer.assert_awaited_once()
+        finally:
+            stop["v"] = True
+            await asyncio.wait_for(task, timeout=5)
+
+    @pytest.mark.asyncio
+    async def test_the_drain_bound_is_a_named_setting_not_a_magic_number(self):
+        import config.settings as s
+        assert isinstance(s.BOT_SHUTDOWN_DRAIN_S, float)
+        assert s.BOT_SHUTDOWN_DRAIN_S > 0
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §F  one history registry, not two
+# ════════════════════════════════════════════════════════════════════════
+
 class TestErrorPostEscapesUserText:
 
     @pytest.mark.asyncio

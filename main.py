@@ -12,6 +12,7 @@ import pathlib
 import sys
 import time
 from logging.handlers import RotatingFileHandler
+from typing import Any
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -34,6 +35,7 @@ from config.settings import (
     DEFAULT_MODEL,
     DISCORD_TOKEN,
     CHAT_HISTORY_RESET,
+    BOT_SHUTDOWN_DRAIN_S,
 )
 from config.characters import load_characters, default_character, get_character_choices
 from bot_core.ai_runs import clear_run
@@ -1195,24 +1197,55 @@ async def on_shutdown() -> None:
     log.info("Bot shutting down — cleaning up background tasks + vector store")
     from bot_core.reminders import cancel_pending_tasks
     cancel_pending_tasks()
-    # 1. Stop any per-channel typing indicator loops (tracked as
-    #    bot.typing_tasks in the /ai and prefix handlers).
-    for t in list(getattr(bot, "typing_tasks", []) or []):
+    cancelled: list[asyncio.Task[Any]] = []
+
+    def _cancel(t: Any) -> None:
+        """Request the stop, and remember real tasks so the drain can wait for them."""
         try:
             if not t.done():
                 t.cancel()
         except Exception:
             pass
+        if isinstance(t, asyncio.Task) and not t.done():
+            cancelled.append(t)
+
+    # 1. Stop any per-channel typing indicator loops (tracked as
+    #    bot.typing_tasks in the /ai and prefix handlers).
+    for t in list(getattr(bot, "typing_tasks", []) or []):
+        _cancel(t)
     # 2. Cancel any other tracked background tasks (spawned via
     #    utils.background_tasks.spawn_tracked_task — strong refs are kept in
     #    _ACTIVE_BACKGROUND_TASKS so they aren't GC'd before we can cancel).
     from utils.background_tasks import _ACTIVE_BACKGROUND_TASKS
     for t in list(_ACTIVE_BACKGROUND_TASKS):
+        _cancel(t)
+    # 2b. Wait for those cancellations to actually land (P10 §E).
+    #
+    # `task.cancel()` is a request, not a stop: the task only unwinds at its next
+    # await. Measured on the shipped tree, right after `await on_shutdown()` the
+    # task was done()=False cancelled=False and still in the registry — it reached
+    # `cancelled` one loop iteration later, which is after discord.py had already
+    # closed the event loop under it. A shutdown that cannot be observed cannot be
+    # trusted: a half-written highlight or a half-flushed index looks identical to
+    # a finished one in the logs.
+    #
+    # The wait is BOUNDED (BOT_SHUTDOWN_DRAIN_S) and a straggler is NAMED rather
+    # than waited for forever or dropped silently: a task that swallows
+    # CancelledError must not be able to hold the process open, and the operator
+    # reading the log has to be able to see which one it was.
+    if cancelled:
         try:
-            if not t.done():
-                t.cancel()
-        except Exception:
-            pass
+            _, stranded = await asyncio.wait(cancelled, timeout=BOT_SHUTDOWN_DRAIN_S)
+        except Exception:  # pragma: no cover - purely defensive
+            log.exception("Waiting for background tasks during shutdown failed")
+            stranded = ()
+        if stranded:
+            names = ", ".join(sorted(t.get_name() for t in stranded))
+            log.warning(
+                "Bot shutdown: %d background task(s) still running after %.1fs of drain "
+                "(%s) — the loop is closing now, so their work is unfinished.",
+                len(stranded), BOT_SHUTDOWN_DRAIN_S, names,
+            )
     # 3. Flush + close the vector index store (the one resource that would
     #    otherwise be left to the OS).
     from kb.retrievers import shutdown_vector_store
