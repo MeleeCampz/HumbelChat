@@ -407,6 +407,26 @@ CONTEXT_WINDOW: int = _safe_int(os.getenv("CONTEXT_WINDOW"), 10)
 AI_TIMEOUT_S: float = _positive_float(
     "AI_TIMEOUT_S", os.getenv("AI_TIMEOUT_S") or os.getenv("AI_REQUEST_TIMEOUT"), 120.0
 )
+# ── Total wall-clock ceiling for the NON-interactive AI calls (P4) ────
+# The third clock, deliberately separate from the two above:
+#   AI_TIMEOUT_S        how long the backend may stay SILENT (idle watchdog)
+#   *_AGENT_BUDGET_S    the tool loop's own wall clock (image rewrite, chat agent)
+#   AI_CALL_DEADLINE_S  how long ONE complete_text() call may take in TOTAL
+#                       while it keeps producing
+# It exists because idle semantics do not bound a runaway generation: the
+# SESSION_12 post-mortem recorded a recap that ran 4m53s and a merged-log call
+# that ran 15m26s with a live stream and no ceiling, and the merged log
+# outlived the interaction token that was waiting for it. Applies to
+# complete_text() only — the summary-type calls (/summarize, /translate, /ocr,
+# /end_session recap + merged log, session highlight selection, contextual
+# sidecar generation) — because those have no user watching and no cancel
+# button. The interactive /ai paths (ask_ai / ask_ai_stream) keep idle
+# semantics: /ai stop is their escape hatch.
+# 0 = no ceiling (the pre-P4 behaviour). Lowering AI_TIMEOUT_S does NOT lower
+# this, and vice versa (AGENTS.md: two clocks, and the wait consumes neither).
+AI_CALL_DEADLINE_S: float = _positive_float(
+    "AI_CALL_DEADLINE_S", os.getenv("AI_CALL_DEADLINE_S"), 1200.0, minimum=0.0
+)
 # §3.9: lightweight backend liveness probe. 0 = only probe once on startup;
 # a positive value starts a periodic background check at that interval.
 AI_HEALTH_CHECK_INTERVAL: int = _safe_int(os.getenv("AI_HEALTH_CHECK_INTERVAL"), 0)

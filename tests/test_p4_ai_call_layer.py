@@ -485,3 +485,68 @@ class TestRateLimitKnobZeroMeansWhatItDoes:
         limiter.check("user-2")  # independent key
 
 
+class TestCompleteTextTotalDeadline:
+    @pytest.mark.asyncio
+    async def test_a_stream_that_keeps_producing_is_stopped(self, monkeypatch):
+        """The SESSION_12 shape: a live stream, no silence, 15+ minutes."""
+        stream = _SlowStream(n=60, delay=0.03)  # ~1.8 s of continuous output
+        client, stream = _client_with_stream(monkeypatch, stream)
+        started = time.monotonic()
+        with pytest.raises(ValueError) as ei:
+            await ac.complete_text(
+                client, model="m", messages=[{"role": "user", "content": "q"}],
+                temperature=0.3, deadline_s=0.2,
+            )
+        elapsed = time.monotonic() - started
+        assert "ran past its 0.2-second limit" in str(ei.value)
+        assert elapsed < 1.0, f"the ceiling did not cut the call ({elapsed:.1f}s)"
+        assert stream.closed is True  # the connection is released on the way out
+
+    @pytest.mark.asyncio
+    async def test_the_settings_default_applies_when_the_caller_is_silent(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(ac, "AI_CALL_DEADLINE_S", 0.2)
+        client, stream = _client_with_stream(monkeypatch, _SlowStream(60, 0.03))
+        with pytest.raises(ValueError):
+            await ac.complete_text(
+                client, model="m", messages=[{"role": "user", "content": "q"}],
+                temperature=0.3,
+            )
+
+    @pytest.mark.asyncio
+    async def test_zero_means_no_ceiling(self, monkeypatch):
+        """0 = the pre-P4 behaviour, kept as the documented opt-out."""
+        monkeypatch.setattr(ac, "AI_CALL_DEADLINE_S", 1200.0)
+        client, stream = _client_with_stream(monkeypatch, _SlowStream(20, 0.02))
+        text = await ac.complete_text(
+            client, model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.3, deadline_s=0,
+        )
+        assert text.split() and len(text.split()) == 20
+
+    @pytest.mark.asyncio
+    async def test_a_normal_call_under_the_ceiling_is_untouched(self, monkeypatch):
+        client, stream = _client_with_stream(
+            monkeypatch, FakeStream([chunk("the ", None), chunk("summary", "stop")]))
+        text = await ac.complete_text(
+            client, model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.3, deadline_s=30,
+        )
+        assert text == "the summary"
+        assert stream.closed is True
+
+    def test_the_ceiling_is_a_documented_knob(self):
+        import config.settings as settings
+        assert settings.AI_CALL_DEADLINE_S == 1200.0
+        # It is NOT derived from the idle knob: two clocks (AGENTS.md).
+        assert settings.AI_CALL_DEADLINE_S != settings.AI_TIMEOUT_S
+
+    def test_the_ceiling_error_becomes_a_friendly_valueerror(self):
+        """Callers already fall back on a failed summary; they catch that."""
+        exc = errors.DeadlineExceededError(1200, model="m", elapsed_s=1201)
+        assert exc.category == "deadline"
+        with pytest.raises(ValueError) as ei:
+            ac._friendly_ai_error(exc, model="m", backend_url="http://x")
+        assert "1200-second limit" in str(ei.value)
+

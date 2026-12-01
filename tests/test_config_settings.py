@@ -121,6 +121,10 @@ ZERO_MEANS_OFF = [
     ("RERANK_MAX_CHARS", "RERANK_MAX_CHARS"),
     ("SUMMARY_CALL_MAX_TOKENS", "SUMMARY_CALL_MAX_TOKENS"),
     ("IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE", "IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE"),
+    # P4: the total wall-clock ceiling on complete_text(). 0 is documented as
+    # "no ceiling", so it stays 0 — but a NEGATIVE value is a typo that would
+    # silently remove the ceiling, so it is raised to 0 out loud.
+    ("AI_CALL_DEADLINE_S", "AI_CALL_DEADLINE_S"),
 ]
 
 
@@ -130,6 +134,33 @@ class TestDocumentedZeroStaysOff:
         with _settings_with(**{env_name: "0"}):
             assert getattr(settings, attr) == 0, \
                 f"{env_name}=0 is documented in settings.py as 'off' — it must stay 0"
+
+
+class TestCallDeadlineTypoIsSaidOutLoud:
+    """The ceiling is the safety net for the SESSION_12 shape (a 15-minute
+    merged-log call). A typo must not disable it in silence."""
+
+    def test_negative_is_raised_to_no_ceiling_but_reported(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="bot.config.settings"):
+            with _settings_with(AI_CALL_DEADLINE_S="-5"):
+                assert settings.AI_CALL_DEADLINE_S == 0.0
+        assert any("AI_CALL_DEADLINE_S" in w for w in _warnings(caplog)), \
+            "a negative ceiling must not be applied silently"
+
+    def test_the_deliberate_zero_says_nothing(self, caplog):
+        """0 is the documented opt-out, so it must NOT be warned about —
+        otherwise the knob's own documented value looks like a mistake."""
+        with caplog.at_level(logging.WARNING, logger="bot.config.settings"):
+            with _settings_with(AI_CALL_DEADLINE_S="0"):
+                assert settings.AI_CALL_DEADLINE_S == 0.0
+        assert not any("AI_CALL_DEADLINE_S" in w for w in _warnings(caplog))
+
+    def test_it_is_not_derived_from_the_idle_timeout(self):
+        """AGENTS.md: two clocks, and lowering one must not "explain" the other.
+        AI_TIMEOUT_S bounds SILENCE; this bounds TOTAL production."""
+        with _settings_with(AI_TIMEOUT_S="5", AI_CALL_DEADLINE_S="1200"):
+            assert settings.AI_TIMEOUT_S == 5.0
+            assert settings.AI_CALL_DEADLINE_S == 1200.0
 
 
 # ──────────────────────────────────────────────────────────────────────

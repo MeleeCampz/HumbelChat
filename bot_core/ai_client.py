@@ -80,6 +80,7 @@ from config.settings import (
     STAT_BLOCK_FORMAT_RULES,
     SESSION_LOG_CHRONOLOGY_RULES,
     AI_TIMEOUT_S,
+    AI_CALL_DEADLINE_S,
     CONTEXT_WINDOW,
     KB_PATH,
     RAG_MAX_DOCS,
@@ -1169,7 +1170,7 @@ def _friendly_ai_error(e: BaseException, *, model: str, backend_url: str) -> Non
         raise classified from e
     if isinstance(classified, ValueError) or getattr(classified, "category", "") in (
         "timeout", "model_not_found", "backend_down", "backend_error",
-        "truncated_response",
+        "truncated_response", "deadline",
     ):
         raise ValueError(classified.user_message) from e
     raise e
@@ -1185,6 +1186,7 @@ async def complete_text(
     timeout: float | None = None,
     disable_thinking: bool = False,
     reasoning_effort: str | None = None,
+    deadline_s: float | None = None,
 ) -> str:
     """Single-shot completion returning the visible reply text.
 
@@ -1211,11 +1213,42 @@ async def complete_text(
     * A response cut off at the model's output limit with NO visible content
       raises ``AIResponseTruncatedError``; a PARTIAL answer is returned with a
       warning log. Callers keep their own fallback logic.
-    """
-    from bot_core.errors import AIBackendError, AIResponseTruncatedError
+    * **Total wall-clock ceiling** (P4): ``deadline_s`` — defaulting to
+      ``AI_CALL_DEADLINE_S`` (1200 s; 0 = no ceiling) — bounds how long this
+      call may take IN TOTAL, checked before each chunk is awaited. The idle
+      watchdog above deliberately does not: a backend that keeps producing
+      tokens never trips it, which is what let the SESSION_12 merged log run
+      15m26s (and a failed one run until the process gave up). Exceeding the
+      ceiling raises ``DeadlineExceededError``, which ``_friendly_ai_error``
+      turns into the usual friendly ``ValueError``; callers already fall back
+      on a failed summary. The hard stop lands at *deadline + one idle window*
+      at worst, because a chunk already being awaited is bounded by
+      ``AI_TIMEOUT_S``, not by this clock.
 
+    The interactive paths (``ask_ai`` / ``ask_ai_stream``) are NOT bounded this
+    way: there is a person watching a Discord message and /ai stop cancels
+    them.
+    """
     _timeout = timeout if timeout is not None else AI_TIMEOUT_S
     _effort = "off" if disable_thinking else reasoning_effort
+
+    # Total-time ceiling (P4). Checked before each chunk is awaited, so it
+    # bounds the whole call without touching the idle semantics above.
+    _deadline = AI_CALL_DEADLINE_S if deadline_s is None else max(0.0, deadline_s)
+    _started = time.monotonic()
+    _deadline_at = _started + _deadline if _deadline > 0 else None
+
+    def _check_deadline() -> None:
+        if _deadline_at is None or _deadline_at > time.monotonic():
+            return
+        elapsed = time.monotonic() - _started
+        log.warning(
+            "complete_text(%s): stopped after %.1fs — the call exceeded its "
+            "%gs total ceiling (%s; set that knob to 0 to disable the ceiling).",
+            model, elapsed, _deadline,
+            "AI_CALL_DEADLINE_S" if deadline_s is None else "deadline_s",
+        )
+        raise DeadlineExceededError(_deadline, model=model, elapsed_s=elapsed)
 
     base_kwargs: dict[str, Any] = dict(
         model=model,
@@ -1240,6 +1273,7 @@ async def complete_text(
         got_chunk = False
         try:
             while True:
+                _check_deadline()
                 try:
                     chunk = await stream.__anext__()
                 except StopAsyncIteration:
