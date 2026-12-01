@@ -102,3 +102,39 @@ A checkpoint that cannot be reproduced on demand is still worth running once: th
 already pin the code path, and the live run is what proves the *Discord-side* assumption
 (15-minute window measured from interaction creation, `followup.send` valid right after
 `defer()`, forum parents having no `send()`).
+
+## 6. Added by P3 (delivery + persistence layer)
+
+**A forum parent is named, not crashed on.** Two runs of the same command, in a forum:
+
+```
+/botperms channel:<the forum itself>
+/botperms channel:<one post (thread) inside that forum>
+```
+
+Expected: the first says **"Background delivery will fail in this channel … cannot hold messages"**
+and its fix line says to run the command **inside the post** — not "allow View Channel", because no
+permission setting makes a forum parent deliverable. The second reads a normal verdict. Before P3 the
+first read `✅ Background delivery works here`, which is the answer that this command exists to give.
+
+Worth trying after that, in the same forum post: start a session, `/end_session` it, and check the
+highlight posts land in the post rather than failing with `AttributeError` in the log:
+
+```bash
+docker compose logs --since 20m bot | grep -Ei "ForumChannel|cannot hold messages|AttributeError"
+```
+
+**The stores now say what they refused.** After a restart (no action needed to trigger this — it is a
+log-visibility check):
+
+```bash
+docker compose logs --since 10m bot | grep -Ei "dropped|malformed|not a snowflake|expected an object|no bot found"
+```
+
+Expected on a healthy install: **nothing**. If a line appears, it names the reminder entry, the
+history entry, or the file that was the wrong shape — which is the only place those are visible, and
+the difference between "a reminder quietly never fired" and an operator being able to see why.
+
+**The bot no longer needs `import main` to find itself.** A startup should show no
+`get_bot(): no bot found` line. If it ever appears it will now read
+`registered=0, cached modules=…`, which says whether main.py got as far as registering its client.
