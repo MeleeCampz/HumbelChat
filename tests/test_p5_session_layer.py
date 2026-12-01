@@ -23,7 +23,6 @@ import bot_core.sessions as S
 import bot_core.turn_logger as tl
 import bot_core.vault_sync as vs
 from bot_core import images as images
-from bot_core import sessions as sessions_mod
 
 
 # ── §1 — /end_session has no in-flight guard ──────────────────────────────

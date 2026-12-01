@@ -512,7 +512,20 @@ async def handle_remind_next_session(interaction: discord.Interaction, message: 
     if interaction.channel is None:
         await interaction.response.send_message("⚠️ This command needs to run in a channel.")
         return
-    entry = S.queue_next_session_reminder(interaction.channel.id, message)
+    # An empty reminder would be stored, delivered at the next /start_session as
+    # "⏰ Next-session reminder:" and nothing else — say so now instead (P5 §9).
+    if not message or not message.strip():
+        await interaction.response.send_message(
+            "⚠️ The reminder is empty — write what you want to be reminded of."
+        )
+        return
+
+    try:
+        entry = S.queue_next_session_reminder(interaction.channel.id, message)
+    except ValueError as e:
+        log.warning("/remind_next_session rejected an unusable reminder: %s", e)
+        await interaction.response.send_message(f"⚠️ Could not queue the reminder: {e}")
+        return
     queued = len(S.list_queued_reminders())
 
     active = S.get_current_session()
@@ -664,7 +677,7 @@ async def _add_document_from_attachment(interaction: discord.Interaction, file: 
     from bot_core import sessions as _S
     await interaction.response.send_message(
         f"📎 Document **{title}** added to session **{updated.get('name') or '(untitled)'}**\n"
-        f"📄 Saved under `{_S._SUBDIR_ATTACHMENTS}/` (kept on disk; full text combined "
+        f"📄 Saved under `{_S.SUBDIR_ATTACHMENTS}/` (kept on disk; full text combined "
         f"into the session notes file, which is RAG-enabled).",
     )
     return
@@ -738,23 +751,23 @@ def _build_info_parts(session: dict[str, Any]) -> list[str]:
         if len(notes) > len(shown):
             lines.append(f"… and {len(notes) - len(shown)} earlier note(s).")
 
-    for subdir, heading in ((S._SUBDIR_ATTACHMENTS, "📎 Attachments"),
-                            (S._SUBDIR_TRANSCRIPTS, "🎙️ Transcripts")):
-        docs = S._session_docs(session, subdir)
+    # The document listing comes through the store's public surface
+    # (session_document_entries: names + sizes, bodies never) instead of the
+    # private layout names it used to reach into (P5 §10).
+    entries = S.session_document_entries(session)
+    for subdir, heading in ((S.SUBDIR_ATTACHMENTS, "📎 Attachments"),
+                            (S.SUBDIR_TRANSCRIPTS, "🎙️ Transcripts")):
+        docs = [(ref, size) for ref, size in entries if ref.startswith(f"{subdir}/")]
         if docs:
             lines.append("")
             lines.append(f"**{heading} ({len(docs)})**")
-            for name in docs:
-                size = "?"
-                try:
-                    size = _format_size((S._session_dir(session) / subdir / name).stat().st_size)
-                except OSError:
-                    pass
-                lines.append(f"- `{name}` — {size}")
+            for ref, size in docs:
+                name = ref[len(subdir) + 1:]
+                lines.append(f"- `{name}` — {'?' if size < 0 else _format_size(size)}")
 
     lines.append("")
     lines.append(f"📄 Folder: `{pathlib.Path(session['dir']).name}/` (notes.md = single RAG document; "
-                 f"timestamped notes live in `{S._SUBDIR_ATTACHMENTS}/{S._NOTES_FILE}`; "
+                 f"timestamped notes live in `{S.SUBDIR_ATTACHMENTS}/{S.NOTES_FILE}`; "
                  f"raw uploads/transcripts in hidden folders)")
     lines.append("(long notes are split across messages; full text is in the session folder)")
 

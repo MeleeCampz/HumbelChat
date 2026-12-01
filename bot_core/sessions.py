@@ -98,6 +98,8 @@ _SESSION_PREFIX = "SESSION_"
 #: (``.attachments/notes.md``) instead of a ``## Notes`` section inside the
 #: session's main ``notes.md``.
 _NOTES_FILE = "notes.md"
+#: Public spelling of the reserved notes attachment (``.attachments/notes.md``).
+NOTES_FILE = _NOTES_FILE
 #: One timestamped note bullet: ``- (<timestamp>) <text>``.
 _NOTE_BULLET_RE = re.compile(r"^\s*-\s*\(([^)]+)\)\s*(.+?)\s*$")
 
@@ -275,7 +277,15 @@ def load_persisted() -> None:
         _state["last_ended"] = raw.get("last_ended")
         _state["last_start_at"] = raw.get("last_start_at")
         reminders = raw.get("next_session_reminders", [])
-        _state["next_session_reminders"] = reminders if isinstance(reminders, list) else []
+        if not isinstance(reminders, list):
+            reminders = []
+        kept_reminders = [e for e in (_valid_reminder_entry(r) for r in reminders) if e is not None]
+        if len(kept_reminders) != len(reminders):
+            log.error(
+                "Dropped %d unusable next-session reminder(s) while loading the store "
+                "(each needs a channel id and a message); %d kept.",
+                len(reminders) - len(kept_reminders), len(kept_reminders))
+        _state["next_session_reminders"] = kept_reminders
         log.info("Loaded persisted session state (%d queued next-session reminder(s))",
                  len(_state["next_session_reminders"]))
         if paths_fixed:
@@ -489,20 +499,17 @@ def _unique_path(directory: pathlib.Path, stem: str, ext: str) -> pathlib.Path:
     return directory / f"{stem}_{n}{ext}"
 
 
-def session_dir(session: dict[str, Any]) -> pathlib.Path:
-    """Public spelling of the per-session folder (see :func:`_session_dir`)."""
+def session_folder(session: dict[str, Any]) -> pathlib.Path:
+    """The per-session folder — public spelling (see :func:`_session_dir`)."""
     return _session_dir(session)
 
 
-def session_docs(session: dict[str, Any], subdir: str) -> list[str]:
-    """Public spelling of :func:`_session_docs` (document names in one sub-folder)."""
-    return _session_docs(session, subdir)
-
-
-def session_documents(session: dict[str, Any]) -> list[tuple[str, int]]:
+def session_document_entries(session: dict[str, Any]) -> list[tuple[str, int]]:
     """``(label, size_in_bytes)`` for every non-empty session document, cheaply.
 
-    Labels are ``<subdir>/<filename>``.  Only ``iterdir`` + ``stat`` are used.
+    Labels are ``<subdir>/<filename>``; *size* is the file's size in bytes, or
+    ``-1`` when it could not be read (the document is still listed — a name that
+    exists is worth showing).  Only ``iterdir`` + ``stat`` are used.
     This is what a gate or a /session_info listing needs, and it must never be
     the 60 000-char assembly of :func:`session_documents_text` — the highlight
     gate used to run that assembly, twice per ``/end_session``, to look at file
@@ -515,7 +522,7 @@ def session_documents(session: dict[str, Any]) -> list[tuple[str, int]]:
             try:
                 size = (base / name).stat().st_size
             except OSError:
-                continue
+                size = -1
             if size == 0:
                 continue
             out.append((f"{subdir}/{name}", size))
@@ -524,7 +531,7 @@ def session_documents(session: dict[str, Any]) -> list[tuple[str, int]]:
 
 def session_document_refs(session: dict[str, Any]) -> list[str]:
     """Labels of the session's non-empty documents — names only, bodies unread."""
-    return [ref for ref, _size in session_documents(session)]
+    return [ref for ref, _size in session_document_entries(session)]
 
 
 def session_has_recorded_content(session: dict[str, Any]) -> bool:
@@ -617,7 +624,7 @@ def session_documents_text(session: dict[str, Any]) -> tuple[str, list[str]]:
     A document longer than the room that is left is trimmed from the tail (the
     head carries the session's most relevant opening material) and says so.
     """
-    docs = session_documents(session)
+    docs = session_document_entries(session)
     refs = [ref for ref, _size in docs]
     # One document can never be omitted (it is trimmed instead), so the note only
     # needs its room reserved when there is more than one.
@@ -1560,27 +1567,86 @@ def refresh_notes_from_disk(session: dict[str, Any] | None = None) -> list[list[
 
 # ── Public API — next-session reminders ──────────────────────────────────
 
+def _valid_reminder_entry(raw: Any) -> dict[str, Any] | None:
+    """Normalize one queued next-session reminder, or ``None`` when it is unusable.
+
+    The queue is persisted data, so it is the one session structure that can come
+    back from disk holding something that is not an entry at all (an interrupted
+    write, a hand-edited store, an older format).  Every consumer used to assume
+    two keys were there: ``deliver_queued_reminders`` read ``r["channel_id"]``
+    outside its per-entry guard when counting attempts, so ONE malformed entry
+    raised a KeyError that cancelled the whole delivery — the valid reminders
+    behind it were never sent, on every start, forever (P5 §9).
+    """
+    if not isinstance(raw, dict):
+        return None
+    cid = raw.get("channel_id")
+    if cid is None:
+        return None
+    try:
+        cid = int(cid)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    message = " ".join(str(raw.get("message") or "").split())
+    if not message:
+        return None
+    entry: dict[str, Any] = {
+        "channel_id": cid,
+        "message": message,
+        "created_at": _coerce_timestamp(raw.get("created_at")),
+    }
+    attempts = raw.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, (int, float)):
+        attempts = 0
+    entry["attempts"] = max(0, int(attempts))
+    return entry
+
+
+def _reminder_key(entry: dict[str, Any]) -> tuple[Any, str, float]:
+    """Identity of a queued reminder (channel, message, creation time)."""
+    return (entry["channel_id"], entry["message"], entry["created_at"])
+
+
+def _coerce_timestamp(value: Any) -> float:
+    """A usable ``created_at`` (0.0 when the stored one is not a number)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def queue_next_session_reminder(channel_id: int, message: str) -> dict[str, Any]:
     """Queue a reminder to be delivered when the NEXT session starts.
 
     Persists immediately; fires from :func:`deliver_queued_reminders` inside
     the /start_session handler (survives restarts without any re-arming).
+
+    Raises ``ValueError`` for an entry that could never be delivered (no channel
+    id, blank message) rather than storing a time bomb for the next start.
     """
-    clean = " ".join(str(message).split())
-    entry = {
-        "channel_id": int(channel_id),
-        "message": clean,
-        "created_at": time.time(),
-    }
+    entry = _valid_reminder_entry({"channel_id": channel_id, "message": message,
+                                   "created_at": time.time()})
+    if entry is None:
+        raise ValueError(
+            "A next-session reminder needs a channel and a non-empty message."
+        )
     _state.setdefault("next_session_reminders", []).append(entry)
     _save()
     log.info("Queued next-session reminder in channel %s: %.60s (%d queued)",
-             channel_id, clean, len(_state["next_session_reminders"]))
-    return entry
+             entry["channel_id"], entry["message"], len(_state["next_session_reminders"]))
+    return dict(entry)
 
 
 def list_queued_reminders() -> list[dict[str, Any]]:
-    return [dict(r) for r in _state.get("next_session_reminders", [])]
+    """The queued reminders, unusable ones left out (see :func:`_valid_reminder_entry`)."""
+    out: list[dict[str, Any]] = []
+    for raw in _state.get("next_session_reminders", []):
+        entry = _valid_reminder_entry(raw)
+        if entry is not None:
+            out.append(entry)
+    return out
 
 
 async def deliver_queued_reminders(bot: "discord.Client") -> int:
@@ -1600,11 +1666,24 @@ async def deliver_queued_reminders(bot: "discord.Client") -> int:
     from bot_core.channel_delivery import ChannelNotDeliverableError, send_to_channel
     from bot_core.reminders import MAX_DELIVERY_ATTEMPTS
 
-    queued = list(_state.get("next_session_reminders", []))
+    # One unreadable entry must not cost every other reminder its delivery: drop
+    # the unusable ones with a loud log before anything is sent (P5 §9).
+    raw_queue = list(_state.get("next_session_reminders", []))
+    entries = [e for e in (_valid_reminder_entry(r) for r in raw_queue) if e is not None]
+    unusable = len(raw_queue) - len(entries)
+    if unusable:
+        log.error(
+            "%d queued next-session reminder(s) are unusable (no channel id or no message) "
+            "and were dropped instead of blocking the rest of the queue.", unusable,
+        )
+    queued = entries
     if not queued:
+        if unusable:
+            _state["next_session_reminders"] = []
+            _save()
         return 0
     sent = 0
-    delivered: list[dict[str, Any]] = []
+    delivered: set[tuple[Any, str, float]] = set()
     failed: list[dict[str, Any]] = []
     for r in queued:
         try:
@@ -1617,7 +1696,7 @@ async def deliver_queued_reminders(bot: "discord.Client") -> int:
                 f"⏰ **Next-session reminder:** {r['message']}",
             )
             sent += 1
-            delivered.append(r)
+            delivered.add(_reminder_key(r))
         except ChannelNotDeliverableError as e:
             log.error(
                 "Could not deliver next-session reminder to channel %s: %s — "
@@ -1630,35 +1709,25 @@ async def deliver_queued_reminders(bot: "discord.Client") -> int:
                       r["channel_id"], e, exc_info=True)
             failed.append(r)
 
-    if failed:
-        # Count attempts per entry; drop ones that keep failing so a
-        # permanently undeliverable reminder cannot retry forever.
-        q = _state.get("next_session_reminders", [])
-        drop_ids: set[int] = set()
-        for r in failed:
-            key = (r["channel_id"], r["message"], r.get("created_at"))
-            entry = next((x for x in q if (x["channel_id"], x["message"],
-                                           x.get("created_at")) == key), None)
-            if entry is None:
-                continue
-            entry["attempts"] = int(entry.get("attempts", 0)) + 1
-            if entry["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+    failed_keys = {_reminder_key(r) for r in failed}
+    # Rebuild the queue from the entries that were actually usable: delivered ones
+    # are gone, failed ones stay with their incremented attempt counter (so retries
+    # stay bounded), and the unusable ones counted above are gone for good.
+    keep: list[dict[str, Any]] = []
+    for r in queued:
+        key = _reminder_key(r)
+        if key in delivered:
+            continue
+        if key in failed_keys:
+            r["attempts"] = int(r.get("attempts", 0)) + 1
+            if r["attempts"] >= MAX_DELIVERY_ATTEMPTS:
                 log.error(
                     "DROPPED next-session reminder after %d failed attempts — "
                     "channel: %s, message: %.60s. Re-issue it in a channel the "
-                    "bot can post to.", entry["attempts"], r["channel_id"],
-                    r["message"])
-                drop_ids.add(id(entry))
-        if drop_ids:
-            _state["next_session_reminders"] = [x for x in q if id(x) not in drop_ids]
-    if delivered:
-        # Remove exactly the reminders that were delivered (by identity),
-        # so failed/unresolvable ones stay queued for the next start.
-        keys = {(d["channel_id"], d["message"], d.get("created_at")) for d in delivered}
-        _state["next_session_reminders"] = [
-            r for r in _state.get("next_session_reminders", [])
-            if (r["channel_id"], r["message"], r.get("created_at")) not in keys
-        ]
+                    "bot can post to.", r["attempts"], r["channel_id"], r["message"])
+                continue
+        keep.append(r)
+    _state["next_session_reminders"] = keep
     if delivered or failed:
         # Persist: delivered entries are removed above; failed ones keep their
         # incremented attempt counter so retries are bounded.
@@ -1667,10 +1736,22 @@ async def deliver_queued_reminders(bot: "discord.Client") -> int:
 
 
 def cancel_queued_reminder(index: int) -> bool:
-    """Remove a queued reminder by position (0-based). Returns True if removed."""
-    q = _state.get("next_session_reminders", [])
-    if 0 <= index < len(q):
-        q.pop(index)
-        _save()
-        return True
-    return False
+    """Remove a queued reminder by position (0-based) in :func:`list_queued_reminders`.
+
+    Both sides use the same filtered view, so the number a user picked from
+    ``/reminders`` is the entry that gets removed (P5 §9).
+    """
+    entries = list_queued_reminders()
+    if not (0 <= index < len(entries)):
+        return False
+    target = _reminder_key(entries[index])
+    kept: list[dict[str, Any]] = []
+    removed = False
+    for entry in entries:
+        if not removed and _reminder_key(entry) == target:
+            removed = True
+            continue
+        kept.append(entry)
+    _state["next_session_reminders"] = kept
+    _save()
+    return removed
