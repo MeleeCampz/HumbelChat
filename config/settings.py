@@ -120,17 +120,28 @@ def _loud_zero(name: str, value: int, what_it_disables: str) -> int:
 
 
 def _history_reset_flag(value: str | None) -> bool:
-    """Return True if *value* is the sentinel string "clear" (case-insensitive).
+    """Read CHAT_HISTORY_RESET: "clear" (or any truthy token) clears history on
+    startup; anything else keeps it.
 
-    Used to read CHAT_HISTORY_RESET, which is a boolean-ish env var:
-    "clear" (or "1"/"true") means "clear history on startup", anything
-    else means "keep it". Previously this was a ``str | None`` helper whose
-    only meaningful return value was the string ``"clear"`` — confusing and
-    over-typed (see code review §3.6).
+    Until the QA sweep this was a SECOND boolean parser with a different token
+    set from ``_safe_bool`` — the file's own comment at the definition site
+    ("boolean flag", §3.6) and ``_safe_bool``'s docstring ("this single helper
+    is the one place that decides how bool-ish strings are read") both said
+    otherwise.  Measured on the previous code:
+
+        CHAT_HISTORY_RESET=on    -> this helper: False   _safe_bool: True
+        CHAT_HISTORY_RESET=y     -> this helper: False   _safe_bool: True
+        CHAT_HISTORY_RESET=clear -> this helper: True    _safe_bool: False
+
+    so "on" left the history in place while every other flag in the file
+    switched on, and the sentinel was the only way to get what "on" said.
+    Now it is _safe_bool's semantics plus the "clear" sentinel the knob has
+    always accepted.
     """
-    if not value:
-        return False
-    return value.strip().lower() in ("clear", "1", "true", "yes")
+    if value and value.strip().lower() == "clear":
+        return True
+    return _safe_bool(value, False)
+
 
 
 # ════════════════════════════════════
@@ -487,12 +498,6 @@ def _rewrite_max_tokens(effort: str | None) -> int:
 IMAGE_REWRITE_MAX_TOKENS: int = _positive_int(
     "IMAGE_REWRITE_MAX_TOKENS", os.getenv("IMAGE_REWRITE_MAX_TOKENS"), 0, minimum=0) or _rewrite_max_tokens(IMAGE_REASONING_EFFORT)
 
-# Retained for reference / backward compatibility: chat no longer applies a
-# global output cap — requests omit max_tokens so the backend (LM Studio)
-# lets the model use its maximum output length. A per-character ``max_tokens``
-# in characters.json is still honoured when explicitly set.
-MAX_TOKENS: int = _safe_int(os.getenv("MAX_TOKENS"), 8000)
-MAX_TOKENS_HARD_CAP: int = _safe_int(os.getenv("MAX_TOKENS_HARD_CAP"), 16384)
 #: Output cap for summary calls (/summarize, /end_session recap).
 #: 0 (default) = do NOT send max_tokens → model maximum output length.
 #: Set a positive value to cap those calls.
