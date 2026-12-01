@@ -143,6 +143,29 @@ class TestCrText:
 
 # ── §4 duplicate rarity pairs in one tier row ─────────────────────────────
 
+
+    def test_a_mixed_number_with_a_junk_whole_part_is_rejected(self):
+        with pytest.raises(ValueError):
+            item_tables.parse_cr("x 1/2")
+
+    def test_three_space_separated_parts_are_not_a_mixed_number(self):
+        with pytest.raises(ValueError):
+            item_tables.parse_cr("1 1/2 3")
+
+class TestRowsWithStrayColumns:
+    """A hand-edited row with more cells than the header.
+
+    DictReader parks the overflow under a ``None`` key as a list. The header row
+    defines what a field is, so the overflow is dropped rather than read.
+    """
+
+    def test_the_overflow_cells_are_dropped(self, items_dir):
+        write_csv(items_dir, "loot.csv", "name,rarity\nRuby,common,surplus,junk\n")
+        items = item_tables.load_items("loot")
+        assert [i.name for i in items] == ["Ruby"]
+        assert items[0].rarity == "common"
+
+
 class TestTierRowIntegrity:
     def test_duplicate_rarity_pair_is_rejected(self):
         with pytest.raises(ValueError):
