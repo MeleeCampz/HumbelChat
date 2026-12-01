@@ -129,12 +129,23 @@ def _verdict(rep: PermsReport) -> str:
                         if attr not in REQUIRED and granted is False]
 
     if not rep.resolve_ok:
+        # Two different failures land here and they need different fixes: a
+        # channel the bot cannot see (a permission answer) versus a channel that
+        # exists but has no message endpoint at all (a forum/media parent — a
+        # permission change fixes nothing there).
+        unpostable = "cannot hold messages" in (rep.resolve_reason or "")
+        fix = (
+            "Fix: run the command **inside the post** (a thread) — a forum/media "
+            "parent has no message endpoint, so no permission setting can make it deliverable."
+            if unpostable else
+            "Fix: channel → Permissions → the bot's role (and the @everyone row) → "
+            "allow **View Channel**."
+        )
         return (
             f"❌ **Background delivery will fail in this channel:** {rep.resolve_reason} "
             "Session highlights are archived to disk only, next-session reminders "
             "never arrive, saved roll views are not re-attached. "
-            "Fix: channel → Permissions → the bot's role (and the @everyone row) → "
-            "allow **View Channel**."
+            + fix
         )
 
     if missing_required:

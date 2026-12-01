@@ -157,7 +157,7 @@ async def send_to_channel(
         ) from None
 
     log.info("Delivered message to channel %s via %s", channel_id, via)
-    return cast(discord.abc.Messageable, chan)
+    return chan
 
 
 async def resolve_channel(
@@ -211,7 +211,52 @@ async def resolve_channel(
             channel_id,
             "no bot instance or channel available to deliver the message",
         )
+
+    # A resolved object is not automatically a messageable one.  A forum or
+    # media PARENT is a real guild channel that Discord gives no message
+    # endpoint to — verified against installed discord.py: ForumChannel IS a
+    # discord.abc.GuildChannel subclass and has no ``send`` at all, while its
+    # posts (Thread) do.  /end_session records the CHANNEL id the command ran
+    # in, so a session run from the forum list hands the PARENT id to every
+    # background sender (session highlights, next-session reminders, saved roll
+    # views).  Before this guard those calls raised a raw
+    # ``AttributeError: 'ForumChannel' object has no attribute 'send'`` out of a
+    # function whose documented contract is ChannelNotDeliverableError — callers
+    # that catch that error (reminders._deliver_reminder, session_images) fell
+    # into their generic handler and logged "ran into a problem (AttributeError)"
+    # instead of the fixable answer, and /botperms reported "✅ Background
+    # delivery works here" for exactly this channel.
+    if not callable(getattr(chan, "send", None)):
+        raise ChannelNotDeliverableError(
+            channel_id,
+            f"the channel resolves to a {type(chan).__name__}, which cannot hold messages "
+            f"(Discord gives a forum/media parent no message endpoint — only its posts do). "
+            f"Run the command inside the post, or deliver to the post's channel id.",
+        )
+
     return cast(discord.abc.Messageable, chan), via
+
+
+def message_parts(text: str) -> list[str]:
+    """Split *text* into messages Discord will accept, one part counter each.
+
+    A plain channel message has the same hard 2000-character ceiling as a
+    follow-up, and this module is the delivery path for answers nobody typed
+    into a box: a session recap, a /reindex_kb report, a permission report.
+    Before this existed the surface sent the whole body and Discord answered
+    ``400 Invalid Form Body`` — the finished answer was lost as a class, and the
+    only thing left was the caller's own fallback (a stored recap, a log line).
+    The part counter is budgeted INSIDE the limit for the same reason
+    :func:`utils.response_splitter.split_long_message` counts a header: the
+    2026-11-30 audit found three commands that sized a chunk and then added a
+    wrapper on top of it.
+    """
+    if len(text) <= DISCORD_MSG_LIMIT:
+        return [text]
+    counter_worst = len("[999/999] ")
+    parts = split_long_message(text, "", limit=DISCORD_MSG_LIMIT - counter_worst)
+    total = len(parts)
+    return [f"[{i}/{total}] {part}" for i, part in enumerate(parts, start=1)]
 
 
 async def post_outside_interaction(

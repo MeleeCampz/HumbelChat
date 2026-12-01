@@ -596,3 +596,51 @@ class TestPostOutsideInteraction:
         monkeypatch.setattr("bot_core.channel_delivery.send_to_channel",
                             AsyncMock(side_effect=RuntimeError("REST net down")))
         assert await post_outside_interaction(ix, "the recap", label="t") is False
+
+
+class TestUnmessageableChannelNamed:
+    """A resolved channel object is not automatically a messageable one.
+    discord.py (verified on the installed version): ForumChannel IS a
+    discord.abc.GuildChannel subclass and has NO send() at all — only its
+    posts, which are Thread, do. /end_session records the channel id the command
+    ran in, so a session started from the forum LIST hands the PARENT id to
+    every background sender. resolve_channel used to hand that object straight
+    to the caller: the send blew up as a raw AttributeError out of a function
+    whose contract is ChannelNotDeliverableError, so callers that catch that
+    error logged "ran into a problem (AttributeError)" instead of the fixable
+    answer."""
+
+    class ForumLike(discord.abc.GuildChannel):
+        def __init__(self):
+            self.id = 55
+            self.name = "session-posts"
+            self.type = discord.ChannelType.forum
+        guild = None
+
+    def _bot_for(self, chan):
+        bot = MagicMock()
+        bot.get_channel.return_value = chan
+        return bot
+
+    @pytest.mark.asyncio
+    async def test_forum_parent_raises_the_named_error_not_an_attribute_error(self):
+        chan = self.ForumLike()
+        with pytest.raises(ChannelNotDeliverableError) as ei:
+            await send_to_channel(self._bot_for(chan), 55, "the recap")
+        assert "ForumLike" in ei.value.reason
+        assert "cannot hold messages" in ei.value.reason
+        assert "post" in ei.value.reason, "the reason must say where to post instead"
+
+    @pytest.mark.asyncio
+    async def test_resolve_channel_names_it_too(self):
+        # /botperms and session highlights both call resolve_channel directly.
+        with pytest.raises(ChannelNotDeliverableError):
+            await resolve_channel(self._bot_for(self.ForumLike()), 55)
+
+    @pytest.mark.asyncio
+    async def test_a_real_messageable_channel_still_resolves(self):
+        chan = MagicMock()          # has .send() like DMChannel / TextChannel / Thread
+        chan.send = AsyncMock()
+        used = await send_to_channel(self._bot_for(chan), 55, "text")
+        assert used is chan
+        chan.send.assert_awaited_once_with("text")

@@ -54,6 +54,12 @@ class FakeChannel:
     def permissions_for(self, member) -> FakePerms:
         return self._perms
 
+    async def send(self, content=None, *, file=None, **kwargs):
+        """Every real messageable channel (TextChannel, Thread, DMChannel) has
+        one.  This fake used to omit it, which is how the suite stayed green for
+        a delivery path that crashes on a channel with no message endpoint."""
+        return SimpleNamespace(id=999, content=content)
+
 
 class FakeBot:
     def __init__(self, cached=None, rest=None, rest_exc=None) -> None:
@@ -337,3 +343,26 @@ def test_resolve_line_phrases_each_lookup_outcome():
     assert "not needed" in P._resolve_line(ok_cache)
     assert "succeeded" in P._resolve_line(ok_rest) and "GET /channels/2" in P._resolve_line(ok_rest)
     assert P._resolve_line(failed).endswith("403") and "FAILED" in P._resolve_line(failed)
+
+
+async def test_a_forum_parent_is_reported_undeliverable_not_healthy():
+    """The exact question /botperms exists to answer, and it used to answer it
+    wrong.  discord.py (verified on the installed version): ForumChannel IS a
+    discord.abc.GuildChannel subclass and has NO send() — only its posts
+    (Thread) hold messages.  resolve_channel happily returned the parent object,
+    so the report said "✅ Background delivery works here" for the one channel
+    shape where every background sender (session highlights, next-session
+    reminders) was about to hit ``AttributeError: 'ForumChannel' object has no
+    attribute 'send'``."""
+    class ForumParent(FakeChannel):
+        send = None          # what discord.py actually gives a forum/media parent
+
+    chan = ForumParent(cid=55, name="session-posts", ctype=discord.ChannelType.forum)
+    rep = await P.build_report(FakeBot(cached=chan), chan)
+
+    assert rep.resolve_ok is False
+    assert "cannot hold messages" in rep.resolve_reason
+    body = P.format_report(rep)
+    assert "Background delivery will fail in this channel" in body
+    assert "Background delivery works here" not in body
+    assert "Run the command inside the post" in body, "the report must say what to do instead"
