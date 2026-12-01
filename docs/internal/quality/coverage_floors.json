@@ -45,12 +45,13 @@
     "P2_config": {
       "files": {
         "config/__init__.py": 100.0,
-        "config/characters.py": 81.5,
-        "config/settings.py": 97.4
+        "config/characters.py": 90.0,
+        "config/settings.py": 100.0
       },
-      "floor_pct": 92.8,
-      "missing": 20,
-      "stmts": 278
+      "floor_pct": 96.4,
+      "missing": 12,
+      "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
+      "stmts": 336
     },
     "P3_delivery": {
       "files": {
@@ -145,8 +146,9 @@
   },
   "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
   "swept_total": {
-    "missing": 1587,
-    "pct": 86.4,
-    "stmts": 11652
+    "missing": 1453,
+    "note": "measured on qa/p2-config (P1 utils fixes are on qa/p1-utils, not yet merged into the trunk)",
+    "pct": 87.2,
+    "stmts": 11392
   }
 }
