@@ -70,12 +70,37 @@ def _load_char_json(path: pathlib.Path) -> tuple[str, list[Character]]:
         log.error("Error loading characters.json: %s", e)
         return "default", [Character("default", "Default", "")]
 
+    # The shape checks are deliberately NOT inside the try/except above: they
+    # are not read failures, they are file-content failures, and each one used
+    # to raise out of load_characters() — `AttributeError: 'list' object has no
+    # attribute 'items'` out of main.py's module-level
+    # `load_characters(CHARACTERS_FILE)`, i.e. the bot died at startup on a
+    # hand-edit mistake instead of running on the safe fallback this module
+    # already promises for a broken file.
+    if not isinstance(cfg, dict):
+        log.error(
+            "characters.json must be a JSON object, got %s — using the built-in "
+            "default persona.", type(cfg).__name__)
+        return "default", [Character("default", "Default", "")]
+
     chars_cfg = cfg.get("characters", {})
+    if not isinstance(chars_cfg, dict):
+        log.error(
+            'characters.json "characters" must be an object mapping each key to '
+            'its persona, got %s — using the built-in default persona.',
+            type(chars_cfg).__name__)
+        return "default", [Character("default", "Default", "")]
+
     default_key = cfg.get("default", "default")
 
     characters: list[Character] = []
     for key, data in chars_cfg.items():
-        characters.append(Character.from_dict(key, data))
+        if not isinstance(data, dict):
+            log.error(
+                'characters.json entry %r must be an object, got %s — skipping it.',
+                key, type(data).__name__)
+            continue
+        characters.append(Character.from_dict(str(key), data))
 
     if not any(c.key == default_key for c in characters):
         if characters:
