@@ -4,7 +4,7 @@ Prepared for `qa/p5-sessions` (trunk `refactor/quality-sweep` @ `89e890e`). Run 
 sandbox cannot reach Docker or the bot (AGENTS.md: the bot, the RAG sidecars, gpu-switch and Unsloth
 Studio all live on the host).
 
-Everything below is covered offline — `tests/test_p5_session_layer.py` (59 tests), `tests/test_sessions.py`,
+Everything below is covered offline — `tests/test_p5_session_layer.py` (61 tests), `tests/test_sessions.py`,
 `tests/test_session_commands.py`, `tests/test_vault_sync.py`, `tests/test_turn_logger.py`,
 `tests/test_session_images.py`, and the end-to-end **offline rehearsal**
 (`python3 scripts/qa_p5_session_rehearsal.py`, 23 checks: real git, real bare remote, real highlight
@@ -244,3 +244,22 @@ that the production vault is untouched:
 ```bash
 git -C <repo>/data/knowledge/humblewood status --porcelain | head
 ```
+
+## 9. §12 — a session-file write must not end in an asyncio traceback
+
+With the embedding backend reachable this never fires; the check is worth running once with the sidecar
+stopped (`docker compose stop embedder-llama reranker-llama`, or the `gpu-switch` helper left in `image`
+mode), because that is when it used to appear:
+
+```
+/session_notes note:a line
+```
+
+```bash
+docker compose logs --since 5m bot | grep -E "Exception in callback|was cancelled|not auto-indexed"
+```
+
+Expected: lines reading `Auto-index of session file notes.md was cancelled — run /reindex_kb.` (or
+`not auto-indexed`), and **zero** `Exception in callback`. Before §12 every session-file write in this
+state printed an asyncio internal-error traceback, which buried the one line that says what actually
+degraded.

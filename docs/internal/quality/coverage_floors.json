@@ -80,15 +80,15 @@
     "P5_sessions": {
       "files": {
         "bot_core/session_images.py": 91.5,
-        "bot_core/sessions.py": 86.0,
+        "bot_core/sessions.py": 86.3,
         "bot_core/turn_logger.py": 100.0,
         "bot_core/vault_sync.py": 86.9,
         "commands/session_commands.py": 86.8
       },
-      "floor_pct": 87.6,
-      "missing": 234,
-      "stmts": 1885,
-      "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.6; per-file all five rose (90.1->91.5, 85.7->86.0, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md"
+      "floor_pct": 87.7,
+      "missing": 232,
+      "stmts": 1887,
+      "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md"
     },
     "P6_kb_index": {
       "files": {
@@ -149,9 +149,9 @@
   },
   "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
   "swept_total": {
-    "missing": 1419,
+    "missing": 1417,
     "note": "measured on qa/p5-sessions @ trunk refactor/quality-sweep after P1+P2+P3+P4+P5 landed (source list bot_core/commands/kb/utils/config; main.py still excluded \u2014 P10/P12 decision)",
-    "pct": 88.0,
-    "stmts": 11866
+    "pct": 88.1,
+    "stmts": 11868
   }
 }

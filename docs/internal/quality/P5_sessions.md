@@ -55,9 +55,10 @@ flight and was fixed before commit).
 
 ## The offline rehearsal (`scripts/qa_p5_session_rehearsal.py`)
 
-Everything below is unit-tested, but unit tests pass each other. §11 — the finding that had been
-losing images since the feature shipped — only appeared once the pieces were run **together, for real,
-on disk**. The script builds a temp install that reproduces the production shape (`.env` today:
+Everything below is unit-tested, but unit tests pass each other. **Two findings — §11 and §12 — appeared
+only once the pieces were run together, for real, on disk**: §11 is the defect that had been losing
+images since the feature shipped, §12 is a log line only a run against a real (stubbed-backend) stack
+produces. The script builds a temp install that reproduces the production shape (`.env` today:
 `SESSIONS_NOTES_DIR=/app/data/knowledge/humblewood/HumbleWood/SessionLogs`, i.e. **inside** the
 campaign vault that `OBSIDIAN_VAULTS` clones to `<KB_PATH>/humblewood`), then drives the real
 `handle_start_session` → `handle_session_notes` (note **and** file upload) → two concurrent
@@ -71,7 +72,9 @@ failed moment of a 3-moment batch is captioned **as itself** (`⚠️ Could not 
 while the two painted ones post as `🎨 The bridge` / `🎨 The retreat`; both PNGs land in
 `HumbleWood/Images/` and are embedded twice in `notes.md`; the push carries the session folder **and**
 the images; the malformed reminder entry is dropped at load and the good one is delivered at the next
-start; the end guard is released for the next session.
+start; the end guard is released for the next session. It also surfaced §12: with no embedding backend
+reachable, every session-file write ended in an asyncio internal-error traceback — after the fix the same
+run logs one line per file and contains no `Exception in callback`.
 
 ---
 
@@ -319,6 +322,35 @@ the two helpers answering the same folder. `tests/test_vault_sync.py`'s two `Tes
 fixtures now create the scoped folder: with fake git they asserted the command *shape* while the
 folder did not exist on disk, which real git refuses.
 
+## §12 — a cancelled index task escaped the guard documented as "never raises"
+
+**The defect**, found by the rehearsal's real run and not by any unit test: writing a session note calls
+`_index_session_file`, whose docstring promises *"Never raises — if the embedding backend is down the
+file is still picked up on the next index load or via `/reindex_kb`"*. It spawns a tracked task and
+inspects its result in a done-callback under `except Exception`. A backend timeout **cancels** the
+coroutine inside `kb/index.py`, and `CancelledError` is a `BaseException`, so it slipped past that guard
+and asyncio reported it as an internal error with a full traceback:
+
+```
+Exception in callback _index_session_file.<locals>._on_done() at bot_core/sessions.py:841
+handle: <Handle _index_session_file.<locals>._on_done()>
+Traceback (most recent call last): … CancelledError
+```
+
+one per session-file write, on every run where the embedding backend is unreachable — which buries the
+line the guard exists to produce ("the file was not indexed, run `/reindex_kb`") in traceback noise, and
+makes a healthy-degradation path look like a crash in the logs an operator is reading to diagnose
+something else.
+
+**The fix.** The callback names the cancellation: `Auto-index of session file notes.md was cancelled —
+run /reindex_kb.`, and the loop's exception handler has nothing left to report. Verified in the rehearsal:
+the same run now logs one line per file and contains no `Exception in callback`.
+
+Tests: 2 in `TestSessionFileIndexingNeverRaises` — the cancelled one asserts **the event loop's own
+exception handler captured nothing** (it reproduces the exact production report, `{'message': 'Exception
+in callback …', 'exception': CancelledError()}`, on the pre-fix code), the other pins the pre-existing
+normal-exception guard, which until now had no coverage.
+
 ---
 
 ## Decisions made while unattended
@@ -338,7 +370,7 @@ folder did not exist on disk, which real git refuses.
    already tracks 25 images in that folder and because `notes.md` (which is pushed) references them;
    the alternative — moving highlights inside the session folder — changes the layout the user sees in
    Obsidian, and the alternative — leaving them unpushed — is the defect.
-5. **Coverage floors.** `P5_sessions` 86.1 → **87.6**, all five files up. `turn_logger` is at 100.0
+5. **Coverage floors.** `P5_sessions` 86.1 → **87.7**, all five files up. `turn_logger` is at 100.0
    because its four "never break the turn" guards existed but had no coverage at all.
 6. **Live Checkpoint 2 is prepared, not run** (`docs/internal/quality/P5_live_checkpoint.md`): the
    sandbox cannot reach Docker or the host bot (AGENTS.md), so the Discord-side half needs a run on the
@@ -346,6 +378,11 @@ folder did not exist on disk, which real git refuses.
    delivery, real GPU switching and the real model's summary quality.
 7. **qa/p5-sessions was merged into `refactor/quality-sweep`** by fast-forward, the same unattended
    decision recorded for P3/P4 (reversible with `git push --force-with-lease`).
+8. **§12 was fixed rather than reported.** It is a log-shape defect with no functional loss, found only
+   in a real run, and the fix is four lines plus a test — the kind of finding that disappears if it is
+   left as "noise from the rehearsal". `spawn_tracked_task`'s own done-handler already checks
+   `task.cancelled()` first, so the correction is local to this callback and not a change to the shared
+   helper (P1's file, left untouched).
 
 ## What is deliberately not fixed here
 
