@@ -229,3 +229,77 @@ class TestForceRebuildIsHonored:
         assert len(store._embedder.encodes) == n
 
 
+# ─────────── #2 the incremental load must not wipe the cache ───────────
+
+class TestIncrementalLoadKeepsCache:
+
+    @pytest.mark.asyncio
+    async def test_all_files_stale_and_backend_down_keeps_every_row(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        for n in ("a.md", "b.md", "c.md"):
+            _write(kb, n, f"{n} original")
+        await _make_store(kb, FakeEmbedder, persist).load()
+        assert len(_rows(_make_store(kb, FakeEmbedder, persist))) == 3
+
+        # Every file edited on disk → every cached chunk stale.
+        for n in ("a.md", "b.md", "c.md"):
+            _write(kb, n, f"{n} edited content, different bytes")
+
+        broken = _make_store(kb, DownEmbedder, persist)
+        idx = await broken.load()
+        assert idx.count() == 0
+        rows = _rows(broken)
+        assert len(rows) == 3, (
+            "the failed incremental load persisted an EMPTY index, and the upsert "
+            "pruned every row it no longer had: the cache was destroyed by the "
+            "failure it was supposed to survive"
+        )
+        assert broken._index is None
+
+    @pytest.mark.asyncio
+    async def test_partial_failure_still_serves_the_reusable_subset(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "a.md", "alpha content")
+        _write(kb, "b.md", "beta content")
+        _write(kb, "c.md", "gamma content")
+        await _make_store(kb, FakeEmbedder, persist).load()
+
+        _write(kb, "c.md", "gamma content, changed")   # only c is stale
+
+        broken = _make_store(kb, DownEmbedder, persist)
+        idx = await broken.load()
+        names = {d.source() for d in idx._docs}
+        assert names == {"a.md", "b.md"}, (
+            "a partial re-embed failure must degrade to the cached subset, not "
+            "throw the whole index away"
+        )
+
+    @pytest.mark.asyncio
+    async def test_next_load_after_a_failure_retries_and_uses_the_cache(self, tmp_path):
+        """The store that failed must be able to recover in-process (no restart)."""
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        for n in ("a.md", "b.md"):
+            _write(kb, n, f"{n} content about {n}")
+
+        good = _make_store(kb, FakeEmbedder, persist)
+        await good.load()
+        # Make the cached rows stale so the next load MUST reach the backend.
+        for n in ("a.md", "b.md"):
+            _write(kb, n, f"{n} content about {n}, revised")
+
+        broken = _make_store(kb, DownEmbedder, persist)
+        assert (await broken.load()).count() == 0     # backend down → degrade
+        broken._embedder = FakeEmbedder()             # backend comes back
+        idx = await broken.load()
+        assert idx.count() == 2, (
+            "load() returned the empty index the failed load had adopted instead of "
+            "re-embedding the 2 stale files that are still on disk"
+        )
+
+

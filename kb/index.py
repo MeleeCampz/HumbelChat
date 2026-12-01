@@ -1334,12 +1334,18 @@ class KBIndexStore:
 
     async def _load_incremental(
         self, on_batch: Callable[[int, int], Any] | None = None
-    ) -> KBVectorIndex:
+    ) -> KBVectorIndex | None:
         """Load from cache, re-embedding only changed/missing files.
 
         Never raises: if the embedding backend is down, the previously
         cached chunks are still returned (minus the stale ones) so RAG
         degrades to "cached subset + keyword fallback" instead of failing.
+
+        Returns ``None`` when NOTHING was reusable and the re-embed failed
+        (P6 #2): persisting an empty index there would delete every cached row
+        (``_persist_upsert`` prunes rows for files the index no longer holds),
+        which is the exact cache-wipe :meth:`_build_fresh` and
+        :meth:`sync_changes` both refuse.
         """
         files = await self._iter_files()
         cached_rows = await self._read_cache_rows_async()
@@ -1368,12 +1374,14 @@ class KBIndexStore:
                 file_hash_by_key[key] = fh
 
         reused = len(entries)
+        embed_failed = False                       # P6 #2
         if to_embed_files:
             try:
                 new_entries, new_embeddings, new_fh = await self._embed_files(
                     to_embed_files, on_batch=on_batch
                 )
             except Exception as exc:
+                embed_failed = True
                 logger.warning(
                     "Incremental update failed (%d file(s) not re-embedded: %s): %s — "
                     "serving %d cached chunk(s) only",
@@ -1391,6 +1399,18 @@ class KBIndexStore:
             logger.info("Cache HIT: %d chunk(s) loaded from disk, 0 API calls", reused)
 
         aligned_hashes = [file_hash_by_key.get(e[2]) for e in entries] if embeddings else None  # P2 #19
+        if embed_failed and reused == 0:
+            # P6 #2: no cached chunk survived and the backend refused to embed
+            # any of them. Writing the empty index here would DELETE every row
+            # in the cache (the upsert prunes rows for files the index no longer
+            # holds), so the next start would have nothing to fall back to. Keep
+            # the cache, hand back nothing, and let the next load retry.
+            logger.warning(
+                "Incremental load: 0 reusable chunk(s) and %d file(s) could not be "
+                "re-embedded — on-disk cache left UNTOUCHED (%s)",
+                len(to_embed_files), self._db_path,
+            )
+            return None
         idx = (KBVectorIndex.from_entries(entries, embeddings, aligned_hashes,
                                           context_lines=self._context_lines)
                if embeddings else KBVectorIndex())
