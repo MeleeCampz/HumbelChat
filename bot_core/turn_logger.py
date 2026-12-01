@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import time
 import unicodedata
@@ -175,10 +174,10 @@ def finish_turn(
         if started_monotonic is not None:
             record["timing_ms"]["total"] = int((time.monotonic() - started_monotonic) * 1000)
 
-        out_dir = Path(AI_TURN_LOG_DIR)
+        out_dir = turns_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         ts_compact = (record.get("ts") or "").replace("-", "").replace(":", "")[:15]
-        path = out_dir / f"{ts_compact}_{_slugify(record.get('user_message', ''))}.json"
+        path = _record_path(out_dir, ts_compact, _slugify(record.get("user_message", "")))
         # Atomic-ish: write .tmp then replace, so a reader never sees partial JSON.
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -207,6 +206,27 @@ def _rotate(out_dir: Path) -> None:
         log.debug("turn record rotation failed: %s", exc)
 
 
+def _record_path(out_dir: Path, ts_compact: str, slug: str) -> Path:
+    """The file for one turn record, never a file another record already occupies.
+
+    The name is a second-resolution timestamp plus a 40-character slug of the user
+    message, so it collides for real: two messages in the same second that share a
+    first 40 characters ("/ai hello there" and "/ai hello there again", or any two
+    asks whose opening is the same) produced the SAME path, and the write replaced
+    the earlier record — the log silently lost the turn it was for (P5 §7).  The
+    slug stays readable; a collision adds ``_2``, ``_3``, … .
+    """
+    path = out_dir / f"{ts_compact}_{slug}.json"
+    n = 2
+    while path.exists():
+        path = out_dir / f"{ts_compact}_{slug}_{n}.json"
+        n += 1
+    return path
+
+
 def turns_dir() -> Path:
-    """The folder holding per-turn records (for tooling/tests)."""
-    return Path(os.getenv("AI_TURN_LOG_DIR") or AI_TURN_LOG_DIR)
+    """The folder holding per-turn records — THE folder :func:`finish_turn` writes
+    into, not a second reading of the environment (P5 §6: this read ``os.getenv``
+    while the writer used the resolved ``AI_TURN_LOG_DIR``, so the two could name
+    different folders and a reader/tool looking at ``turns_dir()`` saw an empty one)."""
+    return Path(AI_TURN_LOG_DIR)
