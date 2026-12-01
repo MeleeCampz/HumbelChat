@@ -163,32 +163,36 @@ def _dir_has_content(dir_path: pathlib.Path) -> bool:
         return False
 
 
-async def _remote_default_branch(url: str, cwd: pathlib.Path) -> str | None:
-    """The remote's own default branch, read BEFORE anything touches the local dir.
+async def _resolve_remote_branch(url: str, cwd: pathlib.Path) -> tuple[str | None, str]:
+    """The remote's default branch, plus a human-readable note about what was found.
 
-    ``ls-remote --symref HEAD`` is the honest answer; a repo whose HEAD points at
-    a missing branch answers nothing, so fall back to its only branch (and to
-    main/master when it has several).  Never guessed from the local side: the
-    vault's branch is whatever the user's other machines push to.
+    ``ls-remote --symref HEAD`` is the honest answer.  A repo whose HEAD points at a
+    missing branch answers nothing, so fall back to its only branch — or to
+    main/master when it has several.  Several branches with no readable HEAD is
+    refused rather than guessed: adopting a campaign vault onto the wrong branch
+    would pull the wrong material into the knowledge base, and the branch a vault
+    syncs is the user's decision, not a coin flip.  Never guessed from the local
+    side either: the vault's branch is whatever the user's other machines push to.
     """
     rc, out = await _git(["ls-remote", "--symref", url, "HEAD"], cwd)
     if rc == 0:
         for line in out.splitlines():
             m = re.match(r"^ref:\s+refs/heads/(\S+)\s", line.strip())
             if m:
-                return m.group(1)
+                return m.group(1), f"branch {m.group(1)}"
     rc, out = await _git(["ls-remote", "--heads", url], cwd)
     if rc != 0:
-        return None
-    names = [line.split("refs/heads/", 1)[1].strip() for line in out.splitlines() if "refs/heads/" in line]
+        return None, f"{_redact(url)} could not be read"
+    names = [line.split("refs/heads/", 1)[1].strip()
+             for line in out.splitlines() if "refs/heads/" in line]
     if not names:
-        return None
+        return None, f"{_redact(url)} has no branches"
     if len(names) == 1:
-        return names[0]
+        return names[0], f"its only branch {names[0]}"
     for preferred in ("main", "master"):
         if preferred in names:
-            return preferred
-    return names[0]
+            return preferred, f"branch {preferred} (of {', '.join(names)})"
+    return None, f"its HEAD points nowhere and it has several branches: {', '.join(names)}"
 
 
 async def _adopt_existing_dir(
@@ -221,10 +225,13 @@ async def _adopt_existing_dir(
     branch: the ``.git`` stays (the next tick retries through the normal
     ``campaign_sync`` path) and no file is touched.
     """
-    branch = await _remote_default_branch(url, dir_path.parent)
+    branch, note = await _resolve_remote_branch(url, dir_path.parent)
     if branch is None:
-        return (f"could not read a branch from {_redact(url)} — the vault folder "
-                f"{dir_path} already holds content and there is nothing to merge it with")
+        # Read the remote BEFORE creating anything local: an adoption that cannot
+        # decide its branch must leave the folder exactly as it found it.
+        return (f"could not adopt {dir_path}: {_redact(url)} has no readable default branch "
+                f"({note}) — set the remote's HEAD (or point the vault at one branch) "
+                "and the next tick will sync it")
 
     rc, err = await _git(["init", "--quiet", "-b", branch], dir_path)
     if rc != 0:
@@ -278,9 +285,9 @@ async def _adopt_existing_dir(
             return f"adopt failed (checkout of origin/{branch}) in {dir_path}: {err or 'unknown error'}"
 
     log.info(
-        "Vault sync: adopted pre-existing content in %s (branch %s, cloned remote history "
+        "Vault sync: adopted pre-existing content in %s (%s, cloned remote history "
         "underneath it; nothing deleted) — %s",
-        dir_path.name, branch, _redact(url).split("@")[-1][:80],
+        dir_path.name, f"branch {branch}", _redact(url).split("@")[-1][:80],
     )
     return None
 

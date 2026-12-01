@@ -15,6 +15,7 @@ import pathlib
 import shutil
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
 
 import pytest
 
@@ -406,6 +407,54 @@ class TestTurnLoggerPaths:
         files = sorted((tmp_path / "turns").glob("*.json"))
         assert len(files) == 2, [f.name for f in files]
 
+    def test_every_recording_step_swallows_garbage(self, monkeypatch, tmp_path):
+        """The four `except Exception` guards are this module's contract — a turn
+        record is diagnostics and must never break the turn that produced it.
+        None of them was covered: a raise added to any of the four would have
+        shipped silently."""
+        monkeypatch.setattr(tl, "AI_TURN_LOG_DIR", str(tmp_path / "turns"))
+        rec = tl.new_turn(channel_id=1, username="u", char_key=None, model="m",
+                          user_message="hello")
+        tl.set_retrieval(rec, attached_files=5, rag_chars=10)                      # list(5)
+        tl.set_prompt(rec, messages=[{"role": "user"}], total_chars="not a number")  # "x" // 4
+        tl.set_agent(rec, trigger="auto",
+                     meta=SimpleNamespace(tool_calls=5, tool_calls_detail=5,
+                                          gathered_context="", errors=""))
+        tl.finish_turn(rec, response_text="answer")
+        files = list((tmp_path / "turns").glob("*.json"))
+        assert len(files) == 1, "the record is still written, just without those sections"
+        body = json.loads(files[0].read_text(encoding="utf-8"))
+        assert body["response"]["text"] == "answer"
+        assert body["retrieval"] is None and body["prompt"] is None and body["agent"] is None, \
+            "the three sections that raised stayed empty; the record itself survived"
+
+    def test_a_record_that_cannot_be_started_returns_none(self, monkeypatch):
+        monkeypatch.setattr(tl, "datetime", None)
+        assert tl.new_turn(channel_id=1, username="u", char_key=None, model="m",
+                           user_message="hello") is None
+
+    def test_rotation_failure_is_not_an_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(tl, "AI_TURN_LOG_DIR", str(tmp_path / "turns"))
+        monkeypatch.setattr(tl, "AI_TURN_LOG_KEEP", "not a number")
+        rec = tl.new_turn(channel_id=1, username="u", char_key=None, model="m",
+                          user_message="hello")
+        tl.finish_turn(rec, response_text="answer")      # rotation raises inside
+        assert list((tmp_path / "turns").glob("*.json")), "the record survives its rotation"
+
+    def test_a_stale_file_that_will_not_delete_is_not_an_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(tl, "AI_TURN_LOG_DIR", str(tmp_path / "turns"))
+        monkeypatch.setattr(tl, "AI_TURN_LOG_KEEP", 1)
+
+        def stubborn(self, *a, **kw):
+            raise OSError("simulated: device busy")
+
+        monkeypatch.setattr(pathlib.Path, "unlink", stubborn)
+        for i in range(3):
+            rec = tl.new_turn(channel_id=1, username="u", char_key=None, model="m",
+                              user_message="same message")
+            tl.finish_turn(rec, response_text=f"r{i}")
+        assert len(list((tmp_path / "turns").glob("*.json"))) == 3, "cleanup is best-effort"
+
 
 # ── §8 — vault_sync cannot clone into the dir the session layer created ────
 # main.py calls load_persisted() (which creates SESSIONS_NOTES_DIR inside the
@@ -432,6 +481,30 @@ async def _make_remote(root: pathlib.Path) -> pathlib.Path:
                  ["push", "-q", "-u", "origin", "main"]):
         rc, out = await vs._git(args, seed)
         assert rc == 0, (args, out)
+    return remote
+
+
+async def _make_remote_with(root: pathlib.Path, branch_names: list[str]) -> pathlib.Path:
+    """A bare remote holding *branch_names* whose HEAD points at a branch it lacks.
+
+    That is the shape ``ls-remote --symref HEAD`` answers nothing for, which is what
+    forces the branch to be resolved from the remote's heads.
+    """
+    remote = root / "remote_multi.git"
+    rc, out = await vs._git(["init", "--bare", "-q", str(remote)], root)
+    assert rc == 0, out
+    seed = root / "seed_multi"
+    seed.mkdir()
+    (seed / "index.md").write_text("# vault home\n", encoding="utf-8")
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=t", "-c", "user.email=t@t.l", "commit", "-q", "-m", "remote"]):
+        rc, out = await vs._git(args, seed)
+        assert rc == 0, (args, out)
+    for name in branch_names:
+        rc, out = await vs._git(["branch", name], seed)
+        assert rc == 0, (name, out)
+        rc, out = await vs._git(["push", "-q", str(remote), name], seed)
+        assert rc == 0, (name, out)
     return remote
 
 
@@ -497,6 +570,149 @@ class TestVaultAdoption:
         assert (vault / "index.md").read_text(encoding="utf-8") == seen
         assert (vault / "session_notes").is_dir(), "an existing checkout is left alone"
 
+    async def test_the_remote_s_only_branch_is_used_when_its_head_points_nowhere(self, tmp_path):
+        """A repo whose HEAD names a branch it does not have answers nothing to
+        ``ls-remote --symref`` — the branch then has to come from its heads, and
+        NOT from whatever ``git init`` defaults to (``master`` against a ``trunk``
+        remote fails every tick)."""
+        remote = await _make_remote_with(tmp_path, ["trunk"])
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
+        rc, branch = await vs._git(["rev-parse", "--abbrev-ref", "HEAD"], vault)
+        assert branch.strip() == "trunk", branch
+        assert (vault / "index.md").is_file()
+
+    async def test_main_is_preferred_when_the_remote_has_several_branches(self, tmp_path):
+        remote = await _make_remote_with(tmp_path, ["dev", "main"])
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
+        rc, branch = await vs._git(["rev-parse", "--abbrev-ref", "HEAD"], vault)
+        assert branch.strip() == "main", branch
+
+    async def test_adoption_refuses_to_guess_between_branches_it_cannot_rank(self, tmp_path):
+        """Several branches and no readable HEAD: pulling the wrong one into the
+        knowledge base is worse than not syncing yet, so refuse and say why."""
+        remote = await _make_remote_with(tmp_path, ["feature", "trunk"])
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        (vault / "session_notes" / "notes.md").write_text("# Session: x\n", encoding="utf-8")
+
+        err = await vs.ensure_cloned(str(remote), vault, two_way=True)
+        assert err is not None and "several branches" in err, err
+        assert "feature" in err and "trunk" in err, "name what it refused to choose between"
+        assert not (vault / ".git").exists(), "refusing must not create a repo"
+        assert (vault / "session_notes" / "notes.md").is_file()
+
+    async def test_a_folder_holding_only_empty_folders_still_gets_the_remote_files(self, tmp_path):
+        """The session layer creates FOLDERS; an empty one is 'non-empty' to
+        ``git clone`` but 'nothing local' to git. Nothing to commit, so the
+        remote's content is taken directly."""
+        remote = await _make_remote(tmp_path)
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes" / "SESSION_01_x").mkdir(parents=True)
+        assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
+        assert (vault / "index.md").is_file() and (vault / "Characters" / "Traxy.md").is_file()
+        assert (vault / "session_notes" / "SESSION_01_x").is_dir()
+
+    async def test_a_local_edit_the_remote_disagrees_with_keeps_the_local_content(self, tmp_path):
+        """Same file on both sides: the rebase conflicts. The local side wins by
+        ruling (the bot's newer session notes must not be replaced by the remote's
+        copy), the repo survives, and the tick reports it for a human."""
+        remote = await _make_remote(tmp_path)
+        vault = tmp_path / "kb" / "campaign_vault"
+        vault.mkdir(parents=True)
+        (vault / "index.md").write_text("# LOCAL version, newer\n", encoding="utf-8")
+
+        err = await vs.ensure_cloned(str(remote), vault, two_way=True)
+        assert err is not None and "conflict" in err, err
+        assert (vault / "index.md").read_text(encoding="utf-8") == "# LOCAL version, newer\n"
+        assert (vault / ".git").is_dir(), "the next tick has to be able to retry"
+        rc, branch = await vs._git(["rev-parse", "--abbrev-ref", "HEAD"], vault)
+        assert branch.strip() == "main", "a correctly named branch, or campaign_sync fails forever"
+
+    async def test_a_git_failure_mid_adoption_is_rolled_back(self, tmp_path, monkeypatch):
+        remote = await _make_remote(tmp_path)
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        (vault / "session_notes" / "notes.md").write_text("# Session: x\n", encoding="utf-8")
+        real = vs._git
+
+        async def failing(args, cwd):
+            if args[0] == "remote":
+                return 128, "simulated: git remote add failed"
+            return await real(args, cwd)
+
+        monkeypatch.setattr(vs, "_git", failing)
+        err = await vs.ensure_cloned(str(remote), vault, two_way=True)
+        assert err is not None and "remote add" in err, err
+        assert not (vault / ".git").exists(), "only the .git this adoption made is removed"
+        assert (vault / "session_notes" / "notes.md").is_file()
+
+    @pytest.mark.parametrize("stage,expected", [
+        ("init", "adopt failed (git init)"),
+        ("status", "adopt failed (git status)"),
+        ("add", "adopt failed (git add)"),
+        ("commit", "adopt failed (git commit)"),
+        ("fetch", "clone failed"),
+        ("reset", "adopt failed (checkout of origin/main)"),
+    ])
+    async def test_each_adoption_failure_is_reported_and_leaves_no_broken_repo(
+            self, tmp_path, monkeypatch, stage, expected):
+        """Every step of an adoption can fail (git, the disk, the remote). Each
+        one must name itself, and must not leave the half-made checkout behind —
+        that would make every later tick skip ``ensure_cloned`` and fail on a
+        repo with no remote."""
+        remote = await _make_remote(tmp_path)
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        if stage != "reset":
+            # 'reset' is the empty-folder branch: nothing local to commit.
+            (vault / "session_notes" / "notes.md").write_text("# Session: x\n", encoding="utf-8")
+        real = vs._git
+
+        async def failing(args, cwd):
+            if args[0] == stage:
+                return 128, f"simulated: git {stage} failed"
+            return await real(args, cwd)
+
+        monkeypatch.setattr(vs, "_git", failing)
+        err = await vs.ensure_cloned(str(remote), vault, two_way=True)
+        assert err is not None and expected in err, err
+        assert not (vault / ".git").exists()
+        assert (vault / "session_notes").is_dir() and (vault / "session_notes").exists()
+
+    async def test_a_remote_with_no_branch_at_all_is_refused(self, tmp_path):
+        """An empty remote (no commits yet) has nothing to adopt ONTO."""
+        remote = tmp_path / "empty.git"
+        rc, out = await vs._git(["init", "--bare", "-q", str(remote)], tmp_path)
+        assert rc == 0, out
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        (vault / "session_notes" / "notes.md").write_text("# Session: x\n", encoding="utf-8")
+
+        err = await vs.ensure_cloned(str(remote), vault, two_way=True)
+        assert err is not None and "no branches" in err, err
+        assert not (vault / ".git").exists()
+        assert (vault / "session_notes" / "notes.md").is_file()
+
+    async def test_a_vault_path_that_is_a_file_reports_a_clone_failure(self, tmp_path):
+        """``_dir_has_content`` must not raise on a path that is not a folder."""
+        target = tmp_path / "kb" / "campaign_vault"
+        target.parent.mkdir(parents=True)
+        target.write_text("not a folder", encoding="utf-8")
+        err = await vs.ensure_cloned(str(tmp_path / "nope.git"), target, two_way=False)
+        assert err is not None and "clone failed" in err, err
+
+    async def test_unpushed_commits_reports_zero_when_the_remote_ref_is_missing(self, tmp_path):
+        remote = await _make_remote(tmp_path)
+        vault = tmp_path / "kb" / "campaign_vault"
+        (vault / "session_notes").mkdir(parents=True)
+        assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
+        assert await vs._unpushed_commits(vault, "nosuchbranch") == 0
+        assert await vs._unpushed_commits(vault, "main") == 0
+
 
 # ── §9 — one malformed queue entry poisoned every future delivery ──────────
 
@@ -545,6 +761,27 @@ class TestNextSessionReminderQueueHardened:
             S.queue_next_session_reminder("not-a-channel", "message")
         with pytest.raises(ValueError):
             S.queue_next_session_reminder(123, "   ")
+        assert S.list_queued_reminders() == []
+
+    @pytest.mark.asyncio
+    async def test_an_empty_reminder_is_refused_by_the_command(self, ix):
+        """§9 at the boundary: the command is where a validation error becomes a
+        sentence the user can act on, not a traceback."""
+        from commands.session_commands import handle_remind_next_session
+        await handle_remind_next_session(ix, "   ")
+        assert any("reminder is empty" in m for m in ix._sent)
+        assert S.list_queued_reminders() == []
+
+    @pytest.mark.asyncio
+    async def test_a_reminder_the_store_rejects_is_said_and_not_stored(self, ix, monkeypatch):
+        from commands.session_commands import handle_remind_next_session
+
+        def refuse(channel_id, message):
+            raise ValueError("channel id is not a number")
+
+        monkeypatch.setattr(S, "queue_next_session_reminder", refuse)
+        await handle_remind_next_session(ix, "a thing")
+        assert any("Could not queue the reminder" in m and "not a number" in m for m in ix._sent)
         assert S.list_queued_reminders() == []
 
 
