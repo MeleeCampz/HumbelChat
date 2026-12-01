@@ -389,3 +389,196 @@ class TestOneSizeCap:
         assert await store.update_single_document(p) is True
         assert "table.csv" in {d.source() for d in store.get_index()._docs}
 
+# ─────────── #5 the fill's model fallback picks the small model ───────────
+
+class TestFillModelChoice:
+
+    @pytest.mark.asyncio
+    async def test_fallback_prefers_the_small_hosted_model(self, monkeypatch):
+        from kb import contextual_gen
+
+        hosted = ["Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf", "llama3.1:8b"]
+        monkeypatch.setattr(contextual_gen, "_defer_log", lambda *a, **k: None)
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "")
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK", True)
+        monkeypatch.setattr("bot_core.ai_client.DEFAULT_MODEL", "not-hosted-model:latest")
+
+        client = object()
+        with patch("bot_core.ai_client._backend_model_ids",
+                   new=AsyncMock(return_value=set(hosted))):
+            ok, picked = await contextual_gen.resolve_fill_model(client, timeout=1)
+
+        assert ok is True
+        assert picked == "llama3.1:8b", (
+            "the fallback returned the alphabetically-first id — the 36-char 70 B "
+            "quantization — while its comment claimed a shortest-name preference"
+        )
+
+    @pytest.mark.asyncio
+    async def test_choice_is_deterministic_whatever_order_the_backend_lists(self, monkeypatch):
+        from kb import contextual_gen
+
+        hosted = ["llama3.1:8b", "Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf"]
+        monkeypatch.setattr(contextual_gen, "_defer_log", lambda *a, **k: None)
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "")
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK", True)
+        monkeypatch.setattr("bot_core.ai_client.DEFAULT_MODEL", "not-hosted-model:latest")
+
+        with patch("bot_core.ai_client._backend_model_ids",
+                   new=AsyncMock(return_value=set(hosted))):
+            ok, picked = await contextual_gen.resolve_fill_model(object(), timeout=1)
+        assert picked == "llama3.1:8b"
+
+    @pytest.mark.asyncio
+    async def test_pinned_model_that_is_not_hosted_still_defers(self, monkeypatch):
+        """The refusal path is unchanged: a pinned id the backend does not host."""
+        from kb import contextual_gen
+
+        notices: list[str] = []
+        monkeypatch.setattr(contextual_gen, "_defer_log",
+                            lambda msg, *a, **k: notices.append(msg % a if a else msg))
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "pinned-but-absent:1")
+
+        with patch("bot_core.ai_client._backend_model_ids",
+                   new=AsyncMock(return_value={"llama3.1:8b"})):
+            ok, picked = await contextual_gen.resolve_fill_model(object(), timeout=1)
+        assert (ok, picked) == (False, None)
+        assert any("round deferred" in n for n in notices)
+
+
+# ─────────── #6 the fill must invalidate the retrieval caches ───────────
+
+def _fill_store(tmp_path):
+    """A duck-typed store whose _index behaves like KBVectorIndex for the caches.
+
+    Three docs, one source file: the fill batches PER FILE, so a fixture spread
+    across files would be two batches and need two replies. Three docs also matter
+    for the lexical leg — BM25's IDF is negative for a term that appears in EVERY
+    document (n=1 → log(0.5/1.5)+1 < 0) and `_lexical_ranking` drops scores ≤ 0,
+    so a one-document corpus can never produce a hit whatever the corpus says.
+    """
+    from kb.vector_db import _DocEntry
+
+    docs = [
+        _DocEntry(display_name="session.md [Old Bridge]",
+                  content="the party met at the old bridge and argued about the toll.",
+                  source_file="session.md",
+                  embedding=[0.1, 0.2, 0.3]),
+        _DocEntry(display_name="session.md [Crossroads]",
+                  content="the crossroads market sold rope, lamps and dried fish.",
+                  source_file="session.md",
+                  embedding=[0.2, 0.1, 0.3]),
+        _DocEntry(display_name="session.md [Night Watch]",
+                  content="toll rules for the bridge guard and who may pass at night.",
+                  source_file="session.md",
+                  embedding=[0.3, 0.2, 0.1]),
+    ]
+    inner = SimpleNamespace(_docs=docs, _mat_cache=None)
+    return SimpleNamespace(
+        _index=inner,
+        _context_lines={},
+        persist_dir=tmp_path,
+        reembed_contextualized=lambda hashes: len(hashes),
+        save_context_lines=lambda ls: (tmp_path / "context_lines.json").write_text(
+            json.dumps(ls, ensure_ascii=False), encoding="utf-8"),
+        reload_context_lines=lambda: None,
+    )
+
+
+def _fake_fill_ai(replies):
+    async def fake_complete(client, *, model, messages, **kw):
+        return replies.pop(0) if replies else "[]"
+
+    return (
+        patch("bot_core.ai_client.complete_text", new=AsyncMock(side_effect=fake_complete)),
+        patch("bot_core.ai_client._make_client", return_value=object()),
+        patch("bot_core.ai_client._validate_model", new=AsyncMock(return_value="m")),
+        patch("bot_core.ai_client._backend_model_ids", new=AsyncMock(return_value=None)),
+    )
+
+
+class TestFillRefreshesRetrievalCaches:
+
+    @pytest.mark.asyncio
+    async def test_bm25_corpus_sees_the_generated_context_line(self, tmp_path):
+        """The lexical leg must rank the FRAMED passage, not the pre-fill one."""
+        import kb.retrievers as R
+        from kb.contextual_gen import generate_missing_context_lines
+
+        store = _fill_store(tmp_path)
+        inner = store._index
+
+        # Warm the lexical caches BEFORE the fill, exactly as a boot does
+        # (KBIndexStore.load → _warm_retrieval_caches). _get_bm25 reuses its corpus
+        # while `cache[1] is docs and cache[2] == len(docs)`, so a fill that only
+        # mutates entries keeps the pre-fill corpus alive for the process's life.
+        warm = R._lexical_ranking(inner, "bridge toll", 5)
+        assert warm and not any("zephyrtoll" in t[1] for t in warm)
+
+        p1, p2, p3, p4 = _fake_fill_ai([
+            '["Session 7 of Humblewood: zephyrtoll framing", "second framing line", "third framing line"]',
+        ])
+        with p1, p2, p3, p4:
+            n = await generate_missing_context_lines(
+                store, batch_pause=0, reembed=False,
+            )
+        assert n == 3
+        assert all(d.context_line for d in inner._docs), "the fill wrote no line"
+
+        hits = R._lexical_ranking(inner, "zephyrtoll", 5)
+        assert hits, (
+            "BM25 still ranks the pre-fill passage: the fill mutated context_line "
+            "in place, so neither _mat_cache nor the retrievers' BM25 cache rebuilt"
+        )
+        assert "zephyrtoll" in hits[0][1]
+
+    @pytest.mark.asyncio
+    async def test_doc_list_object_is_replaced_after_a_fill(self, tmp_path):
+        from kb.contextual_gen import generate_missing_context_lines
+
+        store = _fill_store(tmp_path)
+        before = store._index._docs
+        p1, p2, p3, p4 = _fake_fill_ai(['["a framing line", "b framing line", "c framing line"]'])
+        with p1, p2, p3, p4:
+            await generate_missing_context_lines(store, batch_pause=0, reembed=False)
+        assert store._index._docs is not before, (
+            "the retrieval caches key on the doc-list identity; mutating entries in "
+            "place leaves every cache serving the old passages"
+        )
+
+
+# ───────────── #7 no sleep after the final failed attempt ─────────────
+
+class TestFillRetrySleeps:
+
+    @pytest.mark.asyncio
+    async def test_failed_batch_sleeps_only_between_attempts(self, tmp_path, monkeypatch):
+        from kb import contextual_gen
+
+        slept: list[float] = []
+
+        async def fake_sleep(delay, *a, **k):
+            slept.append(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+        store = _fill_store(tmp_path)
+        async def boom(client, *, model, messages, **kw):
+            raise RuntimeError("backend down")
+
+        with patch("bot_core.ai_client.complete_text", new=AsyncMock(side_effect=boom)), \
+             patch("bot_core.ai_client._make_client", return_value=object()), \
+             patch("bot_core.ai_client._validate_model", new=AsyncMock(return_value="m")), \
+             patch("bot_core.ai_client._backend_model_ids", new=AsyncMock(return_value=None)):
+            n = await contextual_gen.generate_missing_context_lines(
+                store, batch_pause=0, reembed=False,
+            )
+
+        assert n == 0
+        assert slept == [3, 6], (
+            f"3 attempts must sleep twice, not three times — got {slept}. The old "
+            "loop slept 3+6+9 = 18 s per batch on a dead backend, per batch, while "
+            "holding the fill task open"
+        )
+
+

@@ -162,9 +162,23 @@ async def resolve_fill_model(client: Any, timeout: float | None = None) -> tuple
             want, ", ".join(ids[:5]),
         )
         return False, None
-    # Fallback: a real hosted id beats a guessed one. Prefer the shortest name —
-    # long ids are usually quantization variants of the same deployment.
-    return True, ids[0]
+    # Fallback: a real hosted id beats a guessed one. Pick the id with the fewest
+    # path separators and the shortest tag — "llama3.1:8b" over
+    # "Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf".
+    #
+    # P6 #5: the code used to ``return True, ids[0]``, i.e. whatever order the
+    # backend's /models happened to list, while this comment claimed a shortest-name
+    # preference and the module docstring claimed "first hosted model id". On a
+    # backend hosting two models the fill silently ran on whichever was listed
+    # first — measured here: a 36-char 70 B quantization beat an 11-char 8 B tag.
+    # The choice is now explicit, deterministic, and logged.
+    pick = sorted(ids, key=lambda m: (m.count("/"), len(m.split(":")[-1]), len(m)))[0]
+    _defer_log(
+        "Contextual fill model fallback: '%s' is not hosted; %d model(s) are — using "
+        "'%s' (deterministic pick: fewest path separators, then shortest tag)",
+        want, len(ids), pick,
+    )
+    return True, pick
 
 
 async def generate_missing_context_lines(
@@ -214,6 +228,7 @@ async def generate_missing_context_lines(
         return 0
 
     # Group consecutive chunks by source file so each prompt stays on one file.
+    mutated = False                       # P6 #6: any context_line written
     batches: list[list[Any]] = []
     cur: list[Any] = []
     cur_file: str | None = None
@@ -272,7 +287,8 @@ async def generate_missing_context_lines(
         )
         prompt = BATCH_PROMPT.format(file_path=file_path, chunks_block=chunks_block, n=len(batch))
         ok = False
-        for attempt in range(3):
+        _ATTEMPTS = 3
+        for attempt in range(_ATTEMPTS):
             if should_stop is not None and should_stop():
                 return generated
             try:
@@ -306,14 +322,28 @@ async def generate_missing_context_lines(
                             # GPU flipped to image mode mid-fill, …).
                             pending_reembed |= batch_hashes
                     generated += len(batch)
+                    mutated = True
                     ok = True
                     break
                 log.warning("Contextual fill batch %d: bad reply shape (%s vs %d) — retrying",
                            bi, f"{len(lines)}" if lines else "none", len(batch))
             except Exception as exc:  # noqa: BLE001 — data, never fatal
-                log.warning("Contextual fill batch %d: attempt %d failed: %r — retrying",
-                            bi, attempt + 1, exc)
-                await asyncio.sleep(3 * (attempt + 1))
+                # P6 #7: no sleep after the FINAL attempt. The old code slept
+                # 3 + 6 + 9 s on a dead backend for EVERY batch (18 s per batch)
+                # before giving up — inside a task that starts 90 s after boot and
+                # runs while the RAG card is held.
+                if attempt + 1 < _ATTEMPTS:
+                    log.warning(
+                        "Contextual fill batch %d: attempt %d failed: %r — retrying",
+                        bi, attempt + 1, exc,
+                    )
+                    await asyncio.sleep(3 * (attempt + 1))
+                else:
+                    log.warning(
+                        "Contextual fill batch %d: attempt %d failed: %r — no attempts "
+                        "left (%d), giving up on this batch (resumable later)",
+                        bi, attempt + 1, exc, _ATTEMPTS,
+                    )
         if not ok:
             log.warning("Contextual fill batch %d: giving up on %d chunk(s) (resumable later)",
                         bi, len(batch))
@@ -333,6 +363,34 @@ async def generate_missing_context_lines(
             )
     if reembed_fn is not None:
         log.info("Contextual fill: %d chunk(s) re-embedded with their new context line.", reembedded)
+    if mutated:
+        # P6 #6: the fill wrote context_line ONTO THE LIVE _DocEntry objects. The
+        # retrieval caches key on the DOC-LIST OBJECT + its length —
+        # KBVectorIndex._ensure_matrix (P2 #17) and kb.retrievers._get_bm25 both
+        # cache by identity — and kb/index.py::_reembed_window states the house
+        # rule out loud: "Replace the DOC LIST OBJECT, don't mutate entries in
+        # place". The fill was the one path that broke it: reload_context_lines()
+        # rebuilds the name map only, so the lexical leg kept ranking the PRE-FILL
+        # passage (no "Session 7 of …" framing to match) for the life of the
+        # process whenever the re-embed that normally replaces the list did not
+        # run — reembed=False, a downed embedder, or the GPU flipped to image mode
+        # mid-fill (all three are named failure modes in this function).
+        try:
+            if index._index is inner:
+                inner._docs = list(inner._docs)   # new object → caches rebuild
+                inner._mat_cache = None           # belt-and-braces, same as _reembed_window
+            warm = getattr(index, "_warm_retrieval_caches", None)
+            if warm is not None:
+                result = warm(inner)
+                if inspect.isawaitable(result):
+                    await result
+            log.info(
+                "Contextual fill: doc list replaced so BM25/matrix see the new "
+                "passages (%d line(s) applied)", generated,
+            )
+        except Exception as exc:  # noqa: BLE001 — stale caches are not fatal to the fill
+            log.warning("Contextual fill: could not refresh retrieval caches: %r", exc)
+
     return generated
 
 
