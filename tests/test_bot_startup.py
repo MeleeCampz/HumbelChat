@@ -33,13 +33,21 @@ def test_bot_starts_without_startup_error():
             # Import the main module (triggers all module-level setup)
             import main  # noqa: F401
 
-    # Now verify _CHAR_CHOICES was built successfully and has .name attributes
-    from main import _CHAR_CHOICES
+    # The character choices the /ai command was registered with (P10 restructure:
+    # they are built by commands/registration.py at registration time, not by
+    # main.py). This is the shape the original bug report was about: a choice list
+    # built by reading the registry through get_character_choices(), so every entry
+    # has .name/.value.
+    import main
 
-    assert len(_CHAR_CHOICES) > 0, "_CHAR_CHOICES should not be empty"
-    for c in _CHAR_CHOICES:
-        assert hasattr(c, "name"), f"_CHAR_CHOICES item {c} missing 'name' attribute"
-        assert hasattr(c, "value"), f"_CHAR_CHOICES item {c} missing 'value' attribute"
+    ai = next(c for c in main.bot.tree.get_commands() if c.name == "ai")
+    param = next(p for p in ai.parameters if p.name == "character")
+    choices = list(param.choices or [])
+
+    assert choices, "the /ai command was registered with no character choices"
+    for c in choices:
+        assert hasattr(c, "name"), f"choice {c!r} missing 'name'"
+        assert hasattr(c, "value"), f"choice {c!r} missing 'value'"
 
 
 def test_on_ready_does_not_raise():
