@@ -11,6 +11,7 @@ import logging
 import os
 import pathlib
 import threading
+from typing import Any
 
 log = logging.getLogger("bot.history")
 
@@ -29,7 +30,6 @@ _DEFAULT_PERSIST_PATH = _REPO_ROOT / "data" / "history.json"
 
 _persist_path: pathlib.Path | None = None
 _persist_lock = threading.Lock()
-_persist_warned = False
 
 
 def _get_persist_path() -> pathlib.Path | None:
@@ -87,46 +87,122 @@ def _parse_id_key(raw: str) -> int | None:
     return int(raw)
 
 
+def _valid_messages(rid: str, msgs: Any) -> list[dict[str, str]] | None:
+    """Validate one channel's message list, or reject the whole channel.
+
+    What comes off disk goes straight into the live conversation: `get_history`
+    hands the list to the AI request builder, and nothing checked it.  A channel
+    hand-edited to `"hand edited"` reported `get_message_count() == 11` (the
+    length of the STRING) and fed its characters to the model as turns; a message
+    of `{"role": null, "content": 7}` reached the completion request, which
+    Discord-side errors cannot help with.  Same class as the reminder store: an
+    unvalidated field read straight out of a JSON file.
+
+    Per-entry rather than per-file: one bad turn drops that turn, a channel whose
+    container is not a list drops that channel, and neither takes the load down.
+    """
+    if not isinstance(msgs, list):
+        log.warning("history %s: message list is %s — channel dropped",
+                    rid, type(msgs).__name__)
+        return None
+
+    out: list[dict[str, str]] = []
+    dropped = 0
+    for entry in msgs:
+        if not isinstance(entry, dict):
+            dropped += 1
+            continue
+        role, content = entry.get("role"), entry.get("content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            dropped += 1
+            continue
+        out.append({"role": role, "content": content})
+    if dropped:
+        log.warning("history %s: dropped %d malformed turn(s) of %d", rid, dropped, len(msgs))
+    return out
+
+
 def load_persisted() -> None:
-    """Load persisted state (if any) into memory. Safe to call repeatedly."""
-    global _persist_warned
+    """Load persisted state (if any) into memory. Safe to call repeatedly.
+
+    NEVER raises.  main.py calls this at module level, so an exception here is
+    not a degraded feature — it is a bot that does not start.  A truncated,
+    hand-edited or legacy-shaped file used to do exactly that: a top-level JSON
+    array (what a partially-written file looks like) reached `payload.get(...)`
+    and raised ``AttributeError: 'list' object has no attribute 'get'`` out of
+    the import, taking every command with it.
+    """
     path = _get_persist_path()
     if path is None:
         return
     if not path.exists():
         return
     try:
-        raw = path.read_text(encoding="utf-8")
-        payload = json.loads(raw)
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
-        _persist_warned = True
         log.warning("Could not load persisted history from %s: %s", path, e)
         return
+    if not isinstance(payload, dict):
+        log.warning("Could not load persisted history from %s: expected an object, got %s — "
+                    "starting with empty history instead of failing to start",
+                    path, type(payload).__name__)
+        return
+
     loaded_channels = 0
+    dropped_channels = 0
     # Per-entry guards: one malformed key must never abort the rest of the
     # load (see _parse_id_key docstring for the historical bug).
-    for g_str, ch in payload.get("history", {}).items():
-        try:
-            g, c = _parse_id_key(g_str), None
-        except ValueError:
-            log.warning("Skipping history entry with bad guild key %r", g_str)
-            continue
-        for c_str, msgs in ch.items():
+    history = payload.get("history")
+    if isinstance(history, dict):
+        for g_str, ch in history.items():
             try:
-                c = _parse_id_key(c_str)
+                g, c = _parse_id_key(g_str), None
             except ValueError:
-                log.warning("Skipping history entry with bad channel key %r", c_str)
+                log.warning("Skipping history entry with bad guild key %r", g_str)
+                dropped_channels += 1
                 continue
-            _chat_history.setdefault(g, {})[c] = msgs
-            loaded_channels += 1
-    for key, char_key in payload.get("active_characters", {}).items():
-        try:
-            g_str, c_str = key.rsplit(":", 1)
-            g, c = _parse_id_key(g_str), _parse_id_key(c_str)
-        except (ValueError):
-            log.warning("Skipping active-character entry with bad key %r", key)
-            continue
-        _active_characters[(g, c)] = char_key
+            if not isinstance(ch, dict):
+                log.warning("Skipping history entry for guild %r: expected per-channel objects, got %s",
+                            g_str, type(ch).__name__)
+                dropped_channels += 1
+                continue
+            for c_str, msgs in ch.items():
+                try:
+                    c = _parse_id_key(c_str)
+                except ValueError:
+                    log.warning("Skipping history entry with bad channel key %r", c_str)
+                    dropped_channels += 1
+                    continue
+                valid = _valid_messages(c_str, msgs)
+                if valid is None:
+                    dropped_channels += 1
+                    continue
+                _chat_history.setdefault(g, {})[c] = valid
+                loaded_channels += 1
+    elif history is not None:
+        log.warning("Ignoring persisted 'history' field: expected an object, got %s",
+                    type(history).__name__)
+
+    active = payload.get("active_characters")
+    if isinstance(active, dict):
+        for key, char_key in active.items():
+            try:
+                g_str, c_str = key.rsplit(":", 1)
+                g, c = _parse_id_key(g_str), _parse_id_key(c_str)
+            except ValueError:
+                log.warning("Skipping active-character entry with bad key %r", key)
+                continue
+            if not isinstance(char_key, str) or not char_key:
+                log.warning("Skipping active-character entry %s: value is %s",
+                            key, type(char_key).__name__)
+                continue
+            _active_characters[(g, c)] = char_key
+    elif active is not None:
+        log.warning("Ignoring persisted 'active_characters' field: expected an object, got %s",
+                    type(active).__name__)
+
+    if dropped_channels:
+        log.warning("Dropped %d malformed history entr(ies) while loading", dropped_channels)
     log.info("Loaded persisted history from %s (%d channel(s))", path, loaded_channels)
 
 
