@@ -321,7 +321,7 @@ class Embedder:
         # Local (in-process CPU) backend: encode off the event loop. Deterministic
         # and fast, so no HTTP batching/endpoint probing is needed.
         if self._use_local:
-            out = await asyncio.to_thread(self._local_encode, list(texts))
+            out = await asyncio.to_thread(self._local_encode_checked, list(texts))
             await _emit_progress(on_batch, len(texts), len(texts))
             return out
 
@@ -333,7 +333,7 @@ class Embedder:
                     "Backend /embeddings failed (%s); falling back to local CPU for %d text(s).",
                     exc, len(texts),
                 )
-                out = await asyncio.to_thread(self._local_encode, list(texts))
+                out = await asyncio.to_thread(self._local_encode_checked, list(texts))
                 await _emit_progress(on_batch, len(texts), len(texts))
                 return out
             raise
@@ -376,7 +376,7 @@ class Embedder:
                     "Backend failed for a %d-text batch (%s); embedding that batch locally.",
                     len(batch), exc,
                 )
-                vectors = await asyncio.to_thread(self._local_encode, list(batch))
+                vectors = await asyncio.to_thread(self._local_encode_checked, list(batch))
             for idx, vec in enumerate(vectors):
                 all_embeddings[seen[batch[idx]]] = vec
             await _emit_progress(on_batch, min(i + len(batch), total), total)
@@ -388,6 +388,29 @@ class Embedder:
         return result
 
     # ── HTTP helpers ───────────────────────────────────────────────────
+
+    def _local_encode_checked(self, texts: list[str]) -> list[list[float]]:
+        """Local encode, with every failure reported as :class:`EmbeddingError`.
+
+        P6 #9: ``encode()``'s own contract is "raises EmbeddingError on persistent
+        backend failure (caller should fall back to keyword search)", and the
+        fallback was documented as the safe path. But the three local call sites
+        ran :meth:`_local_encode` — ``_get_local_model()`` + ``model.encode()`` +
+        numpy — bare, so a missing/incompatible/broken in-process model escaped as
+        ImportError / RuntimeError / ValueError instead: a different class from the
+        one promised, thrown by the one path the docstring said was safe. A caller
+        that traps EmbeddingError (the documented degraded path) propagates it to
+        the user instead of degrading.
+        """
+        try:
+            return self._local_encode(texts)
+        except EmbeddingError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — classified here on purpose
+            raise EmbeddingError(
+                f"Local (in-process) embedding failed for {len(texts)} text(s): "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
 
     def _local_encode(self, texts: list[str]) -> list[list[float]]:
         """Embed *texts* with the in-process model. Synchronous — call via to_thread.

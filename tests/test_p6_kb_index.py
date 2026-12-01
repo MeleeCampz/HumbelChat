@@ -657,3 +657,47 @@ class TestRenameDetection:
             "pairing was lost entirely instead of falling back to raw text"
         )
 
+# ───────────── #9 the local fallback raises EmbeddingError ─────────────
+
+class TestLocalEncodeFailureIsClassified:
+
+    @pytest.mark.asyncio
+    async def test_local_backend_failure_raises_embedding_error(self):
+        from kb.embedder import Embedder, EmbeddingError
+
+        emb = Embedder(model_name="m", backend="remote")
+        emb._use_local = True                    # the in-process backend is chosen
+        with patch.object(Embedder, "_local_encode",
+                          side_effect=RuntimeError("no in-process model available")):
+            with pytest.raises(EmbeddingError, match="Local"):
+                await emb.encode(["some text"])
+
+    @pytest.mark.asyncio
+    async def test_per_batch_local_fallback_failure_raises_embedding_error(self):
+        from kb.embedder import Embedder, EmbeddingError
+
+        emb = Embedder(model_name="m", backend="remote", fallback_local=True)
+        with patch.object(Embedder, "_call_api",
+                          side_effect=EmbeddingError("backend down")), \
+             patch("kb.embedder._local_available", return_value=True), \
+             patch.object(Embedder, "_local_encode",
+                          side_effect=ImportError("sentence_transformers missing")):
+            with pytest.raises(EmbeddingError, match="Local") as ei:
+                await emb.encode(["some text"])
+        assert isinstance(ei.value.__cause__, ImportError), (
+            "the real cause (an ImportError out of the in-process model) must stay "
+            "in the chain — the log line is what a human reads"
+        )
+
+    def test_embedding_error_is_an_exception_with_a_cause_chain(self):
+        from kb.embedder import Embedder, EmbeddingError
+
+        emb = Embedder(model_name="m", backend="local")
+        with patch.object(Embedder, "_local_encode", side_effect=ValueError("bad model")):
+            with pytest.raises(EmbeddingError) as ei:
+                emb._local_encode_checked(["t"])
+        assert isinstance(ei.value.__cause__, ValueError), (
+            "the original failure must stay reachable for the log line"
+        )
+
+
