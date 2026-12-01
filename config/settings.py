@@ -1172,7 +1172,21 @@ MAX_INPUT_CHARS: int = _loud_zero(
 #  RATE LIMITING
 # ════════════════════════════════════
 # Max AI requests per user in a sliding window.
-AI_RATE_LIMIT_MAX: int = _safe_int(os.getenv("AI_RATE_LIMIT_MAX"), 5)
-AI_RATE_LIMIT_WINDOW: int = _safe_int(os.getenv("AI_RATE_LIMIT_WINDOW"), 60)
+# Both accept 0, and neither means "off" in the limiter: MAX=0 refuses EVERY AI
+# request on the first turn of the window (``len(hits) >= 0`` is always true),
+# WINDOW=0 prunes every previous hit, so the limiter lets everything through.
+# A negative MAX is worse than 0 in effect but reads as a typo. The values are
+# kept (an operator who set 0 meant something) — the silence is what _loud_zero
+# removes (P4, same pattern as the RAG counts).
+AI_RATE_LIMIT_MAX: int = _loud_zero(
+    "AI_RATE_LIMIT_MAX",
+    _safe_int(os.getenv("AI_RATE_LIMIT_MAX"), 5),
+    "EVERY AI request is refused as rate-limited (bot_core/ai_client.py::_SlidingWindowRateLimiter.check).",
+)
+AI_RATE_LIMIT_WINDOW: int = _loud_zero(
+    "AI_RATE_LIMIT_WINDOW",
+    _safe_int(os.getenv("AI_RATE_LIMIT_WINDOW"), 60),
+    "the per-user AI rate limit lets every request through (no hit survives the window).",
+)
 
 

@@ -363,3 +363,39 @@ def _client_with_stream(monkeypatch, stream) -> tuple[MagicMock, _SlowStream]:
     return client, stream
 
 
+class TestRateLimitKnobZeroMeansWhatItDoes:
+    """What the two rate-limit knobs actually do at 0 (pinned alongside the
+    startup warning added in tests/test_config_settings.py)."""
+
+    def test_zero_max_refuses_every_request_instead_of_crashing(self):
+        """``len(timestamps) >= 0`` is always true, so the limiter ran its
+        refusal branch on an EMPTY window and died in ``min()`` —
+        ``ValueError: min() iterable argument is empty`` on the first request
+        of every user. A knob set to 0 was a crash, not a limit."""
+        limiter = ac._SlidingWindowRateLimiter(0, 60)
+        with pytest.raises(errors.RateLimitError) as ei:
+            limiter.check("user-1")
+        assert ei.value.retry_after == 60
+
+    def test_zero_window_lets_every_request_through(self):
+        """No hit survives a zero window, so the limiter never trips."""
+        limiter = ac._SlidingWindowRateLimiter(2, 0)
+        for _ in range(5):
+            limiter.check("user-1")  # no RateLimitError
+
+    def test_a_normal_pair_still_limits(self):
+        limiter = ac._SlidingWindowRateLimiter(2, 60)
+        limiter.check("user-1")
+        limiter.check("user-1")
+        with pytest.raises(errors.RateLimitError) as ei:
+            limiter.check("user-1")
+        assert 1 <= ei.value.retry_after <= 60
+
+    def test_another_user_is_not_punished_for_the_first(self):
+        limiter = ac._SlidingWindowRateLimiter(1, 60)
+        limiter.check("user-1")
+        with pytest.raises(errors.RateLimitError):
+            limiter.check("user-1")
+        limiter.check("user-2")  # independent key
+
+

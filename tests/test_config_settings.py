@@ -143,6 +143,12 @@ LOUD_ZERO = [
     "LAST_SESSION_MAX_CHARS",
     "SESSION_IMAGE_MAX_MOMENTS",
     "MAX_INPUT_CHARS",
+    # P4: the AI rate limiter accepts both, and neither zero means "off" —
+    # MAX=0 refuses every request on the FIRST turn, WINDOW=0 lets everything
+    # through. See TestRateLimitKnobZeroMeansWhatItDoes in
+    # tests/test_p4_ai_call_layer.py for what each one actually does.
+    "AI_RATE_LIMIT_MAX",
+    "AI_RATE_LIMIT_WINDOW",
 ]
 
 

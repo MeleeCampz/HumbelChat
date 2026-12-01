@@ -135,6 +135,14 @@ class _SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - self._window
         timestamps = [t for t in self._hits.get(key, []) if t > cutoff]
+        if self._max <= 0:
+            # AI_RATE_LIMIT_MAX=0 is not "unlimited": ``len(timestamps) >= 0``
+            # is always true, so the rule below ran on an EMPTY window and died
+            # in min() with "iterable argument is empty" — a misconfigured knob
+            # became an unhandled crash on every user's first request. 0 means
+            # "nothing", so refuse it the way a limit is refused. (P4; the
+            # knob itself is now also reported at startup by _loud_zero.)
+            raise RateLimitError(key, max(1, self._window))
         if len(timestamps) >= self._max:
             earliest = min(timestamps)
             retry_after = max(1, int(earliest + self._window - now))
