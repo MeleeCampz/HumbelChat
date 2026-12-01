@@ -14,7 +14,6 @@ import os
 
 import pytest
 
-import config
 import config.settings as settings
 
 
