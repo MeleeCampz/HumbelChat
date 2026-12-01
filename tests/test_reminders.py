@@ -170,3 +170,65 @@ class TestP1_15DelayCap:
         joined = " ".join(ix._sent)
         assert "max I can schedule" not in joined
         assert "2 hour" in joined
+
+
+class TestStoreEntryValidation:
+    """The store is a hand-editable JSON file that also holds entries written by
+    older builds, and nothing checked what came out of it. rearm_pending_reminders
+    read ``int(info["fires_at"])`` straight from the file, so ONE legacy or
+    mistyped entry raised out of on_ready and NO reminder was re-armed that
+    boot — the valid ones included."""
+
+    def _write(self, path, payload):
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    async def test_a_legacy_entry_does_not_abort_the_rearm(self, store_path):
+        good = {
+            "channel_id": 5, "message": "valid one", "delay_sec": 60,
+            "fires_at": time.time() + 60, "created_at": time.time(), "fired": False,
+        }
+        legacy = {"channel_id": 5, "message": "written by an older build", "delay_sec": 60}
+        self._write(store_path, {"legacy1": legacy, "good1": good})
+
+        rearmed = R.rearm_pending_reminders()
+
+        assert rearmed == 1, "the valid reminder must still be re-armed"
+        assert "legacy1" not in R._reminders
+        R.cancel_pending_tasks()
+
+    async def test_malformed_entries_are_dropped_and_said_out_loud(self, store_path, caplog):
+        self._write(store_path, {
+            "not_a_dict": ["channel_id", 5],
+            "no_channel": {"message": "hi", "fires_at": time.time() + 60},
+            "bad_channel": {"channel_id": "not-a-snowflake", "message": "hi",
+                            "fires_at": time.time() + 60},
+            "no_message": {"channel_id": 5, "fires_at": time.time() + 60},
+            "empty_message": {"channel_id": 5, "message": "   ", "fires_at": time.time() + 60},
+            "no_fires_at": {"channel_id": 5, "message": "hi"},
+        })
+        with caplog.at_level("WARNING", logger="bot.reminders"):
+            R._load()
+
+        assert R._reminders == {}
+        text = caplog.text
+        for rid in ("not_a_dict", "no_channel", "bad_channel", "no_message",
+                    "empty_message", "no_fires_at"):
+            assert rid in text, f"{rid} was dropped silently"
+
+    async def test_hand_edited_numbers_are_accepted_not_rejected(self, store_path):
+        """The file is edited by hand: "1730000000.5" is a typo nobody should
+        lose a reminder over, while "soon" is not a deadline."""
+        self._write(store_path, {
+            "hand": {"channel_id": "42", "message": "typed by hand",
+                     "fires_at": str(time.time() + 60), "fired": False},
+        })
+        assert R.rearm_pending_reminders() == 1
+        entry = R._reminders["hand"]
+        assert entry["channel_id"] == 42 and isinstance(entry["fires_at"], float)
+        R.cancel_pending_tasks()
+
+    async def test_a_garbage_deadline_is_dropped(self, store_path, caplog):
+        self._write(store_path, {"soon": {"channel_id": 5, "message": "hi", "fires_at": "soon"}})
+        with caplog.at_level("WARNING", logger="bot.reminders"):
+            assert R.rearm_pending_reminders() == 0
+        assert "soon" in caplog.text

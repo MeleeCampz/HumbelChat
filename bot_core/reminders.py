@@ -110,8 +110,90 @@ def _save() -> None:
             tmp.write_text(json.dumps(_reminders, ensure_ascii=False, indent=2),
                            encoding="utf-8")
             os.replace(tmp, path)
-        except Exception as e:
+        except (OSError, TypeError, ValueError) as e:
+            # The three ways a JSON file write can fail (disk, a value json.dumps
+            # cannot serialise, an encoding problem).  Anything else is a bug in
+            # this module and must raise, not be logged as a storage warning.
             log.warning("Failed to persist reminders: %s", e)
+
+
+def _as_number(value: Any) -> float | None:
+    """Coerce a stored number, accepting what a hand-edited JSON file produces.
+
+    ``"1764000000.5"`` is a typo someone typed into the file by hand and is not a
+    reason to lose a reminder; ``"soon"`` is not a deadline.  Booleans are
+    rejected explicitly — ``True`` is an ``int`` in Python and would otherwise
+    arm a reminder for 1970.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _validate_entry(rid: str, raw: Any) -> dict[str, Any] | None:
+    """Normalise one stored reminder, or reject it (and say why).
+
+    The store is a hand-editable JSON file (``data/reminders.json``) that also
+    carries entries written by OLDER builds, and until now nothing checked what
+    came out of it: ``rearm_pending_reminders`` did ``int(info["fires_at"])``
+    straight from the file, so a single legacy or mistyped entry raised
+    ``KeyError``/``TypeError`` out of ``on_ready`` and NO reminder was re-armed
+    that boot — valid ones included.  The same raw entry reaches ``/reminders``
+    formatting and the delete path.
+
+    Rejecting is loud rather than silent: a reminder the bot refuses to arm is
+    something the operator can only find in the log.
+    """
+    if not isinstance(raw, dict):
+        log.warning("reminder %s: store entry is %s, not an object — dropped", rid, type(raw).__name__)
+        return None
+
+    out: dict[str, Any] = dict(raw)
+
+    # A snowflake must NOT go through float(): Discord ids are ~1e18 and a
+    # double is exact only to 2^53 (~9e15), so coercing one would silently
+    # rewrite the channel.  int() on an int or a digit string is exact.
+    raw_cid = raw.get("channel_id")
+    if isinstance(raw_cid, bool) or not isinstance(raw_cid, (int, str)):
+        log.warning("reminder %s: no usable channel_id (%r) — dropped", rid, raw_cid)
+        return None
+    try:
+        channel_id = int(raw_cid)
+    except ValueError:
+        log.warning("reminder %s: no usable channel_id (%r) — dropped", rid, raw_cid)
+        return None
+    if channel_id <= 0:
+        log.warning("reminder %s: channel_id %s is not a snowflake — dropped", rid, channel_id)
+        return None
+    out["channel_id"] = channel_id
+
+    message = raw.get("message")
+    if not isinstance(message, str) or not message.strip():
+        log.warning("reminder %s: message is %s — dropped", rid, type(message).__name__)
+        return None
+    out["message"] = message
+
+    fires_at = _as_number(raw.get("fires_at"))
+    if fires_at is None:
+        log.warning("reminder %s: no usable fires_at (%r) — dropped", rid, raw.get("fires_at"))
+        return None
+    out["fires_at"] = fires_at
+
+    # The rest are optional bookkeeping: coerce what is there, default what is
+    # missing, and never let a cosmetic field drop a real reminder.
+    delay = _as_number(raw.get("delay_sec"))
+    out["delay_sec"] = int(delay) if delay is not None else 0
+    out["fired"] = bool(raw.get("fired", False))
+    attempts = _as_number(raw.get("attempts"))
+    out["attempts"] = int(attempts) if attempts is not None else 0
+    return out
 
 
 def _load() -> None:
@@ -120,11 +202,28 @@ def _load() -> None:
         return
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        _reminders.clear()
-        _reminders.update(raw)
-        log.info("Loaded %d persisted reminder(s)", len(_reminders))
-    except Exception as e:
+    except (OSError, ValueError) as e:
+        # Unreadable file, truncated JSON, bad encoding (both JSONDecodeError and
+        # UnicodeDecodeError are ValueError).  A store problem is logged and the
+        # bot starts with an empty store; a bug is not swallowed.
         log.warning("Could not load reminders file: %s", e)
+        return
+    if not isinstance(raw, dict):
+        log.warning("Could not load reminders file: expected an object, got %s",
+                    type(raw).__name__)
+        return
+
+    valid: dict[str, dict[str, Any]] = {}
+    for rid, entry in raw.items():
+        ok = _validate_entry(str(rid), entry)
+        if ok is not None:
+            valid[str(rid)] = ok
+    dropped = len(raw) - len(valid)
+    _reminders.clear()
+    _reminders.update(valid)
+    if dropped:
+        log.warning("Dropped %d malformed reminder entr(ies) while loading", dropped)
+    log.info("Loaded %d persisted reminder(s)", len(_reminders))
 
 
 def _resolve_bot() -> discord.Client | None:
