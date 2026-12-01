@@ -29,6 +29,49 @@ from utils.response_splitter import DISCORD_MSG_LIMIT, split_long_message
 
 log = logging.getLogger("bot.delivery")
 
+# --------------------------------------------------------------------------
+# Two policies every send in this module carries, declared at the TOP because
+# they are DEFAULT ARGUMENTS: Python evaluates a default when the def runs, so a
+# constant written 300 lines further down is a NameError at import — the first
+# time this was written, ten test modules failed to collect for exactly that
+# reason.
+# --------------------------------------------------------------------------
+
+#: Mentions Discord may expand in anything this bot sends. Until the P9 commands
+#: sweep the word ``AllowedMentions`` appeared nowhere in `bot_core/`, `commands/`,
+#: `utils/` or `main.py`, so Discord's own default applied: every form is
+#: expandable, in every message, from every command option and every table cell.
+#: A slash option typed ``<@123456789>`` was measured coming back out of
+#: ``/character`` as a live ping of that user.
+#: The bot-wide default on ``commands.Bot(...)`` is the other half of this policy
+#: and lands with main.py (P10); this is the half the delivery layer can enforce
+#: today, on the sends it owns.
+DEFAULT_ALLOWED_MENTIONS = discord.AllowedMentions(
+    everyone=False, roles=False, users=False, replied_user=False,
+)
+
+#: Discord's hard limit on one message body. Every other number in this repo that
+#: budgets a message is derived from it (P9 §G: /ocr, /summarize and /translate
+#: each carried their own "1900", session_commands carried a 1900 and a 2000,
+#: perms_report a third, channel_delivery a 2000 next to utils' 2000 — five numbers
+#: for one Discord rule, and a command that sizes a chunk and THEN prefixes a
+#: header is the one that earns the 400).
+MAX_MESSAGE_CHARS: int = DISCORD_MSG_LIMIT
+
+#: How many messages ONE command reply may turn into. Discord documents no
+#: per-reply part limit, but a 60 000-character /summarize answer was measured
+#: turning into 32 follow-ups on one channel inside a few seconds, next to
+#: Discord's 5-messages-per-5-seconds per-channel rate: the tail risks a 429 and
+#: nobody can scroll it. Ten parts is 20 000 characters, and the cut is named in
+#: the last part rather than silently dropped.
+MAX_REPLY_PARTS: int = 10
+
+#: The total text one reply may occupy across its parts.
+MAX_TOTAL_REPLY_CHARS: int = MAX_REPLY_PARTS * MAX_MESSAGE_CHARS
+
+#: How much of a failure may be said out loud — see :func:`error_phrase`.
+ERROR_PHRASE_CHARS: int = 160
+
 
 class ChannelNotDeliverableError(Exception):
     """The target channel exists but the bot cannot post to it (or at all)."""
@@ -158,6 +201,7 @@ async def send_to_channel(
     channel_id: int,
     content: str,
     file: discord.File | None = None,
+    allowed_mentions: "discord.AllowedMentions | None" = DEFAULT_ALLOWED_MENTIONS,
 ) -> discord.abc.Messageable:
     """Send ``content`` to ``channel_id`` with a REST fallback.
 
@@ -172,16 +216,26 @@ async def send_to_channel(
     :meth:`discord.abc.Messageable.send`, so an attachment can travel on the
     same REST-fallback path as plain text.
 
+    ``allowed_mentions`` defaults to :data:`DEFAULT_ALLOWED_MENTIONS` — the
+    delivery layer's half of the mention policy. Pass ``None`` to let Discord
+    expand mentions again (only for a send that genuinely means to ping).
+
     Raises on failure — callers are expected to log loudly and keep their
     item queued rather than silently dropping it.  Returns the channel
     object that was used for the send.
     """
     chan, via = await resolve_channel(bot, channel_id)
+    # The kwargs are assembled rather than passed as None: discord.py's own
+    # annotations say these parameters are not Optional, while its behaviour is
+    # "omitted means use the client-wide default" — which is exactly what a caller
+    # passing None means (see the docstring above).
+    kwargs: dict[str, Any] = {}
+    if file is not None:
+        kwargs["file"] = file
+    if allowed_mentions is not None:
+        kwargs["allowed_mentions"] = allowed_mentions
     try:
-        if file is None:
-            await chan.send(content)
-        else:
-            await chan.send(content, file=file)
+        await chan.send(content, **kwargs)
     except discord.Forbidden:
         guild = getattr(chan, "guild", None)
         gname = getattr(guild, "name", "?") if guild is not None else "DM"
@@ -291,8 +345,9 @@ EMBED_FIELD_VALUE_CHARS = 1024
 EMBED_MAX_FIELDS = 25
 #: Title + description + every field name and value, across ALL embeds of one message.
 EMBED_TOTAL_CHARS = 6000
-#: A plain text message (also ``utils.response_splitter.DISCORD_MSG_LIMIT``).
-MESSAGE_TEXT_CHARS = 2000
+#: A plain text message. Kept as the name older call sites use; it IS
+#: :data:`MAX_MESSAGE_CHARS`, not a second measurement of the same rule.
+MESSAGE_TEXT_CHARS = MAX_MESSAGE_CHARS
 #: Buttons/selects on one message.
 MAX_COMPONENTS = 25
 
@@ -402,6 +457,167 @@ def message_parts(text: str) -> list[str]:
     return [f"[{i}/{total}] {part}" for i, part in enumerate(parts, start=1)]
 
 
+# --------------------------------------------------------------------------
+# Reply surface — what a slash command answers with
+#
+# Every command in commands/ used to write its own reply: its own 1900, its own
+# split-by-lines, its own `interaction.response.is_done()` dance, its own
+# follow-up call with no mention policy and no part cap. Discord answers
+# `400 Invalid Form Body` to a body over 2000 and `401 / 50027 Invalid Webhook
+# Token` to a follow-up fired after the interaction's 15 minutes, and a user-typed
+# `@everyone` in a slash option pings the server from inside an embed field. All
+# three are properties of POSTING, so they belong here (P9 §A–§D). The constants
+# they use are declared at the top of the module, where a default argument can
+# see them.
+# --------------------------------------------------------------------------
+
+
+
+def error_phrase(exc: BaseException, *, own: bool = False, limit: int = ERROR_PHRASE_CHARS) -> str:
+    """What *exc* may say in a message a whole channel can read.
+
+    ``own=True`` for an exception this repo wrote the sentence of. Call it
+    ``own=False`` (the default) whenever the text came from outside: the class
+    name still tells the user what kind of failure happened, and the log keeps
+    the rest.
+    """
+    name = type(exc).__name__
+    if not own:
+        return name
+    text = str(exc).strip()
+    if not text:
+        return name
+    first = text.splitlines()[0]
+    budget = max(0, limit - len(name) - 2)
+    body = safe_text(first)[:budget]
+    return f"{name}: {body}"
+
+
+def echo(value: object, limit: int = 180) -> str:
+    """One fragment of text this bot did NOT write, ready to paste into a reply.
+
+    Escaped AND clamped, in that order: clamping first can leave a half-typed
+    ``<@12`` that the escaper no longer sees as a mention, and escaping first can
+    push a legal option over the cap of the field it is being quoted into. A
+    6000-character ``/kb_search`` query was measured coming back as a 6048-char
+    reply that Discord itself rejected — the error message about being too long
+    was too long.
+    """
+    return fit_text(value, limit)
+
+
+def reply_parts(
+    text: str,
+    *,
+    header: str = "",
+    max_parts: int = MAX_REPLY_PARTS,
+    max_chars: int = MAX_MESSAGE_CHARS,
+) -> list[str]:
+    """Split a reply body into messages Discord accepts, and say what was cut.
+
+    ``header`` is repeated on EVERY part and counted INSIDE each part's budget —
+    the rule the 2026-11-30 audit had to teach this repo twice, because
+    ``/ocr`` and ``/image`` each sized a chunk and then prefixed a header or a
+    code fence on top of it (a 1989-character chunk left as a 2007-character
+    message). :func:`split_long_message` holds the header back; the ``[i/n]``
+    counter is then budgeted against the same 2000.
+
+    Beyond ``max_parts`` the parts stop, and the last one says how many and how
+    many characters did not get posted.
+    """
+    counter_worst = len("[999/999] ")
+    limit = max(counter_worst + 1, max_chars)
+    # A reply that fits in ONE message keeps the shape the commands have always
+    # used for it (header, blank line, body); a split reply gets the header on
+    # every part, which is what split_long_message already does.
+    prefix = f"{header}\n\n" if header else ""
+    if len(prefix) + len(text) <= limit:
+        return [prefix + text]
+
+    bodies = split_long_message(text, header, limit=max(1, limit - counter_worst))
+    parts = [f"[{i}/{len(bodies)}] {b}" for i, b in enumerate(bodies, start=1)]
+    if len(parts) <= max_parts:
+        return parts
+
+    dropped = parts[max_parts:]
+    omitted = sum(len(p) for p in dropped)
+    note = f"\n… {len(dropped)} more part(s) ({omitted:,} characters) not posted."
+    kept = parts[:max_parts]
+    kept[-1] = clamp_field(kept[-1], max(0, limit - len(note) - 1)) + note
+    return kept
+
+
+async def reply_to_interaction(
+    interaction: discord.Interaction,
+    text: str,
+    *,
+    label: str = "",
+    header: str = "",
+    ephemeral: bool = False,
+    max_parts: int = MAX_REPLY_PARTS,
+    file: discord.File | None = None,
+) -> bool:
+    """Answer a slash command with *text*: escaped, split, capped, mention-safe.
+
+    One call site replaces the per-command reply boilerplate, and it carries the
+    four rules a command cannot be trusted to remember:
+
+    * the text is escaped before it is measured (see :func:`safe_text`);
+    * every part fits :data:`MESSAGE_TEXT_CHARS` **including** its ``[i/n]``;
+    * no part is sent with mentions expanded (see :data:`DEFAULT_ALLOWED_MENTIONS`);
+    * when the interaction window is gone — expired, or already answered — the
+      remainder goes through :func:`post_outside_interaction` instead of dying as
+      ``50027``.
+
+    ``ephemeral`` only decides who can SEE the first part; a follow-up is public
+    whatever the first part was, so a command that must stay private has to fit in
+    one message. Returns True only when every part landed.
+    """
+    tag = label or "command reply"
+    body = safe_text(text)
+    parts = reply_parts(body, header=header, max_parts=max_parts)
+    if len(parts) > 1:
+        log.info("%s: %d characters -> %d part(s)", tag, len(body), len(parts))
+
+    answered = False
+    sent = 0
+    for i, part in enumerate(parts, start=1):
+        try:
+            if i == 1 and not answered:
+                if not bool(getattr(interaction.response, "is_done", lambda: True)()):
+                    first: dict[str, Any] = {
+                        "ephemeral": ephemeral,
+                        "allowed_mentions": DEFAULT_ALLOWED_MENTIONS,
+                    }
+                    if file is not None:
+                        first["file"] = file
+                    await interaction.response.send_message(part, **first)
+                    answered = True
+                    sent += 1
+                    continue
+            rest: dict[str, Any] = {
+                "ephemeral": ephemeral,
+                "allowed_mentions": DEFAULT_ALLOWED_MENTIONS,
+            }
+            if file is not None and sent == 0:
+                rest["file"] = file
+            await interaction.followup.send(part, **rest)
+            sent += 1
+        except Exception as e:
+            log.warning("%s: part %d/%d could not be sent through the interaction (%s)",
+                        tag, i, len(parts), e)
+            break
+
+    if sent == len(parts):
+        return True
+    if sent:
+        log.warning("%s: %d of %d part(s) landed; the rest go outside the interaction window "
+                    "(their part counters restart)", tag, sent, len(parts))
+    return await post_outside_interaction(
+        interaction, "\n".join(parts[sent:]), label=tag, file=file if sent == 0 else None,
+    )
+
+
 async def post_outside_interaction(
     interaction: discord.Interaction,
     text: str,
@@ -448,9 +664,9 @@ async def post_outside_interaction(
             for i, part in enumerate(parts, start=1):
                 try:
                     if file is None or i > 1:
-                        await send(part)
+                        await send(part, allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
                     else:
-                        await send(part, file=file)
+                        await send(part, file=file, allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
                     landed += 1
                 except Exception as e:
                     log.warning("%s: channel.send failed on part %d/%d (%s) — retrying via the REST delivery path",

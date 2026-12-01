@@ -368,5 +368,9 @@ class TestOCRChunking:
             await handle_ocr_command(ix, image=image)
 
         assert len(ix._sent) == 1, ix._sent
-        assert ix._sent[0].startswith("[1/1] 🔍 Extracted text:"), ix._sent[0][:40]
+        # P9: a reply that fits ONE message carries its header and no part counter
+        # — the "[1/1]" this pinned was an artefact of the command's own splitter
+        # (a 1910-char scan went down the split path because the local cap was
+        # 1900, and came back numbered like a multi-part answer).
+        assert ix._sent[0].startswith("🔍 Extracted text:"), ix._sent[0][:40]
         assert len(ix._sent[0]) <= DISCORD_MSG_LIMIT, len(ix._sent[0])

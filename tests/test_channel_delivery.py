@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
+from bot_core import channel_delivery as cd
 from bot_core.channel_delivery import (
     EMBED_FIELD_VALUE_CHARS,
     EMBED_MAX_FIELDS,
@@ -159,7 +160,7 @@ class TestSendToChannel:
         bot = _bot(cache_get=lambda cid: chan)
         result = await send_to_channel(bot, 111, "hello")
         assert result is chan
-        chan.send.assert_awaited_once_with("hello")
+        chan.send.assert_awaited_once_with("hello", allowed_mentions=cd.DEFAULT_ALLOWED_MENTIONS)
         bot.http.get_channel.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -172,7 +173,7 @@ class TestSendToChannel:
         result = await send_to_channel(bot, 222, "hi")
         assert result is fetched
         bot.http.get_channel.assert_awaited_once_with(222)
-        fetched.send.assert_awaited_once_with("hi")
+        fetched.send.assert_awaited_once_with("hi", allowed_mentions=cd.DEFAULT_ALLOWED_MENTIONS)
 
     @pytest.mark.asyncio
     async def test_no_bot_instance_raises(self):
@@ -526,7 +527,7 @@ class TestPostOutsideInteraction:
         ix = self._ix(chan)
 
         assert await post_outside_interaction(ix, "the recap", label="t") is True
-        chan.send.assert_awaited_once_with("the recap")
+        chan.send.assert_awaited_once_with("the recap", allowed_mentions=cd.DEFAULT_ALLOWED_MENTIONS)
         # the whole point: the answer no longer travels on the interaction token
         ix.followup.send.assert_not_awaited()
 
@@ -542,7 +543,7 @@ class TestPostOutsideInteraction:
         f = MagicMock(name="png")
 
         assert await post_outside_interaction(ix, "🎨 prompt", label="/image", file=f) is True
-        chan.send.assert_awaited_once_with("🎨 prompt", file=f)
+        chan.send.assert_awaited_once_with("🎨 prompt", file=f, allowed_mentions=cd.DEFAULT_ALLOWED_MENTIONS)
 
     @pytest.mark.asyncio
     async def test_rest_path_used_when_the_cached_send_fails(self, monkeypatch):
@@ -652,7 +653,7 @@ class TestUnmessageableChannelNamed:
         chan.send = AsyncMock()
         used = await send_to_channel(self._bot_for(chan), 55, "text")
         assert used is chan
-        chan.send.assert_awaited_once_with("text")
+        chan.send.assert_awaited_once_with("text", allowed_mentions=cd.DEFAULT_ALLOWED_MENTIONS)
 
 
 class TestMessageParts:

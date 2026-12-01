@@ -22,6 +22,8 @@ from typing import Any
 import discord
 from discord.utils import MISSING
 
+from bot_core import channel_delivery as cd
+
 log = logging.getLogger("bot.commands.help_command")
 
 # ── Grouping ─────────────────────────────────────────────────────────────────
@@ -71,8 +73,9 @@ _CATEGORY_ORDER: list[str] = [
 
 _OTHER_CATEGORY = "Other"
 
-# Discord's hard embed-field limit is 1024 chars; keep headroom.
-_FIELD_LIMIT = 1000
+# Discord's hard embed-field limit, with headroom — the number the delivery layer
+# publishes (P9 §G: this was the fifth hand-typed copy in the package).
+_FIELD_LIMIT = cd.EMBED_FIELD_VALUE_CHARS - 24
 
 
 # ── Small helpers ────────────────────────────────────────────────────────────

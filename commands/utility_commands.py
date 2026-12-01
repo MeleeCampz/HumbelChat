@@ -14,6 +14,7 @@ from config.settings import (
     SUMMARY_REASONING_EFFORT,
 )
 from bot_core.history import get_active_char_key, get_history
+from bot_core import channel_delivery as cd
 from bot_core.ai_client import (
     _create_with_reasoning_fallback,
     _make_client,
@@ -238,29 +239,15 @@ async def handle_ocr_command(
         )
         return
 
-    MAX_LEN = 1900
-    _HEAD = "🔍 Extracted text:"
-    if len(reply) <= MAX_LEN:
-        await interaction.followup.send(f"{_HEAD}\n\n{reply}")
-    else:
-        # Paragraph-aware split (avoids mid-word hard cuts), with the header
-        # COUNTED against the chunk budget.  The old call passed "" as the
-        # header and then prefixed "🔍 OCR (part i/n)" on top: a 1989-char chunk
-        # left the splitter fine and became a 2007-char message, which Discord
-        # rejects — so the first page of a long OCR came back missing (audit
-        # 2026-11-30).  split_long_message puts the header INSIDE every chunk
-        # and reserves room for it; the part counter then adds ≤ 8 on top of
-        # the 1990 budget.
-        from utils.response_splitter import split_long_message
-        chunks = split_long_message(reply, _HEAD)
-        for i, chunk in enumerate(chunks, start=1):
-            # A reply that needs no splitting comes back BARE — split_long_message
-            # reserves room for the header but only writes it when it actually
-            # splits. That left an OCR of 1901–1971 characters, and only that band,
-            # without the header the shorter and longer cases both got.
-            if not chunk.startswith(_HEAD):
-                chunk = f"{_HEAD}\n{chunk}"
-            await interaction.followup.send(f"[{i}/{len(chunks)}] {chunk}")
+    # P9 §A/§G: this used to own a local MAX_LEN = 1900 and a local splitter call.
+    # The delivery surface owns the 2000-character budget now, with the header and
+    # the `[i/n]` counter counted INSIDE it — the header is repeated on every part,
+    # including the part that needed no splitting (the 1901–1971 band used to lose
+    # it, and the 2026-11-30 audit used to lose the first page of a long OCR the
+    # other way: a 1989-char chunk shipped as a 2007-char message).
+    await cd.reply_to_interaction(
+        interaction, reply, header="🔍 Extracted text:", label="/ocr",
+    )
 
 
 # ── Summarize ────────────────────────────────────────────────────────────
@@ -284,16 +271,27 @@ async def handle_summarize_command(
                 file_url, max_bytes=SUMMARIZE_MAX_FETCH_BYTES, timeout=10.0,
             )
             text = data.decode("utf-8", errors="replace")[:32000]
-            src = f"file from `{file_url[:80]}...`"
+            # §B: the URL is user text and this line is interpolated into the
+            # summary reply — it goes through the echo guard like every other
+            # piece of text the caller typed.
+            src = f"file from `{cd.echo(file_url, 80)}…`"
         except url_fetch.UnsafeUrlError as e:
-            await interaction.followup.send(f"⚠️ URL not allowed: {e}")
+            # §D: the refusal sentence quotes the URL back; escaped + clamped.
+            await cd.reply_to_interaction(
+                interaction, f"⚠️ URL not allowed: {cd.error_phrase(e, own=True)}",
+                label="/summarize",
+            )
             return
         except url_fetch.UrlTooLargeError as e:
-            await interaction.followup.send(f"⚠️ {e}")
+            await cd.reply_to_interaction(
+                interaction, f"⚠️ {cd.error_phrase(e, own=True)}", label="/summarize",
+            )
             return
         except Exception as e:
             log.error("Failed to fetch file_url: %s", e, exc_info=True)
-            await interaction.followup.send(f"⚠️ Error fetching URL: {e.__class__.__name__}")
+            await cd.reply_to_interaction(
+                interaction, f"⚠️ Error fetching URL: {cd.error_phrase(e)}", label="/summarize",
+            )
             return
     else:
         guild_id = interaction.guild_id or 0
@@ -351,14 +349,16 @@ async def handle_summarize_command(
             "⚠️ Failed to generate summary after trying multiple models."
         )
     else:
-        MAX_LEN = 1900
-        if len(summary) <= MAX_LEN:
-            await interaction.followup.send(f"📄 **Summary** ({src}):\n\n{summary}")
-        else:
-            for i in range(0, len(summary), MAX_LEN):
-                await interaction.followup.send(
-                    f"📄 **Summary** ({src}) (part {i // MAX_LEN + 1}):\n\n{summary[i:i + MAX_LEN]}",
-                )
+        # P9 §A: the measured offender. This branch cut the summary at a local
+        # MAX_LEN = 1900 and then prefixed a header, so a 59 100-character answer
+        # was handed to Discord as a 2023-character FIRST message — 400 Invalid
+        # Form Body on part 1, and the remaining 30 parts of a finished summary
+        # never sent.
+        await cd.reply_to_interaction(
+            interaction, summary,
+            header=f"📄 **Summary** ({src}):",
+            label="/summarize",
+        )
 
 
 # ── Translate ────────────────────────────────────────────────────────────
@@ -414,14 +414,17 @@ async def handle_translate_command(
         translated = extract_reply_text(resp, default="(translation failed)")
     except Exception as e:
         log.error("Translate request failed: %s", e, exc_info=True)
-        await interaction.followup.send(f"⚠️ Translation failed: {e.__class__.__name__}. Please try again.")
+        await cd.reply_to_interaction(
+            interaction,
+            f"⚠️ Translation failed: {cd.error_phrase(e)}. Please try again.",
+            label="/translate",
+        )
         return
 
-    MAX_LEN = 1900
-    if len(translated) <= MAX_LEN:
-        await interaction.followup.send(f"🌐 Translated to **{tgt}**:\n\n{translated}")
-    else:
-        for i in range(0, len(translated), MAX_LEN):
-            await interaction.followup.send(
-                f"🌐 Translated to **{tgt}** (part {i // MAX_LEN + 1})\n\n{translated[i:i + MAX_LEN]}",
-            )
+    # P9 §A: same shape as /summarize — a 32 000-character translation came out as
+    # a 2048-character first message and died there.
+    await cd.reply_to_interaction(
+        interaction, translated,
+        header=f"🌐 Translated to **{tgt}**:",
+        label="/translate",
+    )
