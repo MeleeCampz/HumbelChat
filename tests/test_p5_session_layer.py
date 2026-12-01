@@ -282,8 +282,10 @@ class TestGateIsCheap:
     def test_will_generate_does_not_read_document_bodies(self, monkeypatch, tmp_path):
         """The gate used to run the whole 60 000-char assembly just to look at
         the file names — twice per /end_session (gate + task)."""
-        monkeypatch.setattr(S, "session_documents_text",
-                            MagicMock(side_effect=AssertionError("must not read bodies")))
+        boom = MagicMock(side_effect=AssertionError("the gate must not assemble document text"))
+        monkeypatch.setattr(si, "session_documents_text", boom)
+        monkeypatch.setattr(S, "session_documents_text", boom)
+        monkeypatch.setattr(S, "_read_doc_head", boom)
         monkeypatch.setattr(si, "SESSION_IMAGES", True)
         monkeypatch.setattr(images, "IMAGE_MODEL", "unsloth/Qwen-Image-x")
         s = _si_session(tmp_path)

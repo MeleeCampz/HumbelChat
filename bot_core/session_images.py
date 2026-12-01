@@ -48,6 +48,7 @@ from bot_core.sessions import (
     SESSION_DOCS_BUDGET,
     embed_moment_image,
     session_documents_text,
+    session_has_recorded_content,
     session_images_dir,
     session_number_from_folder,
 )
@@ -70,6 +71,12 @@ def will_generate(session: dict[str, Any], channel_id: int | None) -> bool:
 
     Feature enabled + an image model configured + a known ending channel +
     something actually recorded (notes, documents or a merged log).
+
+    "Something recorded" is answered by :func:`bot_core.sessions.session_has_recorded_content`
+    — names and sizes only.  It used to call the whole document assembly just to
+    look at ``[1]`` of its result: a 60 000-char read of every attachment and
+    transcript, on the command's own thread AND again inside the background task,
+    before a single GPU decision had been made (P5 §4).
     """
     if not SESSION_IMAGES:
         return False
@@ -77,9 +84,7 @@ def will_generate(session: dict[str, Any], channel_id: int | None) -> bool:
         return False
     if not channel_id:
         return False
-    if session.get("notes") or session.get("merged_log"):
-        return True
-    return bool(session_documents_text(session)[1])
+    return session_has_recorded_content(session)
 
 
 def _selection_prompt() -> str:

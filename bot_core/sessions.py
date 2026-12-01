@@ -81,6 +81,11 @@ MAX_NAME_LEN: int = 40
 _SUBDIR_ATTACHMENTS = ".attachments"
 _SUBDIR_TRANSCRIPTS = ".transcripts"
 _SUBDIR_IMAGES = ".images"  # legacy home of painted session moments (see below)
+#: Public spellings of the layout names: commands and the image pipeline build
+#: session paths too, and a caller reaching for ``S._SUBDIR_ATTACHMENTS`` is one
+#: rename away from breaking (P5 §10).
+SUBDIR_ATTACHMENTS = _SUBDIR_ATTACHMENTS
+SUBDIR_TRANSCRIPTS = _SUBDIR_TRANSCRIPTS
 #: Section that holds the ``![[…]]`` moment embeds at the end of a session's
 #: notes.md — vault convention (vault ``index.md``: all images live in the
 #: vault ``Images/`` folder, moments named ``Session_NN_…``).
@@ -484,6 +489,57 @@ def _unique_path(directory: pathlib.Path, stem: str, ext: str) -> pathlib.Path:
     return directory / f"{stem}_{n}{ext}"
 
 
+def session_dir(session: dict[str, Any]) -> pathlib.Path:
+    """Public spelling of the per-session folder (see :func:`_session_dir`)."""
+    return _session_dir(session)
+
+
+def session_docs(session: dict[str, Any], subdir: str) -> list[str]:
+    """Public spelling of :func:`_session_docs` (document names in one sub-folder)."""
+    return _session_docs(session, subdir)
+
+
+def session_documents(session: dict[str, Any]) -> list[tuple[str, int]]:
+    """``(label, size_in_bytes)`` for every non-empty session document, cheaply.
+
+    Labels are ``<subdir>/<filename>``.  Only ``iterdir`` + ``stat`` are used.
+    This is what a gate or a /session_info listing needs, and it must never be
+    the 60 000-char assembly of :func:`session_documents_text` — the highlight
+    gate used to run that assembly, twice per ``/end_session``, to look at file
+    names (P5 §4).
+    """
+    out: list[tuple[str, int]] = []
+    for subdir in (_SUBDIR_ATTACHMENTS, _SUBDIR_TRANSCRIPTS):
+        base = _session_dir(session) / subdir
+        for name in _session_docs(session, subdir):
+            try:
+                size = (base / name).stat().st_size
+            except OSError:
+                continue
+            if size == 0:
+                continue
+            out.append((f"{subdir}/{name}", size))
+    return out
+
+
+def session_document_refs(session: dict[str, Any]) -> list[str]:
+    """Labels of the session's non-empty documents — names only, bodies unread."""
+    return [ref for ref, _size in session_documents(session)]
+
+
+def session_has_recorded_content(session: dict[str, Any]) -> bool:
+    """Is there anything to summarize or paint for this session?
+
+    Notes, a merged log, or at least one non-empty document — answered from the
+    notes list plus file names/sizes, never by reading a document.
+    """
+    if not isinstance(session, dict):
+        return False
+    if session.get("notes") or session.get("merged_log"):
+        return True
+    return bool(session_document_refs(session))
+
+
 def _session_docs(session: dict[str, Any], subdir: str) -> list[str]:
     """Names of standalone uploaded documents in one of the session's sub-folders.
 
@@ -506,51 +562,87 @@ def _session_docs(session: dict[str, Any], subdir: str) -> list[str]:
 
 
 #: Total char budget for the assembled session-document text fed to
-#: summary-type model calls (recap, merged log, highlight selection).  It
-#: exists only to keep the prompt size bounded for very long sessions; each
-#: included document keeps its header + full text (trimmed from the tail if it
-#: alone exceeds the whole budget).
+#: summary-type model calls (recap, merged log, highlight selection).  It bounds
+#: the WHOLE returned text — headers and the "not included" note included — and
+#: it also bounds how much of each document is READ from disk: the old shape read
+#: every document whole and only then trimmed it, so a multi-megabyte upload was
+#: loaded entire to feed a 60 000-char budget (P5 §5).
 SESSION_DOCS_BUDGET = 60_000
+
+#: Tail marker on a document the budget could only take part of.
+_TRUNC_MARK = "\n…[document truncated]"
+#: Characters held back from the budget when a session has more than one
+#: document, so the "…[additional documents not included…]" line always fits
+#: INSIDE the budget instead of pushing the total past it.
+_OMISSION_RESERVE = 96
+
+
+def _read_doc_head(path: pathlib.Path, limit: int) -> str:
+    """Read AT MOST ``limit + 1`` chars of a document — the extra character is
+    what reveals that the file is longer — or ``""`` when it cannot be read.
+
+    The only way for a budget to be honest is to never read past it.
+    """
+    if limit <= 0:
+        return ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit + 1)
+    except OSError:
+        return ""
+
+
+def _omission_note(omitted: list[str], room: int) -> str:
+    """Say which documents the budget could not hold, within ``room`` characters."""
+    note = "…[additional documents not included due to size: " + ", ".join(omitted) + "]"
+    if len(note) <= max(room, 0):
+        return note
+    # Too many labels to name honestly: at least say how many there are.
+    return f"…[{len(omitted)} additional document(s) not included due to size]"
+
+
+def _document_text_len(parts: list[str]) -> int:
+    """Chars the assembled parts occupy once joined (the newlines counted)."""
+    return sum(len(p) for p in parts) + max(0, len(parts) - 1)
 
 
 def session_documents_text(session: dict[str, Any]) -> tuple[str, list[str]]:
-    """Full text of the session's own documents (attachments + transcripts).
+    """Text of the session's own documents (attachments + transcripts).
 
-    Returns ``(text, refs)`` where *refs* are ``<subdir>/<filename>`` labels
-    (one per non-empty document found).  *text* is the concatenation of those
-    documents (each with a small ``Source:`` header so the model can tell them
-    apart), trimmed to :data:`SESSION_DOCS_BUDGET` chars in total.  When the
-    budget is exhausted the remaining documents are dropped with a note so the
-    model knows more material exists for the session.
+    Returns ``(text, refs)`` where *refs* are ``<subdir>/<filename>`` labels —
+    one per non-empty document found, INCLUDING the ones the budget left out.  In
+    document order, every included document carries a small ``Source:`` header so
+    the model can tell them apart.  :data:`SESSION_DOCS_BUDGET` bounds the
+    returned text INCLUDING those headers and the trailing "not included" note.
+    A document longer than the room that is left is trimmed from the tail (the
+    head carries the session's most relevant opening material) and says so.
     """
+    docs = session_documents(session)
+    refs = [ref for ref, _size in docs]
+    # One document can never be omitted (it is trimmed instead), so the note only
+    # needs its room reserved when there is more than one.
+    budget_left = SESSION_DOCS_BUDGET - (_OMISSION_RESERVE if len(refs) > 1 else 0)
     parts: list[str] = []
-    refs: list[str] = []
     omitted: list[str] = []
-    budget_left = SESSION_DOCS_BUDGET
-    for subdir in (_SUBDIR_ATTACHMENTS, _SUBDIR_TRANSCRIPTS):
-        for name in _session_docs(session, subdir):
-            ref = f"{subdir}/{name}"
-            path = _session_dir(session) / ref
-            try:
-                body = path.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            if not body:
-                continue
-            refs.append(ref)
-            if budget_left <= 0:
-                omitted.append(ref)
-                continue
-            # Keep each document whole when it fits; trim a single document
-            # that alone exceeds the whole budget from the tail (the head
-            # carries the session's most relevant opening material).
-            if len(body) > budget_left:
-                body = body[:budget_left].rstrip() + "\n…[document truncated]"
-            parts.append(f"Source: {ref}\n\n{body}")
-            budget_left -= len(body)
+    base = _session_dir(session)
+    for ref in refs:
+        header = f"Source: {ref}\n\n"
+        room = budget_left - len(header)
+        if room < len(_TRUNC_MARK) + 1:
+            omitted.append(ref)   # no honest slice of this document is left
+            continue
+        head = _read_doc_head(base / ref, room)   # capped read: the room, no more
+        body = head.strip()
+        if not body:
+            continue
+        cap = room - len(_TRUNC_MARK)
+        if len(head) > room or len(body) > cap:
+            body = body[:cap].rstrip() + _TRUNC_MARK
+        parts.append(header + body)
+        budget_left -= len(header) + len(body)
     if omitted:
-        parts.append("…[additional documents not included due to size: "
-                     + ", ".join(omitted) + "]")
+        room = SESSION_DOCS_BUDGET - _document_text_len(parts)
+        parts.append(_omission_note(omitted, room))
     return "\n".join(parts).strip(), refs
 
 
