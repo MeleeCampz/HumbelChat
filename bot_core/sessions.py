@@ -842,6 +842,16 @@ def _index_session_file(path: pathlib.Path) -> None:
             try:
                 if not t.result():
                     log.warning("Session file %s not auto-indexed — run /reindex_kb.", path.name)
+            except asyncio.CancelledError:
+                # CancelledError is a BaseException: without this branch it slips
+                # past the `except Exception` below and asyncio reports it as
+                # "Exception in callback _index_session_file…._on_done()" with a
+                # full traceback — the one shape this guard ("never raises") was
+                # not allowed to produce.  Seen in a real run of
+                # scripts/qa_p5_session_rehearsal.py: a backend timeout cancels the
+                # coroutine inside kb/index.py, and a session note write turned into
+                # an asyncio internal-error log every time.
+                log.warning("Auto-index of session file %s was cancelled — run /reindex_kb.", path.name)
             except Exception as e:
                 log.warning("Auto-index of session file failed for %s: %s", path.name, e)
 

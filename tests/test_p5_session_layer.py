@@ -10,6 +10,7 @@ calls are stubbed, no Discord connection.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import shutil
@@ -957,3 +958,63 @@ class TestSessionSurfaceIsPublic:
         text = ix._sent[0]
         assert "Attachments (1)" in text and ".md" in text, text
         assert "the log text" not in text, "the listing shows names, not bodies"
+
+
+# ── §12 — a cancelled index task escaped the "never raises" guard ─────────
+# Found by the offline rehearsal's REAL run (scripts/qa_p5_session_rehearsal.py),
+# not by a unit test: with no embedding backend reachable, the task that keeps a
+# session file RAG-searchable was cancelled inside kb/index.py, and _on_done read
+# its result with `except Exception` — CancelledError is a BaseException, so it
+# escaped and asyncio reported "Exception in callback _index_session_file…._on_done()"
+# with a full traceback, from a function whose docstring says "Never raises".
+
+class TestSessionFileIndexingNeverRaises:
+    @pytest.mark.asyncio
+    async def test_a_cancelled_index_task_is_logged_and_not_left_to_asyncio(self, tmp_path, monkeypatch, caplog):
+        import kb.retrievers as retrievers
+
+        async def cancelled(path):        # what a backend timeout does downstream
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(retrievers, "update_kb_document", cancelled)
+        f = tmp_path / "notes.md"
+        f.write_text("session body", encoding="utf-8")
+
+        reported: list[dict] = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: reported.append(ctx))
+        try:
+            S._index_session_file(f)
+            for _ in range(20):
+                await asyncio.sleep(0)     # let the task and its callback run
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert reported == [], f"asyncio had to report the callback: {reported}"
+        assert "was cancelled" in caplog.text, caplog.text
+
+    @pytest.mark.asyncio
+    async def test_an_index_task_that_raises_normally_is_still_only_a_log_line(self, tmp_path, monkeypatch, caplog):
+        import kb.retrievers as retrievers
+
+        async def broken(path):
+            raise RuntimeError("index store is closed")
+
+        monkeypatch.setattr(retrievers, "update_kb_document", broken)
+        f = tmp_path / "notes.md"
+        f.write_text("session body", encoding="utf-8")
+
+        reported: list[dict] = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: reported.append(ctx))
+        try:
+            S._index_session_file(f)
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+
+        assert reported == [], reported
+        assert "index store is closed" in caplog.text, caplog.text
