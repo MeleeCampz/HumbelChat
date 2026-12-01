@@ -26,7 +26,3 @@ __all__ = [
     "set_active_char_key",
     "set_history",
 ]
-
-# Backward-compat alias (deprecated: use get_history()/set_history()).
-# Mirrors the runtime shape of bot_core.history._chat_history.
-_chat_history: dict[int | None, dict[int | None, list[dict[str, str]]]] = {}

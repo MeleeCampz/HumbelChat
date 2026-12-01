@@ -446,6 +446,33 @@ class TestShutdownWaitsForItsTasks:
 #  §F  one history registry, not two
 # ════════════════════════════════════════════════════════════════════════
 
+class TestNoShadowState:
+
+    def test_bot_core_exposes_no_second_history_dict(self):
+        """`bot_core._chat_history` is a module-level dict that nothing imports
+        and nothing writes: it never mirrors bot_core.history's registry, so a
+        reader of it always sees an empty history."""
+        import bot_core
+        assert not hasattr(bot_core, "_chat_history"), (
+            "bot_core/__init__.py keeps a private copy of live history state")
+
+    def test_the_real_registry_is_still_reachable(self):
+        import bot_core.history as H
+        H._chat_history.clear()
+        H.ensure_history(1, 2)
+        H.get_history(1, 2).append({"role": "user", "content": "real"})
+        assert H.get_history(1, 2)[0]["content"] == "real"
+
+    def test_the_package_surface_still_exports_the_public_names(self):
+        import bot_core
+        for name in ("ask_ai", "get_history", "set_history", "RateLimitError"):
+            assert hasattr(bot_core, name)
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §G  importing main must not touch live state
+# ════════════════════════════════════════════════════════════════════════
+
 class TestImportIsNotTheBootstrap:
 
     def _env(self, tmp_path) -> dict:
