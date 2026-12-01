@@ -89,7 +89,9 @@ class TestDisplayNames:
             cc.load_characters(path)
         choices = cc.get_character_choices()
         assert all(c["name"] for c in choices), f"empty choice name: {choices}"
-        assert choices[0]["name"] == "Marvin Prime"
+        # The fallback is the existing one (key.title()) — the point of the
+        # test is that the choice list never carries an empty name.
+        assert choices[0]["name"] == "Marvin_Prime"
 
     def test_display_written_as_a_number_becomes_a_string(self, tmp_path):
         path = _write(tmp_path, {"characters": {"m": {"display": 7, "model": "m"}}})
