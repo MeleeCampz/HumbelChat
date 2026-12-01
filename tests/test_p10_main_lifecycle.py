@@ -40,6 +40,7 @@ import discord
 import pytest
 from discord import app_commands
 from discord.http import handle_message_parameters
+from bot_core import app_command_errors
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -302,9 +303,8 @@ class TestCommandNotFound:
         tree.on_error, i.e. this handler. The shipped answer is the generic
         '⚠️ That command failed. Please try again.' for the one case where the
         real cause (a registration the code no longer defines) is known."""
-        import main
         ix = _ix()
-        await main.on_app_command_error(ix, app_commands.CommandNotFound("roll_items_old", []))
+        await app_command_errors.on_app_command_error(ix, app_commands.CommandNotFound("roll_items_old", []))
         ix.followup.send.assert_awaited_once()
         text = ix.followup.send.call_args.args[0]
         assert "roll_items_old" in text, text
@@ -325,11 +325,10 @@ class TestCommandNotFound:
     async def test_the_generic_failure_answer_is_unchanged_for_real_failures(self):
         """This is a wording fix for CommandNotFound only — a command that ran
         and threw must keep the existing, non-revealing answer."""
-        import main
         ix = _ix()
         err = app_commands.CommandInvokeError(SimpleNamespace(name="explode"),
                                               ValueError("boom"))
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
         text = ix.followup.send.call_args.args[0]
         assert "ValueError" not in text and "boom" not in text
 
@@ -553,7 +552,6 @@ class TestErrorPostEscapesUserText:
         """The fallback names the invoking user because a bare 'That command
         failed' in a shared channel says nothing. Display names are user text:
         a name of '<@123456789> Humbel' was relayed verbatim into the public post."""
-        import main
         ix = _ix()
         ix.user.display_name = "<@123456789> Humbel"
         ix.channel_id = 869602082552954973
@@ -562,7 +560,7 @@ class TestErrorPostEscapesUserText:
                 SimpleNamespace(status=401, reason="Unauthorized"),
                 {"code": 50027, "message": "Invalid Webhook Token"}))
         err = app_commands.CommandInvokeError(SimpleNamespace(name="explode"), ValueError("boom"))
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
         ix.channel.send.assert_awaited_once()
         text = ix.channel.send.call_args.args[0]
         assert "<@123456789>" not in text, text
@@ -570,7 +568,6 @@ class TestErrorPostEscapesUserText:
 
     @pytest.mark.asyncio
     async def test_the_public_post_still_names_the_command(self):
-        import main
         ix = _ix()
         ix.command = SimpleNamespace(name="end_session")
         ix.channel_id = 55
@@ -580,7 +577,7 @@ class TestErrorPostEscapesUserText:
                 {"code": 50027, "message": "Invalid Webhook Token"}))
         err = app_commands.CommandInvokeError(SimpleNamespace(name="end_session"),
                                               ValueError("boom"))
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
         text = ix.channel.send.call_args.args[0]
         assert "/end_session" in text
         assert "ValueError" not in text and "boom" not in text

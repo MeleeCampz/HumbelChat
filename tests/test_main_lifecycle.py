@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from discord import NotFound, app_commands
+from bot_core import app_command_errors
 
 
 class _FakeCommand:
@@ -39,11 +40,10 @@ class TestOnAppCommandError:
         The exception type and message stay in the log. They are not repeated
         to the user, and neither is a traceback.
         """
-        import main
         err = app_commands.CommandInvokeError(_FakeCommand("explode"), ValueError("boom"))
 
         ix = _ix(done=True)  # already responded -> use followup
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
 
         ix.followup.send.assert_awaited_once()
         text = ix.followup.send.call_args.args[0]
@@ -54,17 +54,15 @@ class TestOnAppCommandError:
 
     @pytest.mark.asyncio
     async def test_check_failure_is_permission_message(self):
-        import main
         ix = _ix(done=True)
-        await main.on_app_command_error(ix, app_commands.CheckFailure())
+        await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
         text = ix.followup.send.call_args.args[0]
         assert "permission" in text.lower()
 
     @pytest.mark.asyncio
     async def test_signature_mismatch_is_generic(self):
-        import main
         ix = _ix(done=True)
-        await main.on_app_command_error(ix, app_commands.CommandSignatureMismatch(_FakeCommand("foo")))
+        await app_command_errors.on_app_command_error(ix, app_commands.CommandSignatureMismatch(_FakeCommand("foo")))
         text = ix.followup.send.call_args.args[0]
         assert "internal error" in text
 
@@ -72,19 +70,17 @@ class TestOnAppCommandError:
     async def test_primary_response_used_when_not_done(self):
         """If the interaction hasn't been answered yet, use the primary
         (ephemeral) response instead of a follow-up."""
-        import main
         ix = _ix(done=False)
-        await main.on_app_command_error(ix, app_commands.CheckFailure())
+        await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
         ix.response.send_message.assert_awaited_once()
         ix.followup.send.assert_not_awaited()
         assert ix.response.send_message.call_args.kwargs.get("ephemeral") is True
 
     @pytest.mark.asyncio
     async def test_falls_back_to_followup_if_primary_send_fails(self):
-        import main
         ix = _ix(done=False)
         ix.response.send_message = AsyncMock(side_effect=RuntimeError("4011: unknown interaction"))
-        await main.on_app_command_error(ix, app_commands.CheckFailure())
+        await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
         ix.followup.send.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -94,7 +90,6 @@ class TestOnAppCommandError:
         Regression: a /sync dispatched >3 s late during startup had no usable
         response *or* follow-up webhook; the error used to vanish into the log.
         """
-        import main
         ix = _ix(done=True)
 
         async def _gone(*args, **kwargs):
@@ -105,7 +100,7 @@ class TestOnAppCommandError:
         ix.channel.send = AsyncMock()
 
         err = app_commands.CommandInvokeError(_FakeCommand("explode"), ValueError("boom"))
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
 
         ix.channel.send.assert_awaited_once()
         assert "failed" in ix.channel.send.call_args.args[0].lower()
@@ -122,7 +117,6 @@ class TestOnAppCommandError:
         """
         from types import SimpleNamespace
         import discord
-        import main
         ix = _ix(done=True)
         ix.channel = MagicMock()
         ix.channel.send = AsyncMock()
@@ -134,7 +128,7 @@ class TestOnAppCommandError:
                                               {"code": 50027, "message": "Invalid Webhook Token"}))
 
         err = app_commands.CommandInvokeError(_FakeCommand("end_session"), ValueError("boom"))
-        await main.on_app_command_error(ix, err)
+        await app_command_errors.on_app_command_error(ix, err)
 
         ix.channel.send.assert_awaited_once()
         text = ix.channel.send.call_args.args[0]
@@ -148,7 +142,6 @@ class TestOnAppCommandError:
         failing send to the same channel."""
         from types import SimpleNamespace
         import discord
-        import main
 
         for exc in (
             discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"),
@@ -160,7 +153,7 @@ class TestOnAppCommandError:
             ix.channel = MagicMock()
             ix.channel.send = AsyncMock()
             ix.followup.send = AsyncMock(side_effect=exc)
-            await main.on_app_command_error(ix, app_commands.CheckFailure())
+            await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
             ix.channel.send.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -170,7 +163,6 @@ class TestOnAppCommandError:
         stop rather than crash or hammer a second failing send."""
         from types import SimpleNamespace
         import discord
-        import main
 
         forum = discord.ForumChannel.__new__(discord.ForumChannel)   # has no send()
         forum.id = 55
@@ -182,7 +174,7 @@ class TestOnAppCommandError:
                                               {"code": 50027, "message": "Invalid Webhook Token"}))
         rest = AsyncMock()
         with patch("bot_core.channel_delivery.send_to_channel", rest):
-            await main.on_app_command_error(ix, app_commands.CheckFailure())
+            await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
         rest.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -191,7 +183,6 @@ class TestOnAppCommandError:
         channel — the REST lookup can still resolve it, so it must be tried."""
         from types import SimpleNamespace
         import discord
-        import main
         ix = _ix(done=True)
         ix.channel = discord.Object(id=55)
         ix.channel_id = 55
@@ -200,7 +191,7 @@ class TestOnAppCommandError:
                                               {"code": 50027, "message": "Invalid Webhook Token"}))
         rest = AsyncMock()
         with patch("bot_core.channel_delivery.send_to_channel", rest):
-            await main.on_app_command_error(ix, app_commands.CheckFailure())
+            await app_command_errors.on_app_command_error(ix, app_commands.CheckFailure())
         rest.assert_awaited_once()
         assert rest.await_args.args[1] == 55
 
@@ -209,7 +200,6 @@ class TestOnAppCommandError:
         """Cached channel missing/unpostable → the REST delivery path is tried."""
         from types import SimpleNamespace
         import discord
-        import main
         ix = _ix(done=True)
         ix.channel = None
         ix.channel_id = 869602082552954973
@@ -219,7 +209,7 @@ class TestOnAppCommandError:
         sent = AsyncMock()
         err = app_commands.CommandInvokeError(_FakeCommand("explode"), ValueError("boom"))
         with patch("bot_core.channel_delivery.send_to_channel", sent):
-            await main.on_app_command_error(ix, err)
+            await app_command_errors.on_app_command_error(ix, err)
         sent.assert_awaited_once()
         assert sent.await_args.args[1] == 869602082552954973
         assert "failed" in sent.await_args.args[2].lower()
