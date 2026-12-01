@@ -458,11 +458,11 @@ async def handle_sync_kb(interaction: discord.Interaction) -> None:
 
     # Hard ceiling on top of the caps: the report is sent in Discord-sized
     # pieces, so an unexpectedly huge diff can never fail the send.
-    from utils.response_splitter import _split_long_message
+    from utils.response_splitter import split_long_message
     text = "\n".join(lines)
     if len(text) <= 1990:
         await interaction.followup.send(text)
     else:
-        pieces = _split_long_message(text, "")
+        pieces = split_long_message(text, "")
         for i, piece in enumerate(pieces, start=1):
             await interaction.followup.send(f"[{i}/{len(pieces)}] {piece}")

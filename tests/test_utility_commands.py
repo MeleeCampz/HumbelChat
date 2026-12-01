@@ -342,7 +342,7 @@ class TestOCRChunking:
     async def test_ocr_header_survives_the_single_chunk_band(self, ix):
         """A scan that needs no splitting must still show its header.
 
-        _split_long_message reserves room for the header but only writes it when
+        split_long_message reserves room for the header but only writes it when
         it actually splits, so a reply of 1901–1971 characters — above the
         command's own short path, below the splitter's single-chunk ceiling —
         shipped with no header at all, while every shorter and every longer scan

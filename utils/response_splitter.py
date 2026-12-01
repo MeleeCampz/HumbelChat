@@ -21,6 +21,17 @@ DISCORD_MSG_LIMIT: int = 2000
 # realistic chunk count while still staying under Discord's 2000-char limit.
 DISCORD_SAFE_CHUNK: int = 1990
 
+# What the rest of the bot may call.  Commands used to reach into this module's
+# private `_split_long_message` from three places, which made a shared helper
+# look like an implementation detail while four modules depended on it.
+__all__ = [
+    "DISCORD_MSG_LIMIT",
+    "DISCORD_SAFE_CHUNK",
+    "split_long_message",
+    "send_long_response",
+    "send_long_response_embedded",
+]
+
 
 def _split_long_paragraph(text: str, limit: int) -> list[str]:
     """Split a single paragraph so each piece is at most *limit* chars."""
@@ -53,7 +64,7 @@ def _split_long_paragraph(text: str, limit: int) -> list[str]:
     return pieces
 
 
-def _split_long_message(
+def split_long_message(
     text: str, header_text: str = "", limit: int | None = None,
 ) -> list[str]:
     """Split *text* into chunks that respect Discord's message limit.
@@ -70,8 +81,8 @@ def _split_long_message(
 
     Args:
         text: The full reply text.
-        header_text: Optional prefix (e.g. ``"--- Character ---"``) prepended
-            to every chunk.
+        header_text: Optional prefix (e.g. ``"--- Character ---"``) prepended to
+            every chunk **when the text has to be split** (see above).
         limit: Chunk budget, when the caller has its OWN wrapper to add on top
             of the header.  ``/image``'s dry run wraps each piece in a code
             fence and ``/ocr`` prefixes a part counter: budgeting the chunk at
@@ -140,10 +151,10 @@ async def send_long_response(
     # Discord has no HTML support.  The model occasionally emits <table>
     # markup — convert it to a readable pipe table and strip any other stray
     # tags BEFORE chunking, so raw markup can never ship on this path either.
-    from utils.embed_formatter import _sanitize_html
-    reply_text = _sanitize_html(reply_text)
+    from utils.embed_formatter import sanitize_html
+    reply_text = sanitize_html(reply_text)
 
-    chunks = _split_long_message(reply_text, f"--- {char_name} ---" if char_name else "")
+    chunks = split_long_message(reply_text, f"--- {char_name} ---" if char_name else "")
 
     for idx, chunk in enumerate(chunks, 1):
         meta = f"[{idx}/{len(chunks)}] "

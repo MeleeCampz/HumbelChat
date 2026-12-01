@@ -2,7 +2,7 @@
 import pytest
 from unittest.mock import MagicMock
 
-from utils.response_splitter import DISCORD_SAFE_CHUNK, _split_long_message
+from utils.response_splitter import DISCORD_SAFE_CHUNK, split_long_message
 
 
 class TestSplitLongMessage:
@@ -10,7 +10,7 @@ class TestSplitLongMessage:
 
     def test_short_text_no_split(self):
         """Short text should not be split."""
-        result = _split_long_message("Hello, world!")
+        result = split_long_message("Hello, world!")
         assert len(result) == 1
         assert result[0] == "Hello, world!"
 
@@ -18,7 +18,7 @@ class TestSplitLongMessage:
         """Text exactly at limit should not be split."""
         # Leave room for the one-line header.
         text = "x" * (DISCORD_SAFE_CHUNK - len("Header\n"))
-        result = _split_long_message(text, "Header")
+        result = split_long_message(text, "Header")
         assert len(result) == 1
         assert len(result[0]) <= DISCORD_SAFE_CHUNK
 
@@ -26,7 +26,7 @@ class TestSplitLongMessage:
         """Long text should be split into multiple chunks."""
         paragraphs = ["p1", "p2", "p3", "p4", "p5"] * 100
         long_text = "\n\n".join(paragraphs)
-        result = _split_long_message(long_text, "Character")
+        result = split_long_message(long_text, "Character")
         assert len(result) > 1
         for chunk in result:
             assert len(chunk) <= DISCORD_SAFE_CHUNK
@@ -34,7 +34,7 @@ class TestSplitLongMessage:
     def test_chunk_includes_header(self):
         """Every chunk should include the header."""
         text = "a\n\nb" * 500  # long text
-        result = _split_long_message(text, "MyChar")
+        result = split_long_message(text, "MyChar")
         for chunk in result:
             assert "MyChar" in chunk
 
@@ -42,7 +42,7 @@ class TestSplitLongMessage:
         """Code blocks (```) should not be split in the middle."""
         code_block = "```\nprint('hello')\n```"
         text = code_block + "\n\nparagraph 2\n\nparagraph 3"
-        result = _split_long_message(text, "Char")
+        result = split_long_message(text, "Char")
 
         # Verify no chunk has a backtick without its matching partner
         for chunk in result:
@@ -54,18 +54,18 @@ class TestSplitLongMessage:
 
     def test_empty_text_returns_single_chunk(self):
         """Empty text should return a single (empty) chunk."""
-        result = _split_long_message("")
+        result = split_long_message("")
         assert len(result) == 1
 
     def test_none_header_is_fine(self):
         """Empty header string should work without errors."""
-        result = _split_long_message("Some text", "")
+        result = split_long_message("Some text", "")
         assert isinstance(result, list)
 
     def test_long_single_line_url_is_split_safely(self):
         """A token-less URL longer than the safe limit should not exceed it."""
         url = "https://example.com/" + "a" * 4000
-        result = _split_long_message(url, "--- Character ---")
+        result = split_long_message(url, "--- Character ---")
         assert len(result) > 1
         for chunk in result:
             assert len(chunk) <= DISCORD_SAFE_CHUNK
@@ -74,7 +74,7 @@ class TestSplitLongMessage:
         """Long line-based content should be split without exceeding the budget."""
         long_lines = ["word " * 120 for _ in range(30)]
         text = "\n".join(long_lines)
-        result = _split_long_message(text, "Header")
+        result = split_long_message(text, "Header")
         for chunk in result:
             assert len(chunk) <= DISCORD_SAFE_CHUNK
 
@@ -85,9 +85,9 @@ class TestSendLongResponseIntegration:
     @pytest.mark.asyncio
     async def test_short_reply_no_chunking(self):
         """Short reply should not be chunked."""
-        from utils.response_splitter import _split_long_message
+        from utils.response_splitter import split_long_message
 
-        chunks = _split_long_message("Short reply", "Char")
+        chunks = split_long_message("Short reply", "Char")
         assert len(chunks) == 1
 
 
@@ -105,20 +105,20 @@ class TestChunkBudget:
     def test_limit_shrinks_the_budget_for_the_caller_wrapper(self):
         text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
                            for i in range(12))
-        chunks = _split_long_message(text, "", limit=400)
+        chunks = split_long_message(text, "", limit=400)
         assert len(chunks) > 1
         assert all(len(c) <= 400 for c in chunks), [len(c) for c in chunks]
 
     def test_limit_is_capped_by_the_hard_discord_ceiling(self):
         from utils.response_splitter import DISCORD_MSG_LIMIT
-        chunks = _split_long_message("x" * 5000, "", limit=99_999)
+        chunks = split_long_message("x" * 5000, "", limit=99_999)
         assert all(len(c) <= DISCORD_MSG_LIMIT for c in chunks)
 
     def test_header_stays_counted_with_a_limit(self):
         text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
                            for i in range(12))
         head = "--- Character ---"
-        chunks = _split_long_message(text, head, limit=500)
+        chunks = split_long_message(text, head, limit=500)
         assert all(len(c) <= 500 and c.startswith(head) for c in chunks), [len(c) for c in chunks]
 
     def test_a_reply_that_fits_one_chunk_comes_back_bare(self):
@@ -132,11 +132,11 @@ class TestChunkBudget:
         """
         head = "--- Character ---"
         text = "x" * (DISCORD_SAFE_CHUNK - len(head) - 1)
-        chunks = _split_long_message(text, head)
+        chunks = split_long_message(text, head)
         assert len(chunks) == 1
         assert chunks[0] == text, "a just-fits reply should not be split"
 
-        chunks = _split_long_message(text + "y", head)
+        chunks = split_long_message(text + "y", head)
         assert len(chunks) > 1, "one character over the reserved budget must split"
         assert all(c.startswith(head) and len(c) <= DISCORD_SAFE_CHUNK for c in chunks)
 
@@ -144,7 +144,7 @@ class TestChunkBudget:
         """The splitter may drop the paragraph separator at a cut, never a
         paragraph (a paragraph longer than the budget is hard-cut by design)."""
         paras = [f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 6).strip() for i in range(20)]
-        chunks = _split_long_message("\n\n".join(paras), "", limit=500)
+        chunks = split_long_message("\n\n".join(paras), "", limit=500)
         joined = "".join(chunks)
         for p in paras:
             assert p in joined

@@ -57,11 +57,11 @@ async def _send_dry_run_prompt(interaction: discord.Interaction, final_prompt: s
     and the chunk budget is reserved against the LONGEST header either form can
     produce plus the two fence lines.
     """
-    from utils.response_splitter import DISCORD_MSG_LIMIT, _split_long_message
+    from utils.response_splitter import DISCORD_MSG_LIMIT, split_long_message
 
     worst_head = max(len(_DRY_HEAD_SINGLE), len(_DRY_HEAD_PART_MAX))
     budget = max(1, DISCORD_MSG_LIMIT - worst_head - 1 - len(_FENCE_OPEN) - len(_FENCE_CLOSE))
-    pieces = _split_long_message(final_prompt, "", limit=budget)
+    pieces = split_long_message(final_prompt, "", limit=budget)
     total = len(pieces)
     for i, piece in enumerate(pieces, start=1):
         head = (_DRY_HEAD_SINGLE if total == 1

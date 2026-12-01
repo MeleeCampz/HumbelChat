@@ -248,13 +248,13 @@ async def handle_ocr_command(
         # header and then prefixed "🔍 OCR (part i/n)" on top: a 1989-char chunk
         # left the splitter fine and became a 2007-char message, which Discord
         # rejects — so the first page of a long OCR came back missing (audit
-        # 2026-11-30).  _split_long_message puts the header INSIDE every chunk
+        # 2026-11-30).  split_long_message puts the header INSIDE every chunk
         # and reserves room for it; the part counter then adds ≤ 8 on top of
         # the 1990 budget.
-        from utils.response_splitter import _split_long_message
-        chunks = _split_long_message(reply, _HEAD)
+        from utils.response_splitter import split_long_message
+        chunks = split_long_message(reply, _HEAD)
         for i, chunk in enumerate(chunks, start=1):
-            # A reply that needs no splitting comes back BARE — _split_long_message
+            # A reply that needs no splitting comes back BARE — split_long_message
             # reserves room for the header but only writes it when it actually
             # splits. That left an OCR of 1901–1971 characters, and only that band,
             # without the header the shorter and longer cases both got.

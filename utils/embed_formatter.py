@@ -309,10 +309,15 @@ def _html_to_pipe_table(region: str) -> str:
     return "\n".join(lines)
 
 
-def _sanitize_html(text: str) -> str:
+def sanitize_html(text: str) -> str:
     """Convert HTML tables to pipe tables; strip any other stray tags.
 
     Discord has no HTML support — anything left would render as raw markup.
+
+    Public on purpose: the plain-text delivery path
+    (:func:`utils.response_splitter.send_long_response`) sanitizes before it
+    chunks, so this belongs to the module's surface, not to the embed builder's
+    internals.
     """
     if "<table" not in text.lower():
         if _HTML_TAG_RE.search(text):
@@ -634,7 +639,7 @@ def _build_embed_impl(
     if not text or not text.strip():
         return None
 
-    text = _sanitize_html(text)
+    text = sanitize_html(text)
     blocks = _extract_blocks(text)
     if not blocks:
         return None
