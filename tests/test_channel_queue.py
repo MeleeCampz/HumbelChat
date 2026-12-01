@@ -96,3 +96,59 @@ async def test_slot_is_released_after_block():
     for i in range(3):
         async with channel_slot(400):
             await asyncio.sleep(0.001)
+
+
+def test_slot_survives_an_event_loop_change():
+    """A contended slot must not strand the next request after the loop changes.
+
+    A ``Queue`` binds to the loop that first makes it WAIT. The old bookkeeping
+    kept one queue per channel for the process, so a channel whose slot had been
+    contended in an earlier event loop handed that queue to the next request in a
+    NEW loop — the token was in the queue, but the waiter blocked on a future
+    owned by the finished loop. Measured on the pre-fix code as a HANG (the run
+    had to be killed), which is why this test bounds itself: a test that hangs is
+    a test that never reports anything.
+
+    A bot loop restart reaches this; the suite reaches it today because
+    pytest-asyncio builds a fresh loop per test — two tests contending the same
+    channel id used to end in ``RuntimeError: <Queue …> is bound to a different
+    event loop`` raised out of the request, not in the queue.
+    """
+    def cycle(tag: str) -> list[str]:
+        done: list[str] = []
+
+        async def holder() -> None:
+            async with channel_slot(500, name=f"{tag}-holder"):
+                done.append(f"{tag}-holder")
+                await asyncio.sleep(0.05)
+
+        async def waiter() -> None:
+            async with channel_slot(500, name=f"{tag}-waiter"):
+                done.append(f"{tag}-waiter")
+
+        async def run() -> None:
+            # Holder and waiter are SEPARATE tasks: the holder owns the slot so
+            # the waiter genuinely waits, which is what binds the queue.
+            h = asyncio.create_task(holder())
+            await asyncio.sleep(0.01)
+            w = asyncio.create_task(waiter())
+            await asyncio.wait_for(asyncio.gather(h, w), timeout=3.0)
+
+        asyncio.run(run())
+        return done
+
+    assert cycle("loop-A") == ["loop-A-holder", "loop-A-waiter"]
+    # Pre-fix: RuntimeError("… is bound to a different event loop") — the queue
+    # that loop A left behind cannot be waited on from loop B.
+    assert cycle("loop-B") == ["loop-B-holder", "loop-B-waiter"]
+
+
+@pytest.mark.asyncio
+async def test_same_loop_reuses_the_same_queue():
+    """Within one loop the slot is NOT rebuilt — FIFO and its waiters survive."""
+    from utils.channel_queue import _queue_for
+
+    first = _queue_for(600)
+    async with channel_slot(600):
+        assert _queue_for(600) is first
+    assert _queue_for(600) is first
