@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import pathlib
 
 import pytest
 
@@ -22,8 +23,7 @@ def _restore_registry():
     cc._CHARACTERS, cc._DEFAULT_KEY, cc._CHAR_DISPLAY_MAP = saved
 
 
-def _write(tmp_path, payload) -> "pathlib.Path":
-    import pathlib
+def _write(tmp_path, payload) -> pathlib.Path:
     p = tmp_path / "characters.json"
     p.write_text(json.dumps(payload), encoding="utf-8")
     return p
