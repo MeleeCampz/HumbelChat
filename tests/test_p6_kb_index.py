@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -480,7 +481,19 @@ def _fill_store(tmp_path):
                   source_file="session.md",
                   embedding=[0.3, 0.2, 0.1]),
     ]
-    inner = SimpleNamespace(_docs=docs, _mat_cache=None)
+    # A KBVectorIndex that never calls super().__init__: the fill and the lexical
+    # leg need the real caches (P7 §F moved the corpus onto the index), not an
+    # embedder.
+    from kb.vector_db import KBVectorIndex
+
+    class _DuckIndex(KBVectorIndex):
+        def __init__(self, entries):
+            self._docs = entries
+            self._mat_cache = None
+            self._bm25_cache = None
+            self._bm25_lock = threading.Lock()
+
+    inner = _DuckIndex(docs)
     return SimpleNamespace(
         _index=inner,
         _context_lines={},

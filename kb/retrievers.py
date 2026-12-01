@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import threading
 import time
 import logging
 import pathlib
@@ -40,7 +39,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from kb.index import KBIndexStore
-    from kb.lexical import BM25
     from kb.vector_db import KBVectorIndex
 
 logger = logging.getLogger("kb.retrievers")
@@ -625,37 +623,12 @@ def _dense_leg_state() -> tuple[bool, str]:
 
 
 # ── Hybrid lexical (BM25) leg ─────────────────────────────────────────────
-# A BM25 index over every chunk's content, cached by identity of ``idx._docs`` so it is
-# built once and reused across queries (rebuilt automatically when the doc list object is
-# replaced). Provides an exact-term signal to fuse with dense vectors via RRF.
-_bm25_cache: tuple["BM25", Any, int] | None = None  # (BM25, docs_ref, count)
-_bm25_build_lock = threading.Lock()
-
-
-def _get_bm25(idx: "KBVectorIndex") -> "BM25":
-    """Return a cached BM25 index for *idx*, building it on first use.
-
-    The build is guarded by a lock (review 2026-11, R6b): concurrent first
-    queries used to each build a full corpus (BM25 over 5.9k passages ≈
-    0.5 s) on the shared thread pool — now one builds, the rest wait and
-    reuse. Callers reach it via asyncio.to_thread, so a threading.Lock (not
-    an asyncio one) is the right guard.
-    """
-    global _bm25_cache
-    docs = idx._docs
-    cache = _bm25_cache
-    if cache is not None and cache[1] is docs and cache[2] == len(docs):
-        return cache[0]
-    with _bm25_build_lock:
-        cache = _bm25_cache
-        if cache is not None and cache[1] is docs and cache[2] == len(docs):
-            return cache[0]
-        from kb.lexical import BM25
-        # Contextual passages: the lexical leg sees the same framed text as the
-        # dense leg, so a context line (e.g. "Session 7 of …") is matchable here too.
-        bm25 = BM25([d.passage_text() for d in docs])
-        _bm25_cache = (bm25, docs, len(docs))
-        return bm25
+# The corpus itself lives with the doc list it tokenizes (KBVectorIndex.bm25 /
+# lexical_corpus, P7 §F): every kb.index mutation replaces that list, so the cache
+# that is invalidated by a mutation is the one on the object being mutated.
+# kb.index used to import kb.retrievers here to warm it — the edge that made the
+# two packages a cycle. BM25 gives an exact-term signal to fuse with dense vectors
+# via RRF.
 
 
 def _lexical_ranking(idx: "KBVectorIndex", query: str, limit: int) -> list[tuple[str, str, float]]:
@@ -663,12 +636,12 @@ def _lexical_ranking(idx: "KBVectorIndex", query: str, limit: int) -> list[tuple
 
     Synchronous (CPU) — call via ``asyncio.to_thread``.
     """
-    bm25 = _get_bm25(idx)
+    bm25, passages = idx.lexical_corpus()
     scores = bm25.scores(query)
-    docs = idx._docs
     ranked = [
-        (docs[i].retrieval_name(), docs[i].passage_text(), float(s))
-        for i, s in enumerate(scores) if s > 0
+        (name, passage, float(score))
+        for (name, passage), score in zip(passages, scores)
+        if score > 0
     ]
     ranked.sort(key=lambda t: -t[2])
     return ranked[:limit]

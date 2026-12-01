@@ -220,6 +220,12 @@ def _gate_index(monkeypatch, ranked):
         def embedding_map(self):
             return {}
 
+        def lexical_corpus(self):
+            from kb.lexical import BM25
+            docs = self._docs
+            return (BM25([d.passage_text() for d in docs]),
+                    [(d.retrieval_name(), d.passage_text()) for d in docs])
+
     class FakeStore:
         def get_index(self):
             return FakeIdx()
@@ -238,7 +244,6 @@ class TestDenseLegGate:
         monkeypatch.setattr("config.settings.RAG_IMAGE_MODE_LEXICAL_ONLY", True)
         monkeypatch.setattr("config.settings.RAG_MIN_ATTACH_SCORE", 0.0)
         monkeypatch.setattr("config.settings.RAG_ATTACH_FLOOR", 0.0)
-        monkeypatch.setattr(R, "_bm25_cache", None)
         return _gate_index(monkeypatch, ranked)
 
     @pytest.mark.asyncio
@@ -439,7 +444,6 @@ class TestWarmCaches:
     @pytest.mark.asyncio
     async def test_update_warms_matrix_and_bm25(self, tmp_store, monkeypatch):
         store, kb_dir = tmp_store
-        monkeypatch.setattr(R, "_bm25_cache", None)
         await store.load()
         (kb_dir / "b.md").write_text("# Beta\nlongsword damage die\n", newline="\n")
         assert await store.update_single_document(kb_dir / "b.md") is True
@@ -447,7 +451,7 @@ class TestWarmCaches:
         idx = store.get_index()
         assert idx is not None and idx._mat_cache is not None, (
             "mutation must leave the numpy rank matrix WARM (no first-query rebuild)")
-        cache = R._bm25_cache
+        cache = idx._bm25_cache
         assert cache is not None and cache[1] is idx._docs, (
             "mutation must leave the BM25 corpus cached against the NEW docs list")
 
@@ -584,7 +588,6 @@ _R5_SHARED = _r5_pad("Common", 50)  # byte-identical section in BOTH books
 def r5_store(tmp_path):
     """Two books sharing one byte-identical header section (>MAX_CHUNK_SIZE
     files so header splitting isolates it) — the live Griffon collision shape."""
-    import pathlib
     from kb.index import KBIndexStore
     kb_dir = tmp_path / "kb"
     kb_dir.mkdir()

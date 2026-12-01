@@ -25,7 +25,6 @@ Coverage of the findings
 from __future__ import annotations
 
 import ast
-import json
 import logging
 import pathlib
 import types
@@ -86,7 +85,9 @@ def _install_store(
     monkeypatch.setattr(R, "_index_store", store)
     monkeypatch.setattr(R, "_kb_path_for_store", str(kb_path))
     monkeypatch.setattr(R, "_gpu_mode", "rag")
-    monkeypatch.setattr(R, "_bm25_cache", None, raising=False)
+    # P7 §F: the BM25 corpus cache is per-index (KBVectorIndex._bm25_cache), so a
+    # fresh fake index needs no module-level reset — a stale corpus can no longer
+    # outlive the doc list it describes.
     monkeypatch.setattr(T, "_kb_path", lambda: pathlib.Path(str(kb_path)))
     # No LLM, no network in these tests: the expansion pass must not reach for a
     # client and the rerank stage must not reach for a sidecar.
@@ -443,3 +444,86 @@ class TestToolResultBudgetIsOneNumber:
         assert "TOOL_RESULT_CAP" in src
 
 
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# §F — the kb.index ↔ kb.retrievers cycle, pinned as a fact about the tree
+# ──────────────────────────────────────────────────────────────────────────
+def _imported_modules(path: str) -> set[str]:
+    """Top-level and function-level module names imported by *path*."""
+    tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+    return found
+
+
+class TestTheIndexRetrieversCycleIsGone:
+    """kb.index used to import kb.retrievers inside _warm_retrieval_caches, the
+    one edge that made the two packages a real cycle (P7 §F). It existed to
+    warm a BM25 corpus kb.retrievers owned — a cache kb.index had to invalidate
+    because ITS mutations replace the doc list. The corpus moved to
+    KBVectorIndex (bm25 / lexical_corpus), so the warm-up calls the object it
+    just mutated and the edge is gone."""
+
+    def test_kb_index_does_not_import_kb_retrievers(self):
+        imports = _imported_modules("kb/index.py")
+        assert not any(m == "kb.retrievers" or m.startswith("kb.retrievers.")
+                       for m in imports), sorted(imports)
+
+    def test_kb_vector_db_does_not_import_kb_retrievers(self):
+        """The corpus moved to the storage layer, but it must not reach back up
+        into retrieval: only kb.lexical (the algorithm) is imported."""
+        imports = _imported_modules("kb/vector_db.py")
+        assert not any(m == "kb.retrievers" or m.startswith("kb.retrievers.")
+                       for m in imports), sorted(imports)
+        assert "kb.lexical" in imports
+
+    def test_the_corpus_cache_is_invalidated_by_the_mutation_not_by_an_import(self):
+        """What the removed edge was FOR: after a mutation the corpus must describe
+        the NEW doc list, without anyone calling an invalidator."""
+        import threading
+
+        from kb.vector_db import KBVectorIndex
+
+        class DuckIndex(KBVectorIndex):
+            def __init__(self, docs):
+                self._docs = docs
+                self._mat_cache = None
+                self._bm25_cache = None
+                self._bm25_lock = threading.Lock()
+
+        class Doc:
+            def __init__(self, name, text):
+                self.name, self.text = name, text
+
+            def retrieval_name(self):
+                return self.name
+
+            def passage_text(self):
+                return self.text
+
+        # Three docs, not one: BM25's IDF is NEGATIVE for a term that appears in
+        # every document (n=1 -> log(0.5/1.5)+1 < 0), so a one-document corpus
+        # scores nothing whatever the text says (the same trap kb.index's own
+        # lexical corpus has to live with).
+        idx = DuckIndex([
+            Doc("rules.md [R]", "archery ranges and cover"),
+            Doc("gear.md [G]", "longsword damage and weight"),
+        ])
+        old_corpus = idx.bm25()
+        assert old_corpus.scores("archery")[0] > 0.0
+
+        # A mutation replaces the list (kb.index does this on every update).
+        idx._docs = idx._docs + [Doc("lore.md [L]", "the toll bridge at dusk")]
+        new_corpus = idx.bm25()
+        assert new_corpus is not old_corpus, "a corpus outlived the list it tokenized"
+        assert new_corpus.scores("toll bridge")[2] > 0.0
+        assert idx.lexical_corpus()[1] == [
+            ("rules.md [R]", "archery ranges and cover"),
+            ("gear.md [G]", "longsword damage and weight"),
+            ("lore.md [L]", "the toll bridge at dusk"),
+        ]

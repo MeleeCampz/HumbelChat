@@ -366,7 +366,7 @@ async def generate_missing_context_lines(
     if mutated:
         # P6 #6: the fill wrote context_line ONTO THE LIVE _DocEntry objects. The
         # retrieval caches key on the DOC-LIST OBJECT + its length —
-        # KBVectorIndex._ensure_matrix (P2 #17) and kb.retrievers._get_bm25 both
+        # KBVectorIndex._ensure_matrix (P2 #17) and KBVectorIndex.bm25 both
         # cache by identity — and kb/index.py::_reembed_window states the house
         # rule out loud: "Replace the DOC LIST OBJECT, don't mutate entries in
         # place". The fill was the one path that broke it: reload_context_lines()

@@ -14,8 +14,9 @@ import hashlib
 import logging
 import math
 import pathlib
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, ClassVar, Iterator, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +138,14 @@ class KBVectorIndex:
     should fall back to keyword search (see ``kb.retrievers._keyword_fallback``).
     """
 
+    # P7 §F defaults for the lexical corpus. Every construction path must find
+    # both attributes: this class is built by __init__, by from_entries
+    # (cls.__new__, no __init__ at all — the same reason _mat_cache is set
+    # there), and by test doubles that skip both. The defaults are a shared
+    # lock; the real constructors give each index its own.
+    _bm25_cache: tuple[Any, list[_DocEntry], int] | None = None
+    _bm25_lock: ClassVar[threading.Lock] = threading.Lock()
+
     def __init__(self) -> None:
         self._docs: list[_DocEntry] = []
         # P2 #17: lazily-built numpy (matrix, norms) cache, invalidated whenever
@@ -145,6 +154,10 @@ class KBVectorIndex:
         # (matrix, norms, docs, n) — the two arrays are numpy (Any: numpy is
         # imported lazily inside _ensure_matrix); invalidated on _docs replace.
         self._mat_cache: tuple[Any, Any, list[_DocEntry], int] | None = None
+        # P7 §F: the BM25 corpus lives here, next to the doc list it tokenizes
+        # (see bm25()). It used to be a kb.retrievers module global.
+        self._bm25_cache: tuple[Any, list[_DocEntry], int] | None = None
+        self._bm25_lock = threading.Lock()
         from config.settings import effective_embedding_model
         self._embedder = Embedder(model_name=effective_embedding_model())
 
@@ -227,6 +240,8 @@ class KBVectorIndex:
         from config.settings import effective_embedding_model
         index._embedder = Embedder(model_name=effective_embedding_model())
         index._mat_cache = None  # P2 #17
+        index._bm25_cache = None  # P7 §F (from_entries skips __init__)
+        index._bm25_lock = threading.Lock()
         docs: list[_DocEntry] = []
         for (n, c, s), e in zip(entries, embeddings):
             fh = file_hashes[len(docs)] if file_hashes else None
@@ -290,6 +305,68 @@ class KBVectorIndex:
 
     def count(self) -> int:
         return len(self._docs)
+
+    def iter_passages(self) -> Iterator[tuple[str, str]]:
+        """``(retrieval_name, passage_text)`` for every chunk, in index order.
+
+        The public surface for the readers that need BOTH the label and the text
+        (the tool chunk scans). They used to walk ``idx._docs`` and call the
+        entry methods themselves — a private reach-in from a package that only
+        owns retrieval (P7 §F).
+
+        *passage_text* is the FRAMED text (context line + content when a
+        contextual fill produced one), so a lexical reader sees what the dense
+        leg ranked.
+        """
+        for doc in list(self._docs):
+            yield doc.retrieval_name(), doc.passage_text()
+
+    def _bm25_state(self) -> tuple[Any, list[_DocEntry]]:
+        """``(BM25 corpus, the doc list it was built from)``, built once per list.
+
+        Lock-guarded (review 2026-11 R6b): concurrent first queries used to each
+        build a full corpus (BM25 over ~6k passages ≈ 0.5 s) on the shared thread
+        pool — one builds, the rest wait and reuse. Callers reach this through
+        ``asyncio.to_thread``, so a ``threading.Lock`` is the right guard.
+        """
+        docs = self._docs
+        cache = self._bm25_cache
+        if cache is not None and cache[1] is docs and cache[2] == len(docs):
+            return cache[0], docs
+        with self._bm25_lock:
+            cache = self._bm25_cache
+            docs = self._docs
+            if cache is not None and cache[1] is docs and cache[2] == len(docs):
+                return cache[0], docs
+            from kb.lexical import BM25
+
+            # Contextual passages: the lexical leg frames the text the same way
+            # the dense leg does, so a context line ("Session 7 of …") is
+            # matchable here too.
+            bm = BM25([doc.passage_text() for doc in docs])
+            self._bm25_cache = (bm, docs, len(docs))
+            return bm, docs
+
+    def bm25(self) -> Any:
+        """The BM25 corpus over the current doc list.
+
+        Owned here, next to the doc list it tokenizes, because every kb.index
+        mutation REPLACES that list: a corpus cached in kb.retrievers could only
+        be invalidated by kb.index importing kb.retrievers — the one import edge
+        that made the two packages a real cycle (P7 §F). A corpus that outlives
+        the list it describes silently ranks the pre-mutation text.
+        """
+        return self._bm25_state()[0]
+
+    def lexical_corpus(self) -> tuple[Any, list[tuple[str, str]]]:
+        """``(BM25 corpus, [(retrieval_name, passage_text), …])`` — one doc list.
+
+        Returned together so a ranker can zip ``bm25.scores(query)`` with the
+        labels without re-reading ``self._docs`` in between: a mutation landing
+        between two reads would misalign scores against names.
+        """
+        bm, docs = self._bm25_state()
+        return bm, [(doc.retrieval_name(), doc.passage_text()) for doc in docs]
 
     # ── P2 #17: numpy-accelerated ranking (pure-Python fallback) ──
 

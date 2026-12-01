@@ -778,16 +778,21 @@ class KBIndexStore:
         rebuilds (~0.9 s of CPU for 5.9k chunks: 457 ms matrix + 456 ms BM25,
         R6 in the 2026-11 review) on the critical reply path. Building them
         here, off the event loop in a worker thread, moves the cost to the
-        mutation. Non-fatal: the lazy path in _ensure_matrix/_get_bm25 still
-        works if this fails.
+        mutation. Non-fatal: the lazy path in _ensure_matrix/KBVectorIndex.bm25
+        still works if this fails.
+
+        Both caches are built THROUGH the index object (P7 §F). This used to be
+        ``import kb.retrievers; R._get_bm25(idx)`` — kb.index importing the
+        package that imports kb.index, the one edge that made the two a real
+        cycle, and the reason the corpus cache had to move to the object whose
+        mutation invalidates it.
         """
         if idx.is_empty():
             return
 
         def _warm() -> None:
             idx._ensure_matrix()
-            import kb.retrievers as R
-            R._get_bm25(idx)
+            idx.bm25()
 
         try:
             await asyncio.to_thread(_warm)
@@ -1007,7 +1012,7 @@ class KBIndexStore:
                 return 0, len(targets)
 
             # Replace the DOC LIST OBJECT, don't mutate entries in place: both
-            # KBVectorIndex._ensure_matrix (P2 #17) and kb.retrievers._get_bm25
+            # KBVectorIndex._ensure_matrix (P2 #17) and KBVectorIndex.bm25 (P7 §F)
             # cache by list IDENTITY + length, so an in-place embedding swap
             # would keep serving the stale matrix and the stale BM25 corpus.
             self._index._docs = new_docs

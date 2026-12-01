@@ -209,10 +209,9 @@ class TestCacheInvalidation:
     @pytest.mark.asyncio
     async def test_bm25_corpus_is_rebuilt_and_sees_the_context_line(self, kb):
         """BM25 caches tokenized text, so a stale corpus would stay blind."""
-        from kb.retrievers import _get_bm25
         store = _store(kb)
         idx = await store.load()
-        corpus_raw = _get_bm25(idx)                    # built pre-fill: raw chunks only
+        corpus_raw = idx.bm25()                        # built pre-fill: raw chunks only
         assert corpus_raw.scores("polearm master phb")[0] == 0.0
 
         # The fill lands: line on the doc + sidecar on disk, vector still raw.
@@ -222,7 +221,7 @@ class TestCacheInvalidation:
         store.save_context_lines(store._context_lines)
 
         assert await store.reembed_contextualized({_sk(alpha)}) == 1
-        corpus_new = _get_bm25(store._index)
+        corpus_new = store._index.bm25()
         assert corpus_new is not corpus_raw
         assert corpus_new.scores("polearm master phb")[0] > 0.0
 

@@ -6,7 +6,7 @@ similarity, while BM25 captures exact term overlap — which matters a lot for a
 KB full of proper names, stat values, and spell/ability terms that paraphrase poorly.
 
 The index is built once per set of chunks and cached by the caller (see
-``kb.retrievers._get_bm25``), so per-query cost is just scoring the query against the
+``KBVectorIndex.bm25``), so per-query cost is just scoring the query against the
 precomputed term frequencies.
 """
 from __future__ import annotations

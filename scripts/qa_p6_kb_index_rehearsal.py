@@ -211,7 +211,7 @@ async def main() -> int:
         raise RuntimeError("chat backend down (rehearsal)")
 
     target = st3.get_index()
-    before = retrievers._get_bm25(target)
+    before = target.bm25()
     with patch.object(AI, "complete_text", new=AsyncMock(side_effect=dead_ai)), \
          patch.object(AI, "_make_client", return_value=object()), \
          patch.object(AI, "_validate_model", new=AsyncMock(return_value="stub-chat")), \
@@ -233,7 +233,7 @@ async def main() -> int:
          patch.object(AI, "_validate_model", new=AsyncMock(return_value="stub-chat")), \
          patch.object(AI, "_backend_model_ids", new=AsyncMock(return_value=None)):
         n = await contextual_gen.generate_missing_context_lines(st3, batch_pause=0, reembed=False)
-    after = retrievers._get_bm25(target)
+    after = target.bm25()
     framed = sum(1 for d in after.doc_tokens if "framing" in " ".join(d))
     check("the fill framed every chunk", n > 0, f"{n} line(s) written")
     check("BM25 rebuilt and sees the framing lines",

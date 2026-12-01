@@ -181,28 +181,59 @@ def test_lexical_ranking_returns_relevant_first(monkeypatch):
         _docs = [FakeDoc("a.md", "dragon hoards gold"),
                  FakeDoc("b.md", "calendar moons")]
 
-    monkeypatch.setattr(R, "_bm25_cache", None)  # reset cache between tests
+        def lexical_corpus(self):  # what KBVectorIndex.lexical_corpus provides
+            from kb.lexical import BM25
+            docs = self._docs
+            return (BM25([d.passage_text() for d in docs]),
+                    [(d.retrieval_name(), d.passage_text()) for d in docs])
+
     ranked = R._lexical_ranking(FakeIdx(), "dragon", limit=5)
     assert ranked and ranked[0][0] == "a.md"
     assert ranked[0][2] > 0
 
 
-def test_get_bm25_caches_by_docs_identity(monkeypatch):
-    import kb.retrievers as R
+def test_bm25_corpus_caches_by_docs_identity():
+    """The corpus is cached on the index, against the doc LIST it tokenized (P7 §F).
+
+    A KBVectorIndex subclass that never calls super().__init__ — the cache logic
+    needs no embedder, and building one would reach for a model.
+    """
+    import threading
+
+    from kb.vector_db import KBVectorIndex
+
+    class DuckIndex(KBVectorIndex):
+        def __init__(self, docs):
+            self._docs = docs
+            self._mat_cache = None
+            self._bm25_cache = None
+            self._bm25_lock = threading.Lock()
 
     class FakeDoc:
         def __init__(self, content):
             self.content = content
 
+        def retrieval_name(self):
+            return self.content
+
         def passage_text(self):
             return self.content
 
     docs = [FakeDoc("hello world")]
-    idx = type("I", (), {"_docs": docs})()
-    monkeypatch.setattr(R, "_bm25_cache", None)
-    first = R._get_bm25(idx)
-    second = R._get_bm25(idx)
-    assert first is second  # same _docs object -> cached
+    idx = DuckIndex(docs)
+    assert idx.bm25() is idx.bm25()  # same _docs object -> one corpus
+
+    # Replacing the list is what every kb.index mutation does.
+    idx._docs = docs + [FakeDoc("second chunk")]
+    corpus = idx.bm25()
+    assert corpus is not None
+    assert idx.bm25() is corpus
+
+    # lexical_corpus() hands back labels built from the SAME list the corpus
+    # tokenized, so scores and names cannot come from two different generations.
+    bm25, passages = idx.lexical_corpus()
+    assert bm25 is corpus
+    assert [name for name, _ in passages] == ["hello world", "second chunk"]
 
 
 # ── #4: index-build embedder (GPU backend vs local) + remote fallback ───────
