@@ -243,6 +243,9 @@ async def run_agent_loop(
     )
 
     meta = AgentTurnMeta()
+    # How many times the single-turn fallback has ALREADY been asked of the
+    # backend (see the last-resort net at the end of the loop).
+    fallback_attempts = 0
     iterations = (max_iterations if max_iterations is not None
                   else RAG_AGENT_MAX_ITERATIONS)
     calls_cap = (max_tool_calls if max_tool_calls is not None
@@ -280,7 +283,8 @@ async def run_agent_loop(
 
     async def _finish_with_fallback(reason: str) -> tuple[str, AgentTurnMeta]:
         """Single-turn answer over the tool transcript (results included)."""
-        nonlocal meta
+        nonlocal meta, fallback_attempts
+        fallback_attempts += 1
         log.info("agent fallback (%s): single-turn answer over %d messages",
                  reason, len(messages))
         meta.fallback = True
@@ -470,6 +474,22 @@ async def run_agent_loop(
         return await _plain_final(forced, messages, complete, model), meta
     except Exception as exc:  # noqa: BLE001 — last-resort safety net
         log.warning("agent loop failed (%s); falling back", exc)
+        if fallback_attempts:
+            # The fallback completion ALREADY ran and already failed. Asking
+            # again spends a second full completion on a backend that just
+            # refused us: pre-P4, a decision turn that raised and a fallback
+            # that raised produced THREE completions for one turn (decision +
+            # fallback + fallback-of-the-fallback), each with its own idle
+            # timeout to burn before the user saw anything. The static message
+            # is what the inner handler returns anyway — get there without the
+            # extra request.
+            log.warning(
+                "agent fallback already failed (%d attempt(s)); not asking the "
+                "backend again", fallback_attempts)
+            meta.fallback = True
+            meta.fallback_reason = str(exc)
+            return ("The knowledge-base lookup hit an unexpected error; "
+                    "please try again."), meta
         try:
             return await _finish_with_fallback(f"loop error: {exc}")
         except Exception:  # noqa: BLE001

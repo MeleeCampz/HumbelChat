@@ -1113,6 +1113,12 @@ async def _run_agent_turn(
         kwargs: dict[str, Any] = dict(
             model=model, messages=list(messages), stream=False,
             timeout=ctx.timeout_sec,
+            # The persona's temperature, on EVERY turn of the loop. P4 added it:
+            # the fast path sends ctx.temperature, the agent path sent none, so
+            # the same character sampled differently depending on whether the
+            # question tripped the agent trigger (and a character configured
+            # for 1.0 ran at the backend default on agent turns).
+            temperature=ctx.temperature,
         )
         if ctx.max_tokens is not None:
             kwargs["max_tokens"] = ctx.max_tokens

@@ -359,6 +359,70 @@ def _ctx(**over) -> ac._AIRequestContext:
     return ac._AIRequestContext(**kw)
 
 
+class TestAgentTurnKeepsThePersona_sSampling:
+    @pytest.mark.asyncio
+    async def test_every_agent_turn_sends_the_persona_temperature(self, monkeypatch):
+        """Fast path sent ctx.temperature; the agent path sent none, so the
+        same character sampled differently depending on whether the question
+        tripped the agent trigger."""
+        seen: list[dict] = []
+
+        async def fake_create(client, effort, **kwargs):
+            seen.append(dict(effort=effort, **kwargs))
+            return _resp("A" * 80)
+
+        monkeypatch.setattr(ac, "_create_with_reasoning_fallback", fake_create)
+        text, meta = await ac._run_agent_turn(_ctx(temperature=0.95), "test trigger")
+        assert text.startswith("A" * 80)
+        assert seen, "the agent adapter never reached the backend"
+        assert all(c["temperature"] == 0.95 for c in seen)
+        assert all(c["timeout"] == 120.0 for c in seen)
+        assert seen[0]["effort"] == "off"  # decision turns run with reasoning off
+
+
+class TestAgentLoopDoesNotReaskAFailedFallback:
+    @pytest.mark.asyncio
+    async def test_a_failed_fallback_is_not_asked_twice(self):
+        """Pre-P4: decision turn raises → fallback runs → fallback raises →
+        the last-resort net ran the SAME fallback completion a third time,
+        spending another full backend round trip on a backend that just
+        refused us."""
+        calls: list[bool] = []
+
+        async def complete(messages, model, *, thinking):
+            calls.append(True)
+            raise RuntimeError("backend down")
+
+        answer, meta = await run_agent_loop(
+            complete=complete, model="m", user_message="what is a gobelin?",
+        )
+        assert len(calls) == 2  # one decision turn + ONE fallback
+        assert meta.fallback is True
+        assert "unexpected error" in answer
+
+    @pytest.mark.asyncio
+    async def test_a_failed_decision_turn_still_degrades_to_the_fallback(self):
+        """The degradation path itself must survive the guard."""
+        calls = 0
+
+        async def complete(messages, model, *, thinking):
+            nonlocal calls
+            calls += 1
+            if not thinking:
+                raise RuntimeError("backend down")
+            return "the answer from the transcript"
+
+        answer, meta = await run_agent_loop(
+            complete=complete, model="m", user_message="q",
+        )
+        assert answer == "the answer from the transcript"
+        assert meta.fallback is True
+        assert calls == 2
+
+
+# ───────────── 6. complete_text has a total wall-clock ceiling ─────────────
+
+
 class _SlowStream:
     """A stream that keeps producing: the failure shape idle timeouts miss."""
 
