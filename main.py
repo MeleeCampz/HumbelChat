@@ -76,7 +76,18 @@ def _configure_discord_logger(dev_handler: logging.Handler | None = None) -> Non
     _discord_logger.handlers.clear()
     _discord_logger.addHandler(logging.StreamHandler(sys.stdout))
     _discord_console_level = os.environ.get("BOT_DISCORD_LOG_LEVEL", "INFO")
-    _discord_logger.setLevel(getattr(logging, _discord_console_level.upper(), logging.INFO))
+    _resolved = getattr(logging, str(_discord_console_level).strip().upper(), None)
+    if not isinstance(_resolved, int):
+        # P10 §I: 'BOT_DISCORD_LOG_LEVEL=infd' used to fall back to INFO with no
+        # word said, so an operator who set DEBUG and saw nothing had no clue the
+        # name was misspelled. A rejected knob is a loud knob.
+        log.warning(
+            "BOT_DISCORD_LOG_LEVEL=%r is not a logging level (DEBUG/INFO/WARNING/...); "
+            "using INFO for the discord.py logger.",
+            _discord_console_level,
+        )
+        _resolved = logging.INFO
+    _discord_logger.setLevel(_resolved)
     if dev_handler is not None:
         _discord_logger.addHandler(dev_handler)
     _discord_logger.propagate = False

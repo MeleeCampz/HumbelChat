@@ -590,3 +590,19 @@ class TestErrorPostEscapesUserText:
 #  §I  a log-level typo
 # ════════════════════════════════════════════════════════════════════════
 
+class TestDiscordLogLevel:
+
+    def test_an_invalid_level_is_reported(self, monkeypatch):
+        import logging
+        import main
+        seen: list[str] = []
+
+        def fake_warning(msg, *args):
+            seen.append(msg % args if args else msg)
+
+        monkeypatch.setenv("BOT_DISCORD_LOG_LEVEL", "infd")     # a typo an operator can make
+        monkeypatch.setattr(main.log, "warning", fake_warning)
+        main._configure_discord_logger()
+        assert logging.getLogger("discord").level == logging.INFO
+        assert any("infd" in line for line in seen), (
+            f"a rejected BOT_DISCORD_LOG_LEVEL must be said out loud; saw {seen}")
