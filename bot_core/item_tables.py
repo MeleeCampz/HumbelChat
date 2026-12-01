@@ -28,6 +28,7 @@ import csv
 import logging
 import math
 import random
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,15 @@ TIERS_SUFFIX = "_tiers.csv"
 
 class NoCrTiersError(LookupError):
     """A CR-scaled roll was requested but no cr_tiers.csv exists/is valid."""
+
+
+class ItemTableError(ValueError):
+    """A table exists but cannot be read as an item table (bad header).
+
+    Deliberately NOT a ``LookupError``: the commands already translate
+    ``LookupError`` into "no such table", which is the wrong answer for a
+    table that is there but malformed.
+    """
 
 
 @dataclass(frozen=True)
@@ -73,15 +83,67 @@ class CrTier:
 
 # ── CR parsing ─────────────────────────────────────────────────────────────
 
+#: Vulgar-fraction glyphs users paste out of stat blocks and PDFs.
+_VULGAR_FRACTIONS = {
+    "\u00bd": "1/2",   # ½
+    "\u00bc": "1/4",   # ¼
+    "\u2153": "1/3",   # ⅓
+    "\u2154": "2/3",   # ⅔
+    "\u00be": "3/4",   # ¾
+    "\u215b": "1/8",   # ⅛
+    "\u215c": "3/8",   # ⅜
+    "\u215d": "5/8",   # ⅝
+    "\u215e": "7/8",   # ⅞
+}
+
+#: U+2044 FRACTION SLASH, what "1⁄2" is built from.
+_FRACTION_SLASH = "\u2044"
+
+#: "1 / 4" is the same CR as "1/4" — spaces around the slash are cosmetic.
+_WS_AROUND_SLASH = re.compile(r"\s*/\s*")
+
+
+def _normalize_cr_text(value: str) -> str:
+    """Rewrite pasted CR text into the plain form ``parse_cr`` reads.
+
+    ``"1½"`` → ``"1 1/2"``, ``"1⁄2"`` → ``"1/2"``, ``"1 / 4"`` → ``"1/4"`` — the
+    option description says "e.g. 4 or 1/2", but a stat block copied out of a
+    PDF arrives with glyphs and with spaces around the slash.
+    """
+    text = str(value).strip().replace(_FRACTION_SLASH, "/")
+    for glyph, replacement in _VULGAR_FRACTIONS.items():
+        if glyph in text:
+            # Space-delimited so a glyph glued to a whole number stays a mixed
+            # number: "1½" → "1 1/2", not "11/2".
+            text = text.replace(glyph, f" {replacement} ")
+    text = _WS_AROUND_SLASH.sub("/", text)
+    return " ".join(text.split())
+
+
 def parse_cr(value: str) -> float:
-    """Parse a Challenge Rating: ``"2"``, ``"1/2"``, ``" 1 / 4 "`` → float.
+    """Parse a Challenge Rating: ``"2"``, ``"1/2"``, ``" 1 / 4 "``, ``"1½"``,
+    ``"1 1/2"`` → float.
 
     Raises ``ValueError`` on anything unparseable or negative (CR 0 is valid;
     D&D has CR 0 monsters, but no negative-CR ones).
     """
-    text = str(value).strip()
+    text = _normalize_cr_text(value)
     if not text:
         raise ValueError("empty CR")
+
+    parts = text.split()
+    whole = 0.0
+    if len(parts) == 2:  # mixed number, e.g. "1 1/2"
+        try:
+            whole = float(parts[0])
+        except ValueError as exc:
+            raise ValueError(f"unparseable CR {value!r}") from exc
+        if whole < 0:
+            raise ValueError(f"invalid CR {value!r}")
+        text = parts[1]
+    elif len(parts) > 2:
+        raise ValueError(f"unparseable CR {value!r}")
+
     if "/" in text:
         num, _, den = text.partition("/")
         try:
@@ -96,6 +158,7 @@ def parse_cr(value: str) -> float:
             result = float(text)
         except ValueError as exc:
             raise ValueError(f"unparseable CR {value!r}") from exc
+    result += whole
     if not math.isfinite(result) or result < 0:
         raise ValueError(f"invalid CR {value!r}")
     return result
@@ -177,10 +240,17 @@ directory yields an empty list.
     return tables
 
 
-def _read_csv_rows(path: Path) -> list[dict[str, str]]:
-    """Read a CSV into trimmed string dicts keyed by the header row."""
+def _read_csv_table(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """Read a CSV into ``(header keys, rows)``.
+
+    Header keys are trimmed and lowercased so a ``NAME`` or ``Rarity `` column
+    is recognized; rows are trimmed string dicts keyed by those names.
+    """
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
+        header = [
+            k.strip().lower() for k in (reader.fieldnames or []) if k is not None
+        ]
         rows: list[dict[str, str]] = []
         for raw in reader:
             if raw is None:
@@ -191,14 +261,40 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
                 for k, v in raw.items()
                 if k is not None and isinstance(v, str)
             })
+    return header, rows
+
+
+def _read_csv_rows(path: Path) -> list[dict[str, str]]:
+    """Rows of a CSV as trimmed string dicts (header discarded)."""
+    return _read_csv_table(path)[1]
+
+
+def _item_rows(path: Path) -> list[dict[str, str]]:
+    """Rows of an item-table CSV, validated against the item column contract.
+
+    Raises ``ItemTableError`` when the file has data rows but no ``name``
+    column — the rows are then unreadable as items, and saying so beats
+    reporting the table as absent. A header-only (empty) table is fine.
+    """
+    header, rows = _read_csv_table(path)
+    if rows and "name" not in header:
+        cols = ", ".join(header) or "(no header at all)"
+        raise ItemTableError(
+            f"table '{path.stem}' has no 'name' column — columns found: {cols}. "
+            "The first row of the CSV is the header and must contain 'name'."
+        )
     return rows
 
 
 def load_items(table: str | None = None) -> list[Item]:
     """Load items from one table (case-insensitive, ``.csv`` optional) or all.
 
-    Raises ``LookupError`` when a named table does not exist. Invalid rows
-    (missing name) are skipped with a warning log.
+    Raises ``LookupError`` when a named table does not exist and
+    ``ItemTableError`` when a named table has rows but no ``name`` column (the
+    usual hand-edit mistake — a header typo used to look like "no item tables
+    found"). When loading ALL tables a malformed one is skipped with a warning
+    naming it, so a single broken CSV cannot take down a cross-table search.
+    Invalid rows (missing name) are skipped with a warning log.
     """
     root = _items_dir()
     if table is None:
@@ -215,7 +311,14 @@ def load_items(table: str | None = None) -> list[Item]:
     items: list[Item] = []
     for path in paths:
         table_name = path.stem
-        for row in _read_csv_rows(path):
+        try:
+            rows = _item_rows(path)
+        except ItemTableError as exc:
+            if table is not None:
+                raise
+            log.warning("item_tables: skipping table %s — %s", table_name, exc)
+            continue
+        for row in rows:
             name = row.get("name", "")
             if not name:
                 log.warning("item_tables: skipping row without name in %s: %r", path.name, row)
@@ -244,8 +347,10 @@ def load_items(table: str | None = None) -> list[Item]:
 def _parse_price(raw: str) -> int | None:
     """Parse an optional ``price_gp`` column: ``"100"``, ``"2,500 gp"`` → int.
 
-    Blank → ``None`` (item has no price). Garbage or negative → ``None``
-    (the caller logs a warning).
+    Blank → ``None`` (item has no price). Garbage, negative or non-finite
+    (``"inf"``, ``"1e400"``) → ``None``, and the caller logs a warning: one bad
+    cell must not take down every command that loads the table. A fractional
+    price is truncated toward zero (``"10.7"`` → 10) — the column is gp.
     """
     text = str(raw).strip().replace(",", "").replace("_", "")
     if not text:
@@ -254,7 +359,9 @@ def _parse_price(raw: str) -> int | None:
         text = text[:-2].strip()
     try:
         value = int(float(text))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # OverflowError is what ``int(float("inf"))`` raises — ``1e400`` in a
+        # hand-edited CSV lands here, not in the ValueError branch.
         return None
     return value if value >= 0 else None
 
@@ -265,9 +372,12 @@ def _parse_rarity_ranges(raw: str) -> list[RarityRange]:
     """Parse ``common:3-4;rare:1-2`` → RarityRange list.
 
     Raises ``ValueError`` on any malformed pair (missing ``:``, bad numbers,
-    inverted range, blank rarity name).
+    inverted range, blank rarity name) or a rarity named twice in one row —
+    the same pool would then be sampled twice and one roll could hand back the
+    same item twice, which the rolling contract forbids.
     """
     ranges: list[RarityRange] = []
+    seen: set[str] = set()
     for part in raw.split(";"):
         part = part.strip()
         if not part:
@@ -286,6 +396,9 @@ def _parse_rarity_ranges(raw: str) -> list[RarityRange]:
         name = name.strip().lower()
         if not name or lo < 0 or hi < lo:
             raise ValueError(f"invalid pair {part!r}")
+        if name in seen:
+            raise ValueError(f"duplicate rarity {name!r} in one tier row")
+        seen.add(name)
         ranges.append(RarityRange(name, lo, hi))
     return ranges
 
@@ -302,14 +415,21 @@ def load_cr_tiers(table: str | None = None) -> list[CrTier]:
     """Parse CR tiers sorted by ``min_cr``. Missing file → [].
 
     When ``table`` is given, the per-table curve ``<table>_tiers.csv`` takes
-    precedence; when it doesn't exist (or no table is given), the shared
-    ``cr_tiers.csv`` is used.
+    precedence; when it doesn't exist, is missing, or holds no usable tier row
+    (a typo'd curve), the shared ``cr_tiers.csv`` is used — an unreadable
+    per-table curve must not black out a table that has valid shared tiers.
     """
     root = _items_dir()
     if table:
         path = root / tier_filename(table)
         if path.is_file():
-            return _parse_cr_tiers(path)
+            tiers = _parse_cr_tiers(path)
+            if tiers:
+                return tiers
+            log.warning(
+                "item_tables: %s has no usable tier rows — falling back to %s",
+                path.name, CR_TIERS_FILENAME,
+            )
     path = root / CR_TIERS_FILENAME
     if not path.is_file():
         return []

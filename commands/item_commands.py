@@ -28,6 +28,10 @@ def _load_scope(table: str | None) -> dict[str, Any]:
     """Load the item scope for pool-mutation commands; error dict on failure."""
     try:
         items = item_tables.load_items(table)
+    except item_tables.ItemTableError as exc:
+        # A table that IS there but cannot be read as an item table must not be
+        # answered as "no such table" (P8 §2).
+        return {"ok": False, "error": f"Item table problem — {exc}"}
     except LookupError:
         tables = item_tables.list_tables()
         avail = ", ".join(f"`{t}`" for t in tables) or "*(none)*"

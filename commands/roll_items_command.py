@@ -193,6 +193,8 @@ async def handle_roll_items_command(
                     "(rarities = per-rarity ranges like `common:3-4;rare:1-2`)."
                 ),
             }
+        except item_tables.ItemTableError as exc:
+            return {"ok": False, "error": f"Item table problem — {exc}"}
         except LookupError:
             tables = item_tables.list_tables()
             avail = ", ".join(f"`{t}`" for t in tables) or "*(none — add CSVs to `data/items/`)*"
