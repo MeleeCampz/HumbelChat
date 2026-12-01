@@ -192,6 +192,16 @@ _CHAR_CHOICES: list[app_commands.Choice[str]] = [
 bot = commands.Bot(
     command_prefix=BOT_PREFIX,
     intents=INTENTS,
+    # The Bot object carries the PROCESS-WIDE mention policy. Every send that does
+    # not go through bot_core.channel_delivery — a Messageable.send, a Message.reply,
+    # an interaction response or follow-up, the prefix handler's bare channel.send —
+    # takes `previous_allowed_mentions` from `state.allowed_mentions`, and None here
+    # is Discord's default: everything in the text pings. P9 §A declared the policy
+    # for the paths the delivery layer owns; this is the other half, declared once
+    # where the object every send reads is created. A deliberate exception still
+    # works: the installed merge (previous ⊕ explicit) gives the explicit value
+    # precedence, so an allow-listed command can ask for a ping explicitly.
+    allowed_mentions=channel_delivery.DEFAULT_ALLOWED_MENTIONS,
 )
 # Every background sender (reminders, session highlights, saved roll views,
 # the dead-webhook fallback) resolves the client through
