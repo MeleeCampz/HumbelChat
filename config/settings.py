@@ -44,6 +44,81 @@ def _safe_bool(value: str | None, default: bool) -> bool:
     return default
 
 
+def _settings_log() -> logging.Logger:
+    """Logger for setting-contract warnings (resolved on use: this module is
+    imported before logging is necessarily configured)."""
+    return logging.getLogger("bot.config.settings")
+
+
+# ── Numeric knobs: parse-safe is not the same as usable ───────────────
+# _safe_int/_safe_float answer "this is not a number".  They cannot answer
+# "this is a number that breaks the feature it configures", and a sweep of
+# every numeric knob in this file found both halves of that bug:
+#
+#   a TIMEOUT of 0    httpx.AsyncClient(timeout=0) really does set
+#                     connect=read=pool=0 (verified on the installed httpx), so
+#                     EMBED_TIMEOUT=0 made EVERY embedding call fail at once
+#                     (kb/embedder.py:136) and RERANK_TIMEOUT_SECONDS=0 did the
+#                     same to the reranker (kb/reranker.py:100, :325) — retrieval
+#                     silently loses the reranker AND the agent-mode score gate
+#                     can never fire.  A chat timeout of 0 fails every /ai turn.
+#   a BUDGET of 0     RAG_AGENT_BUDGET_SECONDS=0 ends the agent loop before its
+#                     first turn and RAG_REWRITE_BUDGET_SECONDS=0 silently drops
+#                     every query expansion: the feature stays "on" and stops
+#                     contributing, with nothing in the log saying so.
+# For those, a value below the usable minimum is treated the way a malformed
+# value is — named in the log and raised to the minimum, so the setting still
+# points where the operator pointed instead of switching a feature off.
+#
+# Knobs whose ZERO THIS FILE DOCUMENTS are deliberately left alone
+# (AI_HEALTH_CHECK_INTERVAL, IMAGE_MODE_HOLD_S, CONTEXTUAL_FILL_BATCH_PAUSE_S,
+# CONTEXTUAL_FILL_RECHECK_S, CONTEXTUAL_FILL_MAX_ROUNDS,
+# OBSIDIAN_VAULT_PULL_INTERVAL, RAG_SIDECAR_CIRCUIT_COOLDOWN_S,
+# RERANK_MAX_CHARS, RAG_ATTACH_FLOOR, RAG_MIN_ATTACH_SCORE,
+# SUMMARY_CALL_MAX_TOKENS, IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE,
+# CONTEXTUAL_REEMBED_WINDOW) — tests/test_config_settings.py pins both lists so
+# a later sweep cannot turn one into the other by accident.
+_MIN_TIMEOUT_S = 1.0
+
+
+def _positive_int(name: str, raw: str | None, default: int, *, minimum: int = 1) -> int:
+    value = _safe_int(raw, default)
+    if value < minimum:
+        _settings_log().warning(
+            "%s=%r is below the usable minimum %d; using %d instead.",
+            name, raw, minimum, minimum)
+        return minimum
+    return value
+
+
+def _positive_float(name: str, raw: str | None, default: float,
+                    *, minimum: float = _MIN_TIMEOUT_S) -> float:
+    value = _safe_float(raw, default)
+    if value < minimum:
+        _settings_log().warning(
+            "%s=%r is below the usable minimum %s; using %s instead.",
+            name, raw, minimum, minimum)
+        return minimum
+    return value
+
+
+def _loud_zero(name: str, value: int, what_it_disables: str) -> int:
+    """Keep a zero the operator asked for, but say out loud what it switches off.
+
+    These are COUNTS where 0 is accepted today, is not documented as an "off"
+    switch, and quietly removes the feature's output — the value is kept (a zero
+    budget is a legitimate choice), the silence is not.  A negative value is
+    worse than zero here: RAG_MAX_DOCS=-1 slices [:-1] and drops the LAST
+    attached document while keeping the rest, which reads as retrieval noise.
+    """
+    if value <= 0:
+        _settings_log().warning(
+            "%s=%r: %s  (this is applied silently — if you did not mean it, the "
+            "feature looks like it is running and is not).",
+            name, value, what_it_disables)
+    return value
+
+
 def _history_reset_flag(value: str | None) -> bool:
     """Return True if *value* is the sentinel string "clear" (case-insensitive).
 
@@ -102,8 +177,23 @@ IMAGE_GPU_IDS: list[int] = [
 # Measured footprint (Q4_K_M, logs + published Q4 pipeline math): ~12.5 GiB
 # resident; the transient diffusion working set grows with resolution, so cap
 # the default size.
-IMAGE_DEFAULT_SIZE: int = _safe_int(os.getenv("IMAGE_DEFAULT_SIZE"), 1024)
-IMAGE_MAX_SIZE: int = _safe_int(os.getenv("IMAGE_MAX_SIZE"), 2048)
+# The cap was the comment, not the code: IMAGE_MAX_SIZE was applied to an
+# explicit --size by bot_core/images.py::resolve_size (clamped to [256,
+# IMAGE_MAX_SIZE]) and NEVER to the default — images.py uses `size or
+# IMAGE_DEFAULT_SIZE`, so IMAGE_DEFAULT_SIZE=4096 with IMAGE_MAX_SIZE=2048
+# painted 4096 (verified). MAX first, then DEFAULT bounded by it and reported:
+# the order matters, which is why the two lines are now in that order.
+IMAGE_MAX_SIZE: int = _positive_int("IMAGE_MAX_SIZE", os.getenv("IMAGE_MAX_SIZE"), 2048, minimum=256)
+_IMAGE_DEFAULT_SIZE: int = _positive_int(
+    "IMAGE_DEFAULT_SIZE", os.getenv("IMAGE_DEFAULT_SIZE"), 1024, minimum=256)
+if _IMAGE_DEFAULT_SIZE > IMAGE_MAX_SIZE:
+    _settings_log().warning(
+        "IMAGE_DEFAULT_SIZE=%d exceeds IMAGE_MAX_SIZE=%d; the default is capped to "
+        "the max. An uncapped default paints at a resolution the cap exists to "
+        "refuse: the diffusion working set grows with resolution and the image "
+        "model shares the 4070 with the RAG sidecars.",
+        _IMAGE_DEFAULT_SIZE, IMAGE_MAX_SIZE)
+IMAGE_DEFAULT_SIZE: int = min(_IMAGE_DEFAULT_SIZE, IMAGE_MAX_SIZE)
 # ── GPU mode switching (rag ⇄ image on the 4070) ───────────────────
 # The gpu-switch helper service (scripts/gpu_switch_helper.py, compose service
 # "gpu-switch") wraps: compose stop/start of reranker-llama + embedder-llama
@@ -148,7 +238,7 @@ IMAGE_REWRITE_LOOKUP_WAIT_S: float = _safe_float(
 # well inside it.
 IMAGE_REWRITE_AGENT_BUDGET_SECONDS: float = _safe_float(
     os.getenv("IMAGE_REWRITE_AGENT_BUDGET_SECONDS"), 120.0)
-GPU_SWITCH_TIMEOUT_S: float = _safe_float(os.getenv("GPU_SWITCH_TIMEOUT_S"), 420.0)
+GPU_SWITCH_TIMEOUT_S: float = _positive_float("GPU_SWITCH_TIMEOUT_S", os.getenv("GPU_SWITCH_TIMEOUT_S"), 420.0)
 # Negative prompt for the diffusion model (what to steer AWAY from). Mirrors
 # the hard rules of the rewrite system prompt (no humans / no modern objects)
 # plus standard quality guards — as negative conditioning, which Qwen-Image
@@ -215,8 +305,8 @@ IMAGE_CODE_CORRECTIONS: bool = _safe_bool(os.getenv("IMAGE_CODE_CORRECTIONS"), F
 # `IMAGE_ANIMAL_FLOOR`; the old name still works.)
 IMAGE_WORLD_RULE: str = os.getenv("IMAGE_WORLD_RULE",
                                   os.getenv("IMAGE_ANIMAL_FLOOR", "")).strip()
-IMAGE_GEN_TIMEOUT_S: float = _safe_float(os.getenv("IMAGE_GEN_TIMEOUT_S"), 600.0)
-IMAGE_LOAD_TIMEOUT_S: float = _safe_float(os.getenv("IMAGE_LOAD_TIMEOUT_S"), 300.0)
+IMAGE_GEN_TIMEOUT_S: float = _positive_float("IMAGE_GEN_TIMEOUT_S", os.getenv("IMAGE_GEN_TIMEOUT_S"), 600.0)
+IMAGE_LOAD_TIMEOUT_S: float = _positive_float("IMAGE_LOAD_TIMEOUT_S", os.getenv("IMAGE_LOAD_TIMEOUT_S"), 300.0)
 # (Image-backend base WITHOUT the /v1 suffix — Studio's management API
 # (/api/inference/...) lives on the bare host; derived in bot_core/images.py.)
 
@@ -303,13 +393,13 @@ CONTEXT_WINDOW: int = _safe_int(os.getenv("CONTEXT_WINDOW"), 10)
 # keeps producing data; /ai stop is the escape hatch. Raise this for models
 # with long silent thinking phases (e.g. 300).
 # ``AI_REQUEST_TIMEOUT`` is kept as a fallback alias for existing .env files.
-AI_TIMEOUT_S: float = _safe_float(
-    os.getenv("AI_TIMEOUT_S") or os.getenv("AI_REQUEST_TIMEOUT"), 120.0
+AI_TIMEOUT_S: float = _positive_float(
+    "AI_TIMEOUT_S", os.getenv("AI_TIMEOUT_S") or os.getenv("AI_REQUEST_TIMEOUT"), 120.0
 )
 # §3.9: lightweight backend liveness probe. 0 = only probe once on startup;
 # a positive value starts a periodic background check at that interval.
 AI_HEALTH_CHECK_INTERVAL: int = _safe_int(os.getenv("AI_HEALTH_CHECK_INTERVAL"), 0)
-AI_HEALTH_CHECK_TIMEOUT: int = _safe_int(os.getenv("AI_HEALTH_CHECK_TIMEOUT"), 5)
+AI_HEALTH_CHECK_TIMEOUT: int = _positive_int("AI_HEALTH_CHECK_TIMEOUT", os.getenv("AI_HEALTH_CHECK_TIMEOUT"), 5)
 # P1 #6: fallback (seconds) used when a 429 carries no parseable Retry-After
 # header. The header value itself is clamped to [5, 120] s (see
 # bot_core.errors._parse_retry_after); this is only the no-header fallback.
@@ -394,8 +484,8 @@ def _rewrite_max_tokens(effort: str | None) -> int:
     return 4096 if effort in (None, "off", "low") else 6144
 
 
-IMAGE_REWRITE_MAX_TOKENS: int = _safe_int(
-    os.getenv("IMAGE_REWRITE_MAX_TOKENS"), 0) or _rewrite_max_tokens(IMAGE_REASONING_EFFORT)
+IMAGE_REWRITE_MAX_TOKENS: int = _positive_int(
+    "IMAGE_REWRITE_MAX_TOKENS", os.getenv("IMAGE_REWRITE_MAX_TOKENS"), 0, minimum=0) or _rewrite_max_tokens(IMAGE_REASONING_EFFORT)
 
 # Retained for reference / backward compatibility: chat no longer applies a
 # global output cap — requests omit max_tokens so the backend (LM Studio)
@@ -516,8 +606,13 @@ SESSION_RECAP_PROMPT: str = os.getenv("SESSION_RECAP_PROMPT", "")
 #: additionally requires IMAGE_MODEL to be configured — with no image model
 #: there is nothing to paint with.
 SESSION_IMAGES: bool = _safe_bool(os.getenv("SESSION_IMAGES"), True)
-#: How many key moments (→ one image each) to pick per ended session.
-SESSION_IMAGE_MAX_MOMENTS: int = _safe_int(os.getenv("SESSION_IMAGE_MAX_MOMENTS"), 3)
+SESSION_IMAGE_MAX_MOMENTS: int = _loud_zero(
+    "SESSION_IMAGE_MAX_MOMENTS",
+    _safe_int(os.getenv("SESSION_IMAGE_MAX_MOMENTS"), 3),
+    "no highlight images are picked for any ended session (the kill switch for "
+    "the feature is SESSION_IMAGES; this knob just makes an enabled feature pick "
+    "nothing).",
+)
 #: Folder for painted session moments. Empty (default) = the ``Images/``
 #: sibling of the session-log dir (…/HumbleWood/SessionLogs → …/HumbleWood/Images)
 #: — the vault convention (vault index.md): one Images/ folder, moments named
@@ -581,7 +676,7 @@ EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "nomic-embed-text:latest")
 # P2 #21: per-request timeout (seconds) for the /embeddings endpoint. Was
 # hardcoded to 30 in kb/embedder; configurable here now. The HTTP client is
 # shared across batches (keep-alive), so only this per-request timeout applies.
-EMBED_TIMEOUT: int = _safe_int(os.getenv("EMBED_TIMEOUT"), 30)
+EMBED_TIMEOUT: int = _positive_int("EMBED_TIMEOUT", os.getenv("EMBED_TIMEOUT"), 30)
 
 # ── Embedding backend selection (CPU RAG) ────────────────────────────────
 # "remote" (default) = current behaviour: embed via the OpenAI-compatible
@@ -685,7 +780,7 @@ RERANK_TOP_K: int = _safe_int(
 # mechanics, so a 1200-char head keeps the answer signal while roughly halving
 # scoring cost — what makes a wide RERANK_TOP_K window affordable.
 RERANK_MAX_CHARS: int = _safe_int(os.getenv("RERANK_MAX_CHARS"), 1200)
-RERANK_TIMEOUT_SECONDS: int = _safe_int(os.getenv("RERANK_TIMEOUT_SECONDS"), 8)
+RERANK_TIMEOUT_SECONDS: int = _positive_int("RERANK_TIMEOUT_SECONDS", os.getenv("RERANK_TIMEOUT_SECONDS"), 8)
 # When query expansions exist, ALSO score every candidate against the first
 # expansion and keep the MAX of both passes. Cross-encoders score cross-
 # linguistic pairs near-noise: the Trickster's-Quiver failure (Oct 15) ranked
@@ -758,10 +853,19 @@ ITEMS_DIR: pathlib.Path = pathlib.Path(
 DEFAULT_ITEM_TABLE: str = _or_default(os.getenv("DEFAULT_ITEM_TABLE"), "magic_items")
 
 CHUNK_TARGET: int = _safe_int(os.getenv("CHUNK_SIZE"), 2000)
-RAG_MAX_DOCS: int = _safe_int(os.getenv("RAG_MAX_DOCS"), 4)
+RAG_MAX_DOCS: int = _loud_zero(
+    "RAG_MAX_DOCS",
+    _safe_int(os.getenv("RAG_MAX_DOCS"), 4),
+    "no knowledge-base document is attached to any /ai answer "
+    "(bot_core/ai_client.py uses it as top_n).",
+)
 RAG_RETRIEVAL_METHOD: str = os.getenv("RAG_RETRIEVAL_METHOD", "vector").lower()
 RAG_MAX_CHARS: int = _safe_int(os.getenv("RAG_MAX_CHARS"), 24000)
-RAG_WINDOW_LINES: int = _safe_int(os.getenv("RAG_WINDOW_LINES"), 80)
+RAG_WINDOW_LINES: int = _loud_zero(
+    "RAG_WINDOW_LINES",
+    _safe_int(os.getenv("RAG_WINDOW_LINES"), 80),
+    "retrieved hits are attached with no surrounding window.",
+)
 
 # ── Prompt budget (Phase 3 — decision Q3a, 2026-09-23) ───────────────────
 # Soft cap on total prompt size, in chars (≈ tokens × 4). When the estimate
@@ -796,7 +900,12 @@ RAG_EMBED_BATCH_SIZE: int = _safe_int(os.getenv("RAG_EMBED_BATCH_SIZE"), 8)
 # *previous* (ended) session is attached — never the still-active one (already in
 # history). Set LAST_SESSION_CONTEXT_ENABLED=0 to disable.
 LAST_SESSION_CONTEXT_ENABLED: bool = _safe_bool(os.getenv("LAST_SESSION_CONTEXT_ENABLED"), True)
-LAST_SESSION_MAX_CHARS: int = _safe_int(os.getenv("LAST_SESSION_MAX_CHARS"), 4000)
+LAST_SESSION_MAX_CHARS: int = _loud_zero(
+    "LAST_SESSION_MAX_CHARS",
+    _safe_int(os.getenv("LAST_SESSION_MAX_CHARS"), 4000),
+    "the continuity block is empty while LAST_SESSION_CONTEXT_ENABLED still says "
+    "the feature is on — turn it off with LAST_SESSION_CONTEXT_ENABLED=0.",
+)
 
 # ── Contextual Retrieval background fill (#52) ─────────────────────────────
 # When the sidecar (context_lines.json) doesn't cover every indexed chunk —
@@ -805,7 +914,8 @@ LAST_SESSION_MAX_CHARS: int = _safe_int(os.getenv("LAST_SESSION_MAX_CHARS"), 400
 # keeps working, resumable, and live-reloaded per batch. Off by default.
 CONTEXTUAL_BACKGROUND_FILL: bool = _safe_bool(os.getenv("CONTEXTUAL_BACKGROUND_FILL"), False)
 # Seconds after startup before the fill begins (let the bot settle first).
-CONTEXTUAL_FILL_INITIAL_DELAY_S: int = int(os.getenv("CONTEXTUAL_FILL_INITIAL_DELAY_S", "300"))
+CONTEXTUAL_FILL_INITIAL_DELAY_S: int = _positive_int(
+    "CONTEXTUAL_FILL_INITIAL_DELAY_S", os.getenv("CONTEXTUAL_FILL_INITIAL_DELAY_S"), 300)
 # #77: seconds to wait between fill batches. Keeps the shared chat model free for
 # live /ai traffic (60 s default); a catch-up run over a few hundred chunks can
 # safely drop it to ~5 s. 0 = no pause (not recommended on the chat GPU).
@@ -844,8 +954,8 @@ CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK: bool = _safe_bool(
 # The shared OpenAI client carries no timeout override, so an unreachable backend
 # would otherwise block the fill on the library default (~10 min) with NOTHING
 # logged — which is exactly how a "the flag is on but nothing happens" run looks.
-CONTEXTUAL_FILL_LLM_TIMEOUT_S: float = _safe_float(
-    os.getenv("CONTEXTUAL_FILL_LLM_TIMEOUT_S"), 90.0
+CONTEXTUAL_FILL_LLM_TIMEOUT_S: float = _positive_float(
+    "CONTEXTUAL_FILL_LLM_TIMEOUT_S", os.getenv("CONTEXTUAL_FILL_LLM_TIMEOUT_S"), 90.0
 )
 
 # ── Per-turn AI records for offline debugging (bot_core/turn_logger) ───────
@@ -916,7 +1026,11 @@ RAG_MIN_ATTACH_SCORE: float = _safe_float(os.getenv("RAG_MIN_ATTACH_SCORE"), 0.0
 # RAG_MAX_CHUNKS_PER_FILE caps how many of a file's ranked chunks are attached
 # (they're joined into one per-file entry). Lower = tighter context, less
 # "whole file" bloat; higher = more surrounding sections. Default 3.
-RAG_MAX_CHUNKS_PER_FILE: int = _safe_int(os.getenv("RAG_MAX_CHUNKS_PER_FILE"), 3)
+RAG_MAX_CHUNKS_PER_FILE: int = _loud_zero(
+    "RAG_MAX_CHUNKS_PER_FILE",
+    _safe_int(os.getenv("RAG_MAX_CHUNKS_PER_FILE"), 3),
+    "no chunk of any file is attached, however well it matched.",
+)
 # Per-FILE character budget used by the chunk-selection stage (kb.retrievers
 # .select_ranked_chunks): one file's joined chunks are capped at this before
 # the GLOBAL RAG_MAX_CHARS attach budget applies. Scales with the corpus —
@@ -1004,7 +1118,7 @@ RAG_AGENT_MODE: str = os.getenv("RAG_AGENT_MODE", "off").strip().lower()
 # BELOW this — i.e. retrieval itself is unsure (benchmark: hits ≥ 0.65,
 # negatives ≤ 0.36). No rerank score available → no trigger (fast path).
 RAG_AGENT_SCORE_GATE: float = _safe_float(os.getenv("RAG_AGENT_SCORE_GATE"), 0.55)
-RAG_AGENT_BUDGET_SECONDS: int = _safe_int(os.getenv("RAG_AGENT_BUDGET_SECONDS"), 45)
+RAG_AGENT_BUDGET_SECONDS: int = _positive_int("RAG_AGENT_BUDGET_SECONDS", os.getenv("RAG_AGENT_BUDGET_SECONDS"), 45)
 RAG_AGENT_MAX_ITERATIONS: int = _safe_int(os.getenv("RAG_AGENT_MAX_ITERATIONS"), 2)
 # Raised 4→6 once the tool set gained millisecond-scale CPU tools
 # (find_in_kb, list_sessions): with parallel batch execution the binding
@@ -1028,21 +1142,26 @@ AI_STREAM: bool = _safe_bool(os.getenv("AI_STREAM"), True)
 # the chat model is already resident on the backend (or its load state is
 # unknown). Keep this tight: a slow WARM call is a real stall (e.g. thinking-
 # mode leakage) and failing fast beats dragging every answer.
-RAG_REWRITE_BUDGET_SECONDS: int = _safe_int(os.getenv("RAG_REWRITE_BUDGET_SECONDS"), 10)
+RAG_REWRITE_BUDGET_SECONDS: int = _positive_int("RAG_REWRITE_BUDGET_SECONDS", os.getenv("RAG_REWRITE_BUDGET_SECONDS"), 10)
 # Extended rewrite budget used ONLY when the backend reports the chat model as
 # not loaded (LM Studio /v1/models ``loaded=false``): the first call pays the
 # weight-load cost (~30-50 s on :8888), which the main completion would pay
 # anyway — so let the concurrent rewrite call absorb the load and keep the
 # expansions instead of failing at the tight warm budget (2026-10-16).
-RAG_REWRITE_LOAD_BUDGET_SECONDS: int = _safe_int(
-    os.getenv("RAG_REWRITE_LOAD_BUDGET_SECONDS"), 90)
+RAG_REWRITE_LOAD_BUDGET_SECONDS: int = _positive_int(
+    "RAG_REWRITE_LOAD_BUDGET_SECONDS", os.getenv("RAG_REWRITE_LOAD_BUDGET_SECONDS"), 90)
 
 # ════════════════════════════════════
 #  INPUT VALIDATION
 # ════════════════════════════════════
 # Hard cap on user prompt length (chars).  Prevents a user from pasting
 # 100 K+ chars which would blow past any context window once RAG is added.
-MAX_INPUT_CHARS: int = _safe_int(os.getenv("MAX_INPUT_CHARS"), 50_000)
+MAX_INPUT_CHARS: int = _loud_zero(
+    "MAX_INPUT_CHARS",
+    _safe_int(os.getenv("MAX_INPUT_CHARS"), 50_000),
+    "EVERY message is refused as too long (bot_core/ai_client.py compares the "
+    "message against this cap).",
+)
 
 # ════════════════════════════════════
 #  RATE LIMITING
