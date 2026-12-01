@@ -20,6 +20,7 @@ from typing import Any
 
 import discord
 
+from bot_core import channel_delivery as cd
 from bot_core import perms_report
 
 log = logging.getLogger("bot.commands.perms_command")
@@ -27,13 +28,8 @@ log = logging.getLogger("bot.commands.perms_command")
 
 async def _notify_channel(interaction: discord.Interaction, message: str) -> None:
     """Best-effort fallback for when the interaction webhook already expired."""
-    try:
-        chan = getattr(interaction, "channel", None)
-        if chan is not None:
-            await chan.send(message)
-            return
-    except Exception as e:  # noqa: BLE001 - purely defensive
-        log.warning("/botperms: channel fallback failed: %s", e)
+    if await cd.post_outside_interaction(interaction, message, label="/botperms"):
+        return
     log.warning("/botperms: no usable delivery path for an expired interaction")
 
 
@@ -67,7 +63,14 @@ async def handle_botperms_command(
         if target is None:
             # The failure reason IS the diagnosis: an unreadable channel answers 403.
             log.info("/botperms: could not resolve %r: %s", channel, note)
-            await interaction.followup.send(f"❓ **Could not inspect `{channel}`:** {note}")
+            # §B/§C: `channel` is a slash option the user typed, and this line used
+            # to paste it back unmeasured. An option of `<@123456789> @everyone` came
+            # out as a live ping; a long one came out as a reply Discord rejected.
+            await cd.reply_to_interaction(
+                interaction,
+                f"❓ **Could not inspect `{cd.echo(channel, 120)}`:** {cd.echo(note, 400)}",
+                label="/botperms",
+            )
             return
     else:
         target = getattr(interaction, "channel", None)
@@ -83,7 +86,17 @@ async def handle_botperms_command(
         report = await perms_report.build_report(bot, target)
     except Exception as e:  # noqa: BLE001 - a diagnostic must not take the bot down
         log.exception("/botperms: report build failed")
-        await interaction.followup.send(f"❌ **Permission check failed:** {e!r}")
+        # §D: this used to post `repr(e)`. A discord.HTTPException's repr carries
+        # the response text, and the measured probe put {'token': 'sekret'} in it —
+        # the probe's assertion that no PRIVATE reply may hold a secret failed on
+        # the shipped line. The full text is in the log above; the channel gets the
+        # class name.
+        await cd.reply_to_interaction(
+            interaction,
+            f"❌ **Permission check failed:** {cd.error_phrase(e)} "
+            "— the reason is in the bot log.",
+            label="/botperms",
+        )
         return
 
     log.info(
@@ -92,4 +105,6 @@ async def handle_botperms_command(
         report.resolve_via or "ok", "ok" if report.resolve_ok else "failed",
         {attr: granted for attr, _label, granted in report.perms},
     )
-    await interaction.followup.send(perms_report.format_report(report))
+    await cd.reply_to_interaction(
+        interaction, perms_report.format_report(report), label="/botperms",
+    )

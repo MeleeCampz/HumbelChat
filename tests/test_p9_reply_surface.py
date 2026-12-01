@@ -440,6 +440,34 @@ class TestCommandReplyShapes:
         assert max(len(b) for b in bodies) <= cd.MESSAGE_TEXT_CHARS
         assert len(bodies) <= cd.MAX_REPLY_PARTS
         assert "🌐 Translated to **Spanish**:" in bodies[0]
+
+    @pytest.mark.asyncio
+    async def test_an_option_cannot_ping_through_a_real_command(self):
+        """§B at the command level: /botperms pastes `channel.mention` (a <#id>
+        token) into a public embed, and a bad option is quoted back with {x!r}."""
+        from commands.perms_command import handle_botperms_command
+
+        ix = make_ix(response_done=True)
+        ix.guild_id = 9
+        ix.channel = MagicMock(id=44, name="talk", mention="<@44> @everyone",
+                               guild=MagicMock(id=9, name="Guild"))
+        ix.app_permissions = MagicMock()
+        ix.guild_permissions = MagicMock()
+        await handle_botperms_command(ix, channel="<@123456789> @everyone")
+
+        texts = []
+        for call in ix.response_calls + ix.followup_calls:
+            texts.append(str(call.get("content", "")))
+            embed = call.get("embed")
+            if embed is not None:
+                texts.append(str(getattr(embed, "description", "") or ""))
+                for f in getattr(embed, "fields", []):
+                    texts.append(f"{f.name} {f.value}")
+        blob = "\n".join(texts)
+        assert "<@123456789>" not in blob
+        assert "@everyone" not in blob
+
+
 # --------------------------------------------------------------------------
 # The conftest `ix` double must stay realistic (it is used by 158 tests)
 # --------------------------------------------------------------------------
@@ -504,6 +532,302 @@ class TestOcrReplyBudget:
         text = ("word " * 396).strip()
         parts = await self._ocr(text)
         assert all(self.HEAD in p for p in parts)
+
+
+class TestCharacterEcho:
+    """§B/§C: /character pasted the option it was given straight into the channel."""
+
+    HEAD = "Unknown character"
+
+    async def _set(self, name: str) -> list[str]:
+        from unittest.mock import patch
+        from commands.character_commands import handle_character_command
+
+        ix = make_ix(guild_id=1, channel_id=2)
+        with patch("commands.character_commands.get_character", return_value=None), \
+             patch("commands.character_commands.all_characters", return_value=[]), \
+             patch("commands.character_commands.get_active_char_key", return_value="k"), \
+             patch("commands.character_commands.get_character") as gc:
+            gc.return_value = None
+            await handle_character_command(ix, action="set", name=name)
+        return bodies(ix)
+
+    async def test_a_mention_option_is_not_live(self):
+        parts = await self._set("<@123456789> @everyone")
+        assert any(self.HEAD in p for p in parts)
+        assert not any("@everyone" in p for p in parts)
+        assert not any("<@123456789>" in p for p in parts)
+
+    async def test_a_long_option_does_not_produce_an_oversized_reply(self):
+        parts = await self._set("x" * 6000)
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+        # and the echo is cut, not the whole reply dropped: the user still learns
+        # the character is unknown
+        assert any(self.HEAD in p for p in parts)
+
+    async def test_the_unknown_action_is_bounded_too(self):
+        from unittest.mock import patch
+        from commands.character_commands import handle_character_command
+
+        ix = make_ix(guild_id=1, channel_id=2)
+        with patch("commands.character_commands.get_active_char_key", return_value="k"):
+            await handle_character_command(ix, action="y" * 6000)
+        assert all(len(p) <= 2000 for p in bodies(ix)), [len(p) for p in bodies(ix)]
+
+
+class TestAiUnknownCharacter:
+    """§B: /ai quoted a character option it could not resolve straight back."""
+
+    async def test_unknown_character_name_is_escaped(self):
+        from unittest.mock import patch
+        from commands.ai_command import handle_ai_command
+
+        ix = make_ix(guild_id=1, channel_id=2)
+        with patch("commands.ai_command.resolve_turn_character", return_value=(None, None)):
+            await handle_ai_command(ix, message="hi", character_name="<@123456789>")
+        assert any("not found" in p for p in bodies(ix))
+        assert not any("<@123456789>" in p for p in bodies(ix))
+
+
+class TestOneLengthRule:
+    """§G: five hand-rolled copies of Discord's message length, four of them in
+    commands/, while the delivery layer published the real one under two names.
+
+    Not a cosmetics point: each copy was the number a command measured its body
+    against, so the command that added a header after measuring was the one that
+    got a 400. This asserts the derived numbers rather than repeating literals.
+    """
+
+    def test_message_limit_is_stated_once_and_reused(self):
+        import commands.session_commands as sc
+        import bot_core.perms_report as pr
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+
+        assert cd.MAX_MESSAGE_CHARS == DISCORD_MSG_LIMIT == 2000
+        assert cd.MESSAGE_TEXT_CHARS is cd.MAX_MESSAGE_CHARS
+        # session_commands carried a 1900 and a 2000; perms_report a third 1900
+        assert sc._DISCORD_MESSAGE_LIMIT == cd.MAX_MESSAGE_CHARS
+        assert sc._VIEW_MSG_LIMIT == cd.MAX_MESSAGE_CHARS - 100
+        assert sc._OVERVIEW_POST_LIMIT == cd.MAX_MESSAGE_CHARS - 200
+        assert pr.MAX_REPORT_CHARS == cd.MAX_MESSAGE_CHARS - 100
+
+    def test_the_fan_out_budget_is_derived_from_the_message_limit(self):
+        assert cd.MAX_TOTAL_REPLY_CHARS == cd.MAX_REPLY_PARTS * cd.MAX_MESSAGE_CHARS
+
+    def test_no_command_in_the_package_declares_its_own_message_cap(self):
+        """The point of the package: the caps live in the layer that sends."""
+        import re
+
+        root = Path("commands")
+        assert root.is_dir()  # the sweep runs from the repo root
+        offenders: list[str] = []
+        pattern = re.compile(
+            r"^[A-Z_]*(LIMIT|MAX_LEN|CAP)[A-Z_]*\s*=\s*(1900|1990|1999|2000|1024|256|1\d{3})\b"
+        )
+        for file in sorted(root.glob("*.py")):
+            for n, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+                if pattern.match(line.strip()):
+                    offenders.append(f"{file.name}:{n}: {line.strip()}")
+        assert offenders == [], offenders
+
+
+class TestSyncCommandReport:
+    """§A/§C/§D in `/sync`: the one command whose whole answer is a list.
+
+    A purge of many stale registrations builds a report longer than one message,
+    and the reply was a single unbounded `followup.send`. Discord answers 400 and
+    the `/sync` that had just cleaned the registrations reported NOTHING — the
+    same shape as the 2026-11-30 /sync_kb audit, in the command that exists to fix
+    duplicate command listings.
+    """
+
+    def _report(self, n_guild: int, n_global: int) -> dict:
+        return {
+            "guilds": list(range(n_guild)),
+            "guild_names": [(f"guild-{i}", [f"old-command-{i}-{k}" for k in range(4)])
+                            for i in range(n_guild)],
+            "global_deleted": [f"stale-global-{i}" for i in range(n_global)],
+            "error": None,
+        }
+
+    async def test_a_big_purge_report_is_delivered_in_parts(self, monkeypatch):
+        import commands.sync_command as sc
+        from bot_core import command_sync
+
+        monkeypatch.setattr(command_sync, "sync_commands", AsyncMock(return_value=self._report(60, 40)))
+        ix = make_ix(response_done=True)
+        await sc.handle_sync_command(ix)
+
+        parts = bodies(ix)
+        assert parts, "the /sync report was not delivered at all"
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+        # nothing silently dropped: the whole list is still in the reply
+        joined = "\n".join(parts)
+        assert "old-command-59-3" in joined and "stale-global-39" in joined
+
+    async def test_a_sync_failure_does_not_quote_the_transport(self, monkeypatch):
+        import commands.sync_command as sc
+        from bot_core import command_sync
+
+        boom = discord.HTTPException(
+            MagicMock(status=400, reason="Bad Request"),
+            "400 Bad Request: body={'token': 'sekret'}",
+        )
+        monkeypatch.setattr(command_sync, "sync_commands", AsyncMock(side_effect=boom))
+        ix = make_ix(response_done=True)
+        await sc.handle_sync_command(ix)
+
+        parts = bodies(ix)
+        assert any("Sync failed" in p for p in parts), parts
+        assert not any("sekret" in p for p in parts), parts
+
+    async def test_a_report_missing_keys_is_not_a_crash(self, monkeypatch):
+        """The handler indexed report["guild_names"] / ["global_deleted"] directly;
+        every other key in this report is read with .get()."""
+        import commands.sync_command as sc
+        from bot_core import command_sync
+
+        monkeypatch.setattr(command_sync, "sync_commands", AsyncMock(return_value={"error": None}))
+        ix = make_ix(response_done=True)
+        await sc.handle_sync_command(ix)
+        assert any("already clean" in p for p in bodies(ix)), bodies(ix)
+
+    async def test_the_failed_upload_reason_is_kept_and_clamped(self, monkeypatch):
+        """The operator needs Discord's complaint about their own command
+        definitions — but clamped, and logged whole."""
+        import commands.sync_command as sc
+        from bot_core import command_sync
+
+        report = dict(self._report(0, 0))
+        report["error"] = "description too long: " + ("detail " * 2000)
+        monkeypatch.setattr(command_sync, "sync_commands", AsyncMock(return_value=report))
+        ix = make_ix(response_done=True)
+        await sc.handle_sync_command(ix)
+
+        parts = bodies(ix)
+        assert any("NOT updated" in p for p in parts), parts
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+
+
+class TestAiStopCommand:
+    """`/ai stop` had no test at all: 10 statements, 0 % covered, and it is the
+    only way a user cancels a stuck generation."""
+
+    async def test_a_live_run_is_cancelled_and_confirmed(self, monkeypatch):
+        import commands.ai_stop_command as sc
+
+        cancelled: list[int] = []
+        monkeypatch.setattr(sc, "cancel_run", lambda key: cancelled.append(key) or True)
+        ix = make_ix(response_done=False, channel_id=4242)
+        await sc.handle_ai_stop_command(ix)
+        assert cancelled == [4242]
+        assert any("Cancelling" in p for p in bodies(ix))
+
+    async def test_no_run_says_so_instead_of_claiming_a_stop(self, monkeypatch):
+        import commands.ai_stop_command as sc
+
+        monkeypatch.setattr(sc, "cancel_run", lambda key: False)
+        ix = make_ix(response_done=False, channel_id=4242)
+        await sc.handle_ai_stop_command(ix)
+        assert any("no in-flight" in p.lower() for p in bodies(ix))
+
+    async def test_a_dm_uses_the_same_channel_key_as_the_run_was_registered_under(self, monkeypatch):
+        """ai_command registers a run under 0 when channel_id is None; a stop that
+        used a different key could never cancel its own DM run."""
+        import commands.ai_stop_command as sc
+
+        keys: list[int] = []
+        monkeypatch.setattr(sc, "cancel_run", lambda key: keys.append(key) or True)
+        ix = make_ix(response_done=False, channel_id=None)
+        await sc.handle_ai_stop_command(ix)
+        assert keys == [0]
+
+
+class TestRemindNextSessionEcho:
+    """§B in /remind_next_session: the queued reminder was quoted back raw.
+
+    The delivery side of this feature was already mention-safe — `send_to_channel`
+    carries the bot-wide policy — but the CONFIRMATION answered straight off the
+    interaction, and Discord's default expands everything: `@everyone` typed into
+    the reminder option pinged the whole server at the moment the reminder was
+    queued, before anything was delivered.
+    """
+
+    async def _queue(self, message: str):
+        from unittest.mock import patch
+        import commands.session_commands as sc
+        from bot_core import sessions as S
+
+        ix = make_ix(response_done=False, channel=MagicMock(id=99))
+        with patch.object(S, "queue_next_session_reminder",
+                          return_value={"channel_id": 99, "message": message}), \
+             patch.object(S, "list_queued_reminders", return_value=[{"channel_id": 99}]), \
+             patch.object(S, "get_current_session", return_value={"id": 1}), \
+             patch.object(sc.cd, "can_post_in_channel", new=AsyncMock(return_value=True)):
+            await sc.handle_remind_next_session(ix, message=message)
+        return bodies(ix)
+
+    async def test_the_echoed_reminder_cannot_ping(self):
+        parts = await self._queue("bring the map, @everyone <@123456789>")
+        assert any("reminder queued" in p for p in parts), parts
+        assert not any("@everyone" in p for p in parts), parts
+        assert not any("<@123456789>" in p for p in parts), parts
+
+    async def test_a_long_reminder_does_not_make_an_oversized_confirmation(self):
+        parts = await self._queue("r" * 5000)
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+
+
+class TestSessionEchoSites:
+    """§B in the two session replies that quote an attachment name or a session name.
+
+    `_add_document_from_attachment` echoed `file.filename` four times — a Discord
+    filename is the uploader's text, up to 255 characters, and this is a public
+    reply. `/start_session` echoed the refusal that names the session in the way,
+    and a session name comes from `name:`.
+    """
+
+    async def _upload(self, filename: str, *, content: str = "hello", read_error=None):
+        from bot_core import sessions as S
+        import commands.session_commands as sc
+
+        att = MagicMock()
+        att.filename = filename
+        att.size = len(content.encode("utf-8"))
+        att.read = (AsyncMock(side_effect=read_error) if read_error
+                    else AsyncMock(return_value=content.encode("utf-8")))
+        ix = make_ix(response_done=False)
+        with patch.object(S, "get_current_session",
+                          return_value={"id": 1, "name": "s", "file": "f.md", "dir": "/tmp"}):
+            await sc.handle_session_notes(ix, note=None, file=att)
+        return bodies(ix)
+
+    async def test_an_attachment_name_cannot_ping(self):
+        parts = await self._upload("@everyone<@123456789>.txt", read_error=RuntimeError("disk read failed"))
+        assert any("Could not read" in p for p in parts), parts
+        assert not any("@everyone" in p for p in parts), parts
+        assert not any("<@123456789>" in p for p in parts), parts
+
+    async def test_a_max_length_name_does_not_make_an_oversized_reply(self):
+        parts = await self._upload("a" * 251 + ".txt", read_error=RuntimeError("disk read failed"))
+        assert all(len(p) <= 2000 for p in parts), [len(p) for p in parts]
+
+    async def test_an_empty_upload_names_the_file_without_echoing_it_raw(self):
+        parts = await self._upload("@everyone.md", content="")
+        assert any("empty" in p for p in parts), parts
+        assert not any("@everyone" in p for p in parts), parts
+
+    async def test_a_start_refusal_that_names_a_session_cannot_ping(self):
+        from bot_core import sessions as S
+        import commands.session_commands as sc
+
+        ix = make_ix(response_done=False)
+        boom = ValueError("A session named “@everyone <@123456789>” is still active — end it first.")
+        with patch.object(S, "start_session", side_effect=boom):
+            await sc.handle_start_session(ix, name="new")
+        parts = bodies(ix)
+        assert any("still active" in p for p in parts), parts
+        assert not any("<@123456789>" in p for p in parts), parts
 
 
 class TestSummarizeUrlEcho:

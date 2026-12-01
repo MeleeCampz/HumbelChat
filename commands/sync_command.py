@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from bot_core import channel_delivery as cd
 from bot_core import command_sync
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -24,13 +25,8 @@ log = logging.getLogger("bot.commands.sync_command")
 
 async def _notify_channel(interaction: discord.Interaction, message: str) -> None:
     """Best-effort channel fallback for when the interaction webhook is gone."""
-    try:
-        channel = getattr(interaction, "channel", None)
-        if channel is not None:
-            await channel.send(message)
-            return
-    except Exception as e:  # noqa: BLE001 - purely defensive
-        log.warning("/sync: channel fallback failed: %s", e)
+    if await cd.post_outside_interaction(interaction, message, label="/sync"):
+        return
     log.warning("/sync: no usable delivery path for expired interaction")
 
 
@@ -62,25 +58,41 @@ async def handle_sync_command(interaction: discord.Interaction) -> None:
         report = await command_sync.sync_commands(client)
     except Exception as e:  # noqa: BLE001 - report any failure to the user
         log.exception("Command sync failed")
-        await interaction.followup.send(f"❌ **Sync failed:** {e}")
+        # §D: this is the operator's diagnostic command, so the channel does need
+        # more than a class name — but not the transport's full body, which for a
+        # discord.py HTTP failure quotes the request payload it rejected. The
+        # traceback is above; the reply gets the class plus a clamped first line.
+        await cd.reply_to_interaction(
+            interaction,
+            f"❌ **Sync failed:** {cd.error_phrase(e)} — the full reason is in the bot log.",
+            label="/sync",
+        )
         return
 
     # A failed global upload (invalid payload — e.g. a description over 100
     # characters) means NOTHING was registered; never report that as success.
     if report.get("error"):
-        await interaction.followup.send(
-            f"❌ **Command sync FAILED — commands were NOT updated.\n\n**{report['error']}**\n\n"
+        # The offending text here is Discord's own complaint about THIS bot's
+        # command definitions — the operator needs it to fix them — so it is shown
+        # rather than reduced to a class name. Escaped, clamped, and logged whole:
+        # it arrives as a Discord HTTPException body and §C applies to it too.
+        log.error("/sync: command sync failed: %s", report["error"])
+        await cd.reply_to_interaction(
+            interaction,
+            "❌ **Command sync FAILED — commands were NOT updated.**\n\n"
+            f"{cd.echo(report['error'], 800)}\n\n"
             "Fix the offending command in the code (check names/descriptions "
-            "against Discord's limits), then restart the bot or run `/sync` again."
+            "against Discord's limits), then restart the bot or run `/sync` again.",
+            label="/sync",
         )
         return
 
     removed = [
-        f"  • `{n}`"
-        for _, names in report["guild_names"]
+        f"  • `{cd.echo(n, 120)}`"
+        for _, names in report.get("guild_names", [])
         for n in names
     ]
-    stale_global = report["global_deleted"]
+    stale_global = list(report.get("global_deleted", []))
 
     lines: list[str] = []
     if removed:
@@ -103,5 +115,8 @@ async def handle_sync_command(interaction: discord.Interaction) -> None:
     )
     log.info("Command sync by %s (ID: %s): removed guild=%s global=%s",
              interaction.user, interaction.user.id,
-             report["guild_names"], stale_global)
-    await interaction.followup.send(body)
+             report.get("guild_names"), stale_global)
+    # §A/§C: a purge of many stale registrations builds a list longer than one
+    # message. This used to be one unbounded followup.send — Discord 400s it, and
+    # the /sync that had just cleaned the registrations reported nothing.
+    await cd.reply_to_interaction(interaction, body, label="/sync")

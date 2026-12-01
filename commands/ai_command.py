@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 import config.settings as _settings
 from config.characters import Character, get_character, default_character
 from bot_core import ai_client
+from bot_core import channel_delivery as cd
 from bot_core.history import get_active_char_key
 from bot_core.ai_runs import register_run, clear_run
 from utils.background_tasks import spawn_tracked_task
@@ -393,10 +394,16 @@ async def handle_ai_command(
         interaction.guild_id, interaction.channel_id, character_name,
     )
     if char_obj is None:
-        await interaction.followup.send(f"Character `{character_name}` not found.")
+        # §B: the name is a slash option. Quoting it back unescaped put whatever the
+        # user typed into the channel as Discord markup.
+        await cd.reply_to_interaction(
+            interaction,
+            f"Character `{cd.echo(character_name, 120)}` not found.",
+            label="/ai",
+        )
         return
     if warning:
-        await interaction.followup.send(warning)
+        await cd.reply_to_interaction(interaction, warning, label="/ai")
 
     model_slug = char_obj.model or ""
     user_id = getattr(getattr(interaction, "user", None), "id", None)

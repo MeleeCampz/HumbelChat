@@ -15,6 +15,7 @@ import pathlib
 from typing import Any
 
 import discord
+from bot_core import channel_delivery as cd
 
 from bot_core.ai_client import _make_client, _validate_model, complete_text
 from utils.timefmt import fmt_local
@@ -35,10 +36,11 @@ from config.settings import (
 
 log = logging.getLogger("bot.session_commands")
 
-# Max chars of the recap posted to the channel (Discord limit is 2000).
-_OVERVIEW_POST_LIMIT = 1800
+# Max chars of the recap posted to the channel. P9 §G: derived from the limit the
+# delivery surface publishes instead of re-typing "1800" and hoping 2000 is right.
+_OVERVIEW_POST_LIMIT = cd.MAX_MESSAGE_CHARS - 200
 # Discord message cap is 2000 chars; keep view messages under it.
-_VIEW_MSG_LIMIT = 1900
+_VIEW_MSG_LIMIT = cd.MAX_MESSAGE_CHARS - 100
 # How many recent notes to show (in full) in /session_info.
 _INFO_NOTE_LIMIT = 10
 
@@ -269,7 +271,12 @@ async def handle_start_session(interaction: discord.Interaction, name: str | Non
     try:
         session, closed_info = S.start_session(name=name)
     except ValueError as e:
-        await interaction.response.send_message(f"⚠️ {e}")
+        # §B/§C: start_session's refusal names the session that is in the way,
+        # and a session name is user text (`/start_session name:`). It goes through
+        # the surface so it is escaped and measured like everything else here.
+        await cd.reply_to_interaction(
+            interaction, f"⚠️ {cd.error_phrase(e, own=True)}", label="/start_session",
+        )
         return
 
     # Defer before any AI/network work; all output goes through followup.
@@ -316,9 +323,10 @@ async def handle_start_session(interaction: discord.Interaction, name: str | Non
 
 # ── /end_session ─────────────────────────────────────────────────────────
 
-#: Hard Discord cap on one message body (characters). The end-of-session reply
-#: is now BUILT to fit it instead of hoping the recap is short.
-_DISCORD_MESSAGE_LIMIT = 2000
+#: Hard Discord cap on one message body (characters) — the number
+#: :mod:`bot_core.channel_delivery` publishes, not a second copy of it. The
+#: end-of-session reply is BUILT to fit it instead of hoping the recap is short.
+_DISCORD_MESSAGE_LIMIT = cd.MAX_MESSAGE_CHARS
 #: Slack for the truncation marker plus the markup/emoji around the recap.
 _END_REPLY_SLACK = 120
 #: Shortest recap worth posting before the wrapper lines are squeezed instead.
@@ -499,24 +507,29 @@ async def handle_remind_next_session(interaction: discord.Interaction, message: 
     # session start — refuse up front if we cannot post here.
     from bot_core.channel_delivery import can_post_in_channel
     if not await can_post_in_channel(interaction):
-        await interaction.response.send_message(
+        await cd.reply_to_interaction(
+            interaction,
             "⚠️ I can't send messages in this channel (missing **View Channel** / "
             "**Send Messages**) — the reminder could never be delivered here. "
             "Queue it in a channel I can post to, or give me access first.",
-            
+            label="/remind_next_session",
         )
         return
 
     # A slash command always arrives in a channel; the guard only satisfies
     # mypy (interaction.channel is typed as ... | None).
     if interaction.channel is None:
-        await interaction.response.send_message("⚠️ This command needs to run in a channel.")
+        await cd.reply_to_interaction(
+            interaction, "⚠️ This command needs to run in a channel.",
+            label="/remind_next_session",
+        )
         return
     # An empty reminder would be stored, delivered at the next /start_session as
     # "⏰ Next-session reminder:" and nothing else — say so now instead (P5 §9).
     if not message or not message.strip():
-        await interaction.response.send_message(
-            "⚠️ The reminder is empty — write what you want to be reminded of."
+        await cd.reply_to_interaction(
+            interaction, "⚠️ The reminder is empty — write what you want to be reminded of.",
+            label="/remind_next_session",
         )
         return
 
@@ -524,7 +537,11 @@ async def handle_remind_next_session(interaction: discord.Interaction, message: 
         entry = S.queue_next_session_reminder(interaction.channel.id, message)
     except ValueError as e:
         log.warning("/remind_next_session rejected an unusable reminder: %s", e)
-        await interaction.response.send_message(f"⚠️ Could not queue the reminder: {e}")
+        await cd.reply_to_interaction(
+            interaction,
+            f"⚠️ Could not queue the reminder: {cd.error_phrase(e, own=True)}",
+            label="/remind_next_session",
+        )
         return
     queued = len(S.list_queued_reminders())
 
@@ -534,16 +551,25 @@ async def handle_remind_next_session(interaction: discord.Interaction, message: 
             S.start_session()
             start_note = "No session was active — a new one has been started."
         except ValueError as e:
-            start_note = f"No session was active, but starting one failed: {e}"
+            start_note = (
+                "No session was active, but starting one failed: "
+                f"{cd.error_phrase(e, own=True)}"
+            )
     else:
         start_note = "A session is currently active — this reminder waits for the NEXT session."
 
-    await interaction.response.send_message(
+    # §B: this confirmation quotes the reminder back. It is the user's own text and
+    # it was interpolated raw, so `@everyone` typed into the reminder option pinged
+    # the server the moment the reminder was queued. (The delivery side was already
+    # safe — send_to_channel carries the bot-wide mention policy; this was the one
+    # path in the feature that answered straight off the interaction.)
+    await cd.reply_to_interaction(
+        interaction,
         f"📌 **Next-session reminder queued** ({queued} in queue):\n"
-        f"“{entry['message']}”\n"
+        f"“{cd.echo(entry['message'], 1200)}”\n"
         f"{start_note}\n"
         f"It will be delivered here when the next session starts.",
-        
+        label="/remind_next_session",
     )
 
 
@@ -636,11 +662,20 @@ async def _add_document_from_attachment(interaction: discord.Interaction, file: 
         data = await file.read()
     except Exception as e:
         log.error("Failed to read session-notes document %r: %s", filename, e, exc_info=True)
-        await interaction.response.send_message(f"⚠️ Could not read `{filename or 'attachment'}`: {e.__class__.__name__}.")
+        await cd.reply_to_interaction(
+            interaction,
+            f"⚠️ Could not read `{cd.echo(filename or 'attachment', 160)}`: "
+            f"{cd.error_phrase(e)}.",
+            label="/session_notes",
+        )
         return
 
     if not data:
-        await interaction.response.send_message(f"⚠️ `{filename or 'attachment'}` is empty — nothing to add.")
+        await cd.reply_to_interaction(
+            interaction,
+            f"⚠️ `{cd.echo(filename or 'attachment', 160)}` is empty — nothing to add.",
+            label="/session_notes",
+        )
         return
     if len(data) > _SESSION_DOC_MAX_BYTES:
         await interaction.response.send_message(
@@ -653,14 +688,18 @@ async def _add_document_from_attachment(interaction: discord.Interaction, file: 
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         await interaction.response.send_message(
-            f"⚠️ `{filename or 'attachment'}` is not valid UTF-8 text. "
+            f"⚠️ `{cd.echo(filename or 'attachment', 160)}` is not valid UTF-8 text. "
             f"Only plain-text documents (`.txt` / `.md`) can be added to session notes.",
             
         )
         return
 
     if not text.strip():
-        await interaction.response.send_message(f"⚠️ `{filename or 'attachment'}` is empty — nothing to add.")
+        await cd.reply_to_interaction(
+            interaction,
+            f"⚠️ `{cd.echo(filename or 'attachment', 160)}` is empty — nothing to add.",
+            label="/session_notes",
+        )
         return
 
     title = filename or "document"

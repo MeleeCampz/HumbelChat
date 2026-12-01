@@ -366,3 +366,75 @@ async def test_a_forum_parent_is_reported_undeliverable_not_healthy():
     assert "Background delivery will fail in this channel" in body
     assert "Background delivery works here" not in body
     assert "Run the command inside the post" in body, "the report must say what to do instead"
+
+
+# ── P9 §B/§C/§D: what the command says back ─────────────────────────────────
+
+
+async def test_botperms_does_not_turn_a_channel_option_into_a_live_mention(monkeypatch):
+    """§B: the failure reply quoted the option back, unescaped.
+
+    `/botperms <channel>` echoes what could not be resolved — that text is the
+    diagnosis, and it is also whatever the caller typed. The measured reply for
+    the option `<@123456789> @everyone` contained both, live.
+    """
+    from commands.perms_command import handle_botperms_command
+
+    guild = _guild(me=_member(FakePerms(**FULL_OK)), channels=[])
+    it = _interaction(guild, FakeChannel(guild=guild), FakeBot())
+
+    async def _none(bot, g, ref):
+        return None, "no channel with that name"
+
+    monkeypatch.setattr("commands.perms_command.perms_report.find_channel", _none)
+    await handle_botperms_command(it, channel="<@123456789> @everyone")
+
+    body = it.followup.send.await_args.args[0]
+    assert "Could not inspect" in body
+    assert "<@123456789>" not in body
+    assert "@everyone" not in body
+
+
+async def test_botperms_failure_reply_stays_sendable(monkeypatch):
+    """§C: quoting a 6 000-character option produced a reply over Discord's cap —
+    the message explaining a bad channel was itself rejected by Discord."""
+    from commands.perms_command import handle_botperms_command
+
+    guild = _guild(me=_member(FakePerms(**FULL_OK)), channels=[])
+    it = _interaction(guild, FakeChannel(guild=guild), FakeBot())
+
+    async def _none(bot, g, ref):
+        return None, "not found " + ("detail " * 2000)
+
+    monkeypatch.setattr("commands.perms_command.perms_report.find_channel", _none)
+    await handle_botperms_command(it, channel="x" * 6000)
+
+    body = it.followup.send.await_args.args[0]
+    assert len(body) <= 2000, len(body)
+
+
+async def test_botperms_does_not_publish_a_foreign_exception_body(monkeypatch):
+    """§D: the report failure used to be posted as `repr(e)`.
+
+    discord.HTTPException's repr carries the response it got back. A build that
+    failed on a request whose body held a token put that token in a public channel.
+    """
+    from commands.perms_command import handle_botperms_command
+
+    guild = _guild(me=_member(FakePerms(**FULL_OK)))
+    chan = FakeChannel(guild=guild)
+    it = _interaction(guild, chan, FakeBot(cached=chan))
+
+    class _Transport(Exception):
+        def __repr__(self) -> str:
+            return "TransportError(body={'token': 'sekret'})"
+
+    async def _boom(bot, target):
+        raise _Transport()
+
+    monkeypatch.setattr("commands.perms_command.perms_report.build_report", _boom)
+    await handle_botperms_command(it)
+
+    body = it.followup.send.await_args.args[0]
+    assert "Permission check failed" in body
+    assert "sekret" not in body
