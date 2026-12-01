@@ -52,7 +52,7 @@ def _build_embeds(
     An embed holds 25 fields and a message holds 6000 characters of embed text;
     both are enforced server-side, so a roll that produced more items than one
     embed can carry used to answer "Item rolling failed unexpectedly — check the
-    bot logs" about a roll that had already worked (P8 §8/§F). Nothing is
+    bot logs" about a roll that had already worked (P8 §K/§L). Nothing is
     dropped here: the items continue in follow-up embeds.
     """
     title = cd.clamp_field(_user_text(title, 200), cd.EMBED_TITLE_CHARS)
@@ -282,7 +282,7 @@ async def handle_roll_items_command(
         # Discord allows 25 components per message and a CR tier may lawfully
         # ask for more items than that; the roll already happened, so the reply
         # carries every item (paginated embeds) and says which ones got no
-        # button (P8 §F).
+        # button (P8 §I).
         pairs, buttons_cut = roll_buttons.cap_entries(pairs)
         # Per-item toggle buttons. For consume rolls the rolled items are
         # shown as already-consumed (↩️) even though the state write happens

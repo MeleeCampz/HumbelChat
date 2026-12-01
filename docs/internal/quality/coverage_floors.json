@@ -55,15 +55,15 @@
     },
     "P3_delivery": {
       "files": {
-        "bot_core/channel_delivery.py": 93.9,
+        "bot_core/channel_delivery.py": 95.2,
         "bot_core/history.py": 86.3,
         "bot_core/perms_report.py": 89.5,
         "bot_core/reminders.py": 91.4
       },
-      "floor_pct": 90.5,
+      "floor_pct": 90.9,
       "missing": 69,
-      "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md",
-      "stmts": 723
+      "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 §K-§M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
+      "stmts": 762
     },
     "P4_ai": {
       "files": {
@@ -104,7 +104,7 @@
       },
       "floor_pct": 85.5,
       "missing": 322,
-      "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after \u00a7F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
+      "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after §F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
       "stmts": 2228
     },
     "P7_kb_retrieval": {
@@ -121,16 +121,18 @@
     },
     "P8_items_rolls": {
       "files": {
+        "bot_core/channel_delivery.py": 95.2,
         "bot_core/item_search.py": 96.8,
-        "bot_core/item_state.py": 93.5,
-        "bot_core/item_tables.py": 97.3,
-        "bot_core/roll_buttons.py": 89.3,
-        "commands/item_commands.py": 79.9,
-        "commands/roll_items_command.py": 88.6
+        "bot_core/item_state.py": 94.0,
+        "bot_core/item_tables.py": 97.4,
+        "bot_core/roll_buttons.py": 90.7,
+        "commands/item_commands.py": 87.4,
+        "commands/roll_items_command.py": 90.6
       },
-      "floor_pct": 89.8,
-      "missing": 93,
-      "stmts": 910
+      "floor_pct": 92.7,
+      "missing": 91,
+      "stmts": 1248,
+      "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md"
     },
     "P9_commands": {
       "files": {
@@ -151,9 +153,9 @@
   },
   "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
   "swept_total": {
-    "missing": 1392,
-    "note": "measured on qa/p7-kb-retrieval after P1..P7 landed (source list bot_core/commands/kb/utils/config; main.py still excluded \u2014 P10/P12 decision)",
-    "pct": 88.4,
-    "stmts": 12024
+    "missing": 1381,
+    "note": "measured on qa/p8-items-rolls after P1..P8 landed (source list bot_core/commands/kb/utils/config; main.py still excluded — P10/P12 decision)",
+    "pct": 88.7,
+    "stmts": 12214
   }
 }

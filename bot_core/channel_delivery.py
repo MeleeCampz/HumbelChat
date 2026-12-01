@@ -273,7 +273,7 @@ async def resolve_channel(
     return cast(discord.abc.Messageable, chan), via
 
 
-# ── Reply-surface budgets (P8 §A/§B) ────────────────────────────────────
+# ── Reply-surface budgets (P8 §K/§L/§M) ────────────────────────────────────
 # Discord answers ``400 Invalid Form Body`` for an oversized embed and the
 # finished answer is lost as a class — the same failure :func:`message_parts`
 # exists for, on the embed side. The numbers are Discord's published caps,

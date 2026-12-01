@@ -49,7 +49,7 @@ MAX_COMPONENTS = cd.MAX_COMPONENTS
 
 #: How many message records to keep; the least recently recorded are dropped.
 #: A record is what re-attaches a view after a restart, so silently dropping one
-#: is silently killing the buttons on a live message (P8 §G).
+#: is silently killing the buttons on a live message (P8 §J).
 MAX_RECORDS = 200
 
 
@@ -143,7 +143,7 @@ def build_view(
     At most :data:`MAX_COMPONENTS` buttons are created: a 26th ``add_item``
     raises, and in the roll command that raise happens after the roll already
     succeeded, so the user was told "Item rolling failed unexpectedly" about a
-    roll that worked (P8 §F). Dropping the tail is the command's business — it
+    roll that worked (P8 §I). Dropping the tail is the command's business — it
     has to say it — so a cut here is logged.
 
     ``consumed_override``, when given, is used *instead of* the state file —
@@ -277,7 +277,7 @@ def record_roll_message(
         mid = int(message_id)
         # Re-recording must move the record to the fresh end: a dict keeps a
         # re-assigned key at its ORIGINAL position, so the message that was just
-        # refreshed was the first one the cap dropped (P8 §G).
+        # refreshed was the first one the cap dropped (P8 §J).
         cache.pop(mid, None)
         cache[mid] = {
             "channel": int(channel_id),
@@ -402,7 +402,7 @@ async def _handle_toggle(interaction: discord.Interaction, table: str, name: str
         # click (the user pressed a button we built), but never let it REPLACE
         # what the record knows: replacing it wrote names no CSV row has into the
         # record, and the next rehydration rendered buttons that toggled the
-        # wrong item while the real one stayed in the pool (P8 §D).
+        # wrong item while the real one stayed in the pool (P8 §G).
         log.warning(
             "roll_buttons: click for %s|%s is not among message %s's recorded items "
             "(%d recorded); adding it instead of replacing them",

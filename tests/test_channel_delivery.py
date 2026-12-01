@@ -756,7 +756,7 @@ class TestBotRegistration:
         assert offenders == [], f"library→entry edges reintroduced: {offenders}"
 
 
-# ── P8 §8/§11: the reply-surface budgets ────────────────────────────────────
+# ── P8 §K/§M: the reply-surface budgets ────────────────────────────────────
 
 
 class TestReplySurfaceBudgets:

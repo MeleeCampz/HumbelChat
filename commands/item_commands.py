@@ -20,7 +20,7 @@ from bot_core import item_search, item_state, item_tables, roll_buttons
 
 log = logging.getLogger("bot.item_commands")
 
-#: A query echoed into an embed title is clipped, not carried in full (P8 §8).
+#: A query echoed into an embed title is clipped, not carried in full (P8 §K).
 _TITLE_QUERY_CHARS = 80
 #: Budget held for the "…N more not shown" footer inside the 6000-char embed cap.
 _FOOTER_RESERVE = 90
@@ -32,9 +32,9 @@ def _user_text(text: object, limit: int = _TITLE_QUERY_CHARS) -> str:
     A slash-command option and a user-edited CSV row are both user text, and a
     query dropped inside an inline-code span is only safe until the query itself
     contains a backtick — that closes the span early and a mention after it is
-    live (P8 §11). ``escape_mentions`` is the one operation that survives all
+    live (P8 §M). ``escape_mentions`` is the one operation that survives all
     three shapes, and Discord answers ``400 Invalid Form Body`` for text over its
-    caps, which loses the finished answer (P8 §8).
+    caps, which loses the finished answer (P8 §K).
     """
     s = cd.safe_text(text)
     return s if len(s) <= limit else s[:limit - 1] + "…"

@@ -1,4 +1,4 @@
-"""P8 §C/§D — one identity for a pool item, and for a button click.
+"""P8 §F/§G — one identity for a pool item, and for a button click.
 
 §C: ``toggle_item`` wrote whatever table string it was handed while
 ``release_item``/``reset``/the pool read canonicalized it, so a mark written

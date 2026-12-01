@@ -48,7 +48,7 @@ def normalize_table(table: str | None) -> str:
     table string it was handed, so ``/item_exclude Gems`` (a free-text query
     fallback recorded the QUERY, not the table) wrote a key nothing else read:
     the item was excluded from one name while the pool checked another, and the
-    command still said "Marked … as used" (P8 §6). One key, said once.
+    command still said "Marked … as used" (P8 §F). One key, said once.
     """
     return str(table or "").strip().lower().removesuffix(".csv")
 
@@ -138,7 +138,7 @@ def consumed_for(state: dict[str, list[str]], table: str | None) -> list[str]:
 
     The caller has usually loaded the state once for a whole reply; this is the
     read that goes with it, so no caller indexes the dict by a table spelling it
-    chose itself (P8 §6).
+    chose itself (P8 §F).
     """
     return list(state.get(normalize_table(table), ()))
 

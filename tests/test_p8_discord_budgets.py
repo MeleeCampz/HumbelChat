@@ -1,4 +1,4 @@
-"""P8 §F/§G — the component budget and the record cap, both said out loud.
+"""P8 §I/§J — the component budget and the record cap, both said out loud.
 
 §F: ``discord.ui.View.add_item`` raises on the 26th child (verified against the
 installed discord.py 2.7: ``ValueError('maximum number of children exceeded')``)
