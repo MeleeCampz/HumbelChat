@@ -245,11 +245,11 @@ class TestRecords:
         assert rb._message_pairs(6) == [("weapons", "A"), ("weapons", "B")]
 
     def test_cap_drops_oldest(self):
-        for i in range(rb._MAX_RECORDS + 20):
+        for i in range(rb.MAX_RECORDS + 20):
             rb.record_roll_message(1, i, [("t", f"n{i}")])
         assert rb._message_pairs(0) is None
         assert rb._message_pairs(19) is None
-        assert rb._message_pairs(rb._MAX_RECORDS + 19) == [("t", "n219")]
+        assert rb._message_pairs(rb.MAX_RECORDS + 19) == [("t", "n219")]
 
     def test_forget_record(self):
         rb.record_roll_message(1, 2, [("t", "n")])

@@ -41,9 +41,21 @@ def _state_path() -> Path:
     return Path(settings.ITEMS_DIR) / STATE_FILENAME
 
 
+def normalize_table(table: str | None) -> str:
+    """The state-file key for a table name: ``"Gems"``, ``"gems.csv"``, ``" gems "``.
+
+    The state file keys tables by CSV stem. Every writer here used to use the
+    table string it was handed, so ``/item_exclude Gems`` (a free-text query
+    fallback recorded the QUERY, not the table) wrote a key nothing else read:
+    the item was excluded from one name while the pool checked another, and the
+    command still said "Marked … as used" (P8 §6). One key, said once.
+    """
+    return str(table or "").strip().lower().removesuffix(".csv")
+
+
 def identity(item: Item) -> tuple[str, str]:
-    """Pool identity of an item: ``(table, name)``."""
-    return (item.table, item.name)
+    """Pool identity of an item: ``(table, name)``, with the table canonical."""
+    return (normalize_table(item.table), item.name)
 
 
 def load_state() -> dict[str, list[str]]:
@@ -59,12 +71,34 @@ def load_state() -> dict[str, list[str]]:
     if not isinstance(raw, dict):
         log.warning("item_state: state file %s is not an object — starting fresh", path)
         return {}
-    # Tolerate slightly malformed shapes; keep only string lists.
-    return {
-        table: [n for n in names if isinstance(n, str)]
-        for table, names in raw.items()
-        if isinstance(table, str) and isinstance(names, list)
-    }
+    # Tolerate slightly malformed shapes; keep only string lists. Keys are
+    # canonicalized on the way in, so a state file written by the old
+    # case-preserving writers (or by hand) is read as the tables it names and
+    # rewritten canonically by the next write.
+    canonical: dict[str, list[str]] = {}
+    renamed = 0
+    merged = 0
+    for table, names in raw.items():
+        if not isinstance(table, str) or not isinstance(names, list):
+            continue
+        key = normalize_table(table)
+        if key != table:
+            renamed += 1
+        kept = [n for n in names if isinstance(n, str)]
+        if key in canonical:
+            merged += 1
+            for n in kept:
+                if n not in canonical[key]:
+                    canonical[key].append(n)
+        else:
+            canonical[key] = kept
+    if renamed or merged:
+        log.info(
+            "item_state: %d state key(s) renamed to the table names the pool uses%s",
+            renamed,
+            f" ({merged} duplicate table key(s) merged)" if merged else "",
+        )
+    return canonical
 
 
 def _save_state(state: dict[str, list[str]]) -> None:
@@ -93,10 +127,28 @@ def exclude_consumed(items: list[Item]) -> tuple[list[Item], int]:
     with _lock:
         state = load_state()
     consumed: set[tuple[str, str]] = {
-        (table, name) for table, names in state.items() for name in names
+        (normalize_table(table), name) for table, names in state.items() for name in names
     }
     available = [i for i in items if identity(i) not in consumed]
     return available, len(items)
+
+
+def consumed_for(state: dict[str, list[str]], table: str | None) -> list[str]:
+    """The consumed names of one table, from a state dict already loaded.
+
+    The caller has usually loaded the state once for a whole reply; this is the
+    read that goes with it, so no caller indexes the dict by a table spelling it
+    chose itself (P8 §6).
+    """
+    return list(state.get(normalize_table(table), ()))
+
+
+def is_consumed(table: str, name: str, state: dict[str, list[str]] | None = None) -> bool:
+    """Is this (table, name) marked consumed? Loads the state when not given one."""
+    if state is None:
+        with _lock:
+            state = load_state()
+    return name in state.get(normalize_table(table), ())
 
 
 def consume(items: list[Item]) -> None:
@@ -150,33 +202,35 @@ def release_item(table: str, name: str) -> bool:
     name must match exactly. Returns True when a mark was removed. Used by
     ``/item_include`` to put one item back without resetting the table.
     """
-    wanted = str(table).strip().lower().removesuffix(".csv")
+    wanted = normalize_table(table)
     with _lock:
         state = load_state()
-        for t in [t for t in state if t.lower() == wanted]:
-            names = state[t]
-            if name not in names:
-                continue
-            state[t] = [n for n in names if n != name]
-            if not state[t]:
-                del state[t]
-            _save_state(state)
-            return True
-        return False
+        if wanted not in state:
+            return False
+        names = state[wanted]
+        if name not in names:
+            return False
+        state[wanted] = [n for n in names if n != name]
+        if not state[wanted]:
+            del state[wanted]
+        _save_state(state)
+        return True
 
 
 def toggle_item(table: str, name: str) -> bool:
     """Toggle a single ``(table, name)`` mark (the roll-button click path).
 
-    Returns True when the item is consumed *after* the toggle.
+    Returns True when the item is consumed *after* the toggle. The written key
+    is the canonical one, so a toggle and the pool read cannot disagree.
     """
+    key = normalize_table(table)
     with _lock:
         state = load_state()
-        bucket = state.setdefault(table, [])
+        bucket = state.setdefault(key, [])
         if name in bucket:
             bucket.remove(name)
             if not bucket:
-                del state[table]
+                del state[key]
             _save_state(state)
             return False
         bucket.append(name)
@@ -196,10 +250,8 @@ def reset(table: str | None = None) -> int:
             if released:
                 _save_state({})
             return released
-        wanted = str(table).strip().lower().removesuffix(".csv")
-        released = 0
-        for t in [t for t in state if t.lower() == wanted]:
-            released += len(state.pop(t))
+        wanted = normalize_table(table)
+        released = len(state.pop(wanted, []))
         if released:
             _save_state(state)
         return released

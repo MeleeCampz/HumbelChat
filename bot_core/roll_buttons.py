@@ -19,6 +19,7 @@ shadows the class-level no-op, which keeps the normal ViewStore path
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from typing import Any, Optional, Sequence, Tuple
 import discord
 from discord import app_commands
 
+from . import channel_delivery as cd
 from . import item_state
 
 log = logging.getLogger(__name__)
@@ -39,8 +41,30 @@ _CUSTOM_ID_PREFIX = "ri1"
 # (table, name) pair identifying one rolled/searched item.
 Entry = Tuple[str, str]
 
-# How many message records to keep; oldest are dropped first.
-_MAX_RECORDS = 200
+#: Discord's own limit: ``View.add_item`` raises on the 26th child (checked
+#: against the installed discord.py 2.7: ``ValueError('maximum number of
+#: children exceeded')``). It is the same number the delivery module publishes
+#: because one message has one component budget.
+MAX_COMPONENTS = cd.MAX_COMPONENTS
+
+#: How many message records to keep; the least recently recorded are dropped.
+#: A record is what re-attaches a view after a restart, so silently dropping one
+#: is silently killing the buttons on a live message (P8 §G).
+MAX_RECORDS = 200
+
+
+def cap_entries(entries: Sequence[Entry]) -> Tuple[list[Entry], int]:
+    """At most :data:`MAX_COMPONENTS` pairs, and how many did not fit.
+
+    Keeping the head is the honest choice for a roll: the items are shown in the
+    embed in the same order, so the buttons that exist cover the items at the top
+    of the list. The caller that made the cut says it in its own reply — the
+    count is returned so it can.
+    """
+    items = list(entries)
+    if len(items) <= MAX_COMPONENTS:
+        return items, 0
+    return items[:MAX_COMPONENTS], len(items) - MAX_COMPONENTS
 
 
 def _records_path() -> str:
@@ -54,10 +78,17 @@ def _records_path() -> str:
 # ---------------------------------------------------------------------------
 
 def encode_custom_id(table: str, name: str) -> str:
-    """Encode (table, name) into a button ``custom_id`` (max 100 chars)."""
+    """Encode (table, name) into a button ``custom_id`` (max 100 chars).
+
+    The table is written canonical: ``custom_id`` is the identity a rehydrated
+    button carries after a restart, and a view built from ``"Gems"`` and one
+    built from ``"gems"`` must decode to the same item the state file keys.
+    """
+    table = item_state.normalize_table(table)
     cid = f"{_CUSTOM_ID_PREFIX}:{table}|{name}"
     if len(cid) > 100:
-        # Keep the prefix + table intact; truncate the name.
+        # Keep the prefix + table intact; truncate the name. The truncation is
+        # a display artifact, never an identity (see :func:`_handle_toggle`).
         budget = 100 - len(f"{_CUSTOM_ID_PREFIX}:{table}|")
         cid = f"{_CUSTOM_ID_PREFIX}:{table}|{name[:budget]}"
     return cid
@@ -109,6 +140,12 @@ def build_view(
 ) -> discord.ui.View:
     """Build a persistent view with one toggle button per (table, name).
 
+    At most :data:`MAX_COMPONENTS` buttons are created: a 26th ``add_item``
+    raises, and in the roll command that raise happens after the roll already
+    succeeded, so the user was told "Item rolling failed unexpectedly" about a
+    roll that worked (P8 §F). Dropping the tail is the command's business — it
+    has to say it — so a cut here is logged.
+
     ``consumed_override``, when given, is used *instead of* the state file —
     the roll command passes the freshly rolled items so their buttons show as
     consumed even though the state write happens after the send lands.
@@ -121,11 +158,19 @@ def build_view(
 
     def _consumed(table: str, name: str) -> bool:
         if consumed_override is not None:
-            return (table, name) in consumed_override
-        return name in state.get(table, [])
+            return (item_state.normalize_table(table), name) in consumed_override
+        return item_state.is_consumed(table, name, state)
 
+    kept, cut = cap_entries(entries)
+    if cut:
+        log.warning(
+            "roll_buttons: %d of %d item(s) got no button (Discord allows %d per message)",
+            cut,
+            len(list(entries)),
+            MAX_COMPONENTS,
+        )
     view = discord.ui.View(timeout=None)
-    for table, name in entries:
+    for table, name in kept:
         view.add_item(_RollItemButton(table, name, _consumed(table, name)))
     return view
 
@@ -229,13 +274,28 @@ def record_roll_message(
     """Remember that ``message_id`` in ``channel_id`` carries these buttons."""
     with _records_lock:
         cache = _load_cache_locked()
-        cache[int(message_id)] = {
+        mid = int(message_id)
+        # Re-recording must move the record to the fresh end: a dict keeps a
+        # re-assigned key at its ORIGINAL position, so the message that was just
+        # refreshed was the first one the cap dropped (P8 §G).
+        cache.pop(mid, None)
+        cache[mid] = {
             "channel": int(channel_id),
-            "items": [[t, n] for t, n in entries],
+            "items": [[item_state.normalize_table(t), n] for t, n in entries],
         }
-        # Drop oldest records beyond the cap (insertion order = recency).
-        while len(cache) > _MAX_RECORDS:
-            cache.pop(next(iter(cache)))
+        # Drop the least recently recorded beyond the cap (insertion order = recency).
+        dropped = 0
+        while len(cache) > MAX_RECORDS:
+            victim = next(iter(cache))
+            cache.pop(victim, None)
+            dropped += 1
+        if dropped:
+            log.warning(
+                "roll_buttons: dropped %d button record(s) over the %d-record cap "
+                "(their views will not be re-attached after a restart)",
+                dropped,
+                MAX_RECORDS,
+            )
         _save_records_logged()
 
 
@@ -259,7 +319,11 @@ def _message_pairs(message_id: int) -> Optional[list[Entry]]:
 
 
 def _sibling_pairs(message: discord.Message) -> list[Entry]:
-    """(table, name) pairs of our buttons as currently rendered on the message."""
+    """(table, name) pairs of our buttons as currently rendered on the message.
+
+    Names here may be TRUNCATED by the 100-char ``custom_id`` cap, so this is a
+    last resort when no record exists — see :func:`_handle_toggle`.
+    """
     pairs: list[Entry] = []
     for row in getattr(message.components, "rows", []):
         for comp in getattr(row, "components", []):
@@ -325,17 +389,46 @@ async def _handle_toggle(interaction: discord.Interaction, table: str, name: str
     # item names are truncated in custom_id (100-char Discord cap), and a
     # decode-first order overwrote records — and later rehydrated views — with
     # truncated names that no longer matched item_state (code review §1.2).
-    pairs = _message_pairs(msg.id) or _sibling_pairs(msg) or None
-    if pairs is None:
-        # Message components were stripped but we still know the items.
-        pairs = [(table, name)]
+    recorded = _message_pairs(msg.id)
+    rendered = _sibling_pairs(msg)
+    pairs = list(recorded or rendered or [])
 
-    consumed = item_state.toggle_item(table, name)
-    new_view = build_view(pairs)  # labels reflect the state *after* the toggle
+    clicked = (item_state.normalize_table(table), name)
+    if clicked not in pairs:
+        # The button clicked names an item this message's record never named.
+        # That happens when the record is gone and the rendered buttons are all
+        # that is left — including their truncated names, which are a display
+        # artifact of the 100-char custom_id cap, not item identities. Toggle the
+        # click (the user pressed a button we built), but never let it REPLACE
+        # what the record knows: replacing it wrote names no CSV row has into the
+        # record, and the next rehydration rendered buttons that toggled the
+        # wrong item while the real one stayed in the pool (P8 §D).
+        log.warning(
+            "roll_buttons: click for %s|%s is not among message %s's recorded items "
+            "(%d recorded); adding it instead of replacing them",
+            clicked[0],
+            name,
+            msg.id,
+            len(pairs),
+        )
+        pairs = list(dict.fromkeys([*pairs, clicked]))
+
+    # A click is the only path in this package that runs *inside* the event loop,
+    # and it was the one still doing its file I/O there: the state file read, the
+    # state write and the records rewrite all ran on the loop thread, while the
+    # command paths already hand the same writes to a thread. One slow disk on a
+    # mounted volume stalled every gateway heartbeat behind it (P8 §H). The View
+    # itself must still be built on the loop thread — a View built on a thread
+    # with no running loop is never dispatched — so the state read travels with
+    # the toggle and is handed back as ``consumed_override``.
+    consumed, consumed_override = await asyncio.to_thread(
+        _toggle_and_state, clicked[0], clicked[1], pairs
+    )
+    new_view = build_view(pairs, consumed_override=consumed_override)
     try:
         await msg.edit(view=new_view)
     except discord.HTTPException as e:
-        item_state.toggle_item(table, name)  # roll back — edit failed
+        await asyncio.to_thread(item_state.toggle_item, clicked[0], clicked[1])  # rollback
         await _respond(interaction, f"⚠️ Could not update the message: {e}", ephemeral=True)
         return
     text = f"✅ Marked as used: **{name}**" if consumed else f"↩️ Put back: **{name}**"
@@ -344,10 +437,29 @@ async def _handle_toggle(interaction: discord.Interaction, table: str, name: str
     except discord.HTTPException:
         pass  # cosmetic only; the state change already happened
 
+    await asyncio.to_thread(_update_record_items, msg.id, pairs)
+
+
+def _toggle_and_state(
+    table: str, name: str, pairs: Sequence[Entry]
+) -> Tuple[bool, set[Tuple[str, str]]]:
+    """Toggle one item and read back which of ``pairs`` are consumed, off the loop.
+
+    Returns ``(consumed_after_toggle, consumed_set)``. Reading the state in the
+    same thread hop as the toggle means the button labels are built from the
+    state the toggle just wrote, with no second read on the loop thread.
+    """
+    consumed = item_state.toggle_item(table, name)
+    state = item_state.load_state()
+    return consumed, {(t, n) for t, n in pairs if item_state.is_consumed(t, n, state)}
+
+
+def _update_record_items(message_id: int, pairs: Sequence[Entry]) -> None:
+    """Rewrite a message's recorded items, persisting off the loop thread."""
     with _records_lock:
         cache = _load_cache_locked()
-        if msg.id in cache:
-            cache[msg.id]["items"] = [[t, n] for t, n in pairs]
+        if message_id in cache:
+            cache[message_id]["items"] = [[item_state.normalize_table(t), n] for t, n in pairs]
             _save_records_logged()
 
 
