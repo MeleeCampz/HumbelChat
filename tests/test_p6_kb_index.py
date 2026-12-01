@@ -303,3 +303,89 @@ class TestIncrementalLoadKeepsCache:
         )
 
 
+# ───────────── #3 one cap, enforced everywhere (1 MB) ─────────────
+
+class TestOneSizeCap:
+
+    def test_settings_knob_is_the_single_source(self):
+        from config.settings import KB_INDEX_MAX_FILE_BYTES
+        from kb import chunker, index
+
+        assert index._MAX_BYTES_PER_FILE == KB_INDEX_MAX_FILE_BYTES
+        assert chunker.Chunker.MAX_SOURCE_FILE_BYTES == KB_INDEX_MAX_FILE_BYTES
+
+    def test_chunker_guard_uses_the_knob(self, tmp_path):
+        from kb.chunker import Chunker
+
+        big = _write(tmp_path, "big.txt", "x" * (1024 * 1024 + 500))
+        assert Chunker.split_file_sync(big) == []
+
+    @pytest.mark.asyncio
+    async def test_over_cap_file_is_never_embedded_as_one_giant_chunk(self, tmp_path):
+        """The hole was the whole-file fallback in _embed_files: uncapped read."""
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        store = _make_store(kb, FakeEmbedder, persist)
+        await store.load()
+
+        big = _write(kb, "big.txt", "y" * (1024 * 1024 + 1000))
+        await store.update_single_document(big)
+
+        texts = [t for call in store._embedder.encodes for t in call]
+        assert not any(len(t) > 1024 * 1024 for t in texts), (
+            "the whole-file fallback read the file uncapped and embedded a "
+            f"{max((len(t) for t in texts), default=0):,}-char chunk"
+        )
+        assert all(d.source() != "big.txt" for d in store.get_index()._docs)
+
+    @pytest.mark.asyncio
+    async def test_sync_after_an_over_cap_upload_does_not_claim_a_removal(self, tmp_path):
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        persist = tmp_path / "cache"
+        _write(kb, "a.md", "alpha content")
+        store = _make_store(kb, FakeEmbedder, persist)
+        await store.load()
+
+        big = _write(kb, "big.txt", "z" * (1024 * 1024 + 1000))
+        await store.update_single_document(big)
+        idx, report = await store.sync_changes()
+        # The over-cap file was never indexed, so the sync must not report it as
+        # something that used to be here and is now gone.
+        assert "big.txt" not in report["removed"]
+        assert "big.txt" not in report["added"]
+
+    def test_upload_refuses_a_file_the_indexer_cannot_index(self, tmp_path):
+        from kb.storage import validate_upload
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        data = b"q" * (1024 * 1024 + 1)
+        with pytest.raises(ValueError, match="indexes files up to"):
+            validate_upload(data, "chapter.md", kb_path=kb)
+        assert not list(kb.glob("*.md")), "a rejected upload must not leave a file behind"
+
+    def test_reader_uses_the_same_cap(self):
+        import inspect
+
+        import kb.reader
+        src = inspect.getsource(kb.reader)
+        assert "1024 * 1024" not in src, (
+            "kb.reader carried its own copies of the cap (3 of them); it must read "
+            "the shared knob so the walk, the chunker and the reader agree"
+        )
+
+    @pytest.mark.asyncio
+    async def test_whole_file_fallback_still_indexes_a_chunker_less_file(self, tmp_path):
+        """The cap must not break the path it was added to: files the Chunker hands
+        back empty (no headers, unsupported shape) are indexed whole."""
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        store = _make_store(kb, FakeEmbedder, tmp_path / "cache")
+        await store.load()
+
+        p = _write(kb, "table.csv", "name,cost\nrope,1\nlamp,3\nlantern,2\n")
+        assert await store.update_single_document(p) is True
+        assert "table.csv" in {d.source() for d in store.get_index()._docs}
+

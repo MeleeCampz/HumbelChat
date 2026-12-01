@@ -756,6 +756,23 @@ INDEX_EMBED_MODEL: str = (os.getenv("INDEX_EMBED_MODEL")
 # different models logs a WARNING on startup — or 0/false to never fall back.
 INDEX_EMBED_FALLBACK_LOCAL: str = os.getenv("INDEX_EMBED_FALLBACK_LOCAL", "auto").strip().lower()
 
+# ── One source for the KB indexing size cap (P6 #3) ──────────────────────
+# The same 1 MB cap used to exist four times with three different spellings and
+# only some of them enforced:
+#   kb/index.py    _MAX_BYTES_PER_FILE  — applied to the DIRECTORY WALK only
+#   kb/chunker.py  1024 * 1024 inline   — applied to chunking
+#   kb/reader.py   1024 * 1024 defaults — applied to the legacy keyword reader
+#   kb/storage.py  MAX_FILE_SIZE = 20 MB — applied to /upload_kb
+# The gap between the last two was the defect: a 1–20 MB text file uploaded via
+# /upload_kb passed the upload guard, reached the whole-file fallback in
+# `_embed_files` (which had NO cap at all), and was embedded as one oversized
+# chunk — then the next load/sync skipped it as "over the cap" and reported it
+# as REMOVED. Every consumer now reads this one number.
+# Bounds the SOURCE FILE, not a chunk: chunk size stays Chunker.MAX_CHUNK_SIZE.
+KB_INDEX_MAX_FILE_BYTES: int = _positive_int(
+    "KB_INDEX_MAX_FILE_BYTES", os.getenv("KB_INDEX_MAX_FILE_BYTES"), 1024 * 1024
+)
+
 
 def effective_embedding_model() -> str:
     """Model name used for embedding AND stored in the index metadata.

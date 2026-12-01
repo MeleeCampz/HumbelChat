@@ -69,6 +69,7 @@ from typing import TYPE_CHECKING, Any, Callable, TypedDict
 
 from kb.vector_db import KBVectorIndex, _DocEntry, sidecar_key
 from kb.embedder import Embedder, probe_remote
+from config.settings import KB_INDEX_MAX_FILE_BYTES
 
 if TYPE_CHECKING:  # only for the _rechunk return annotation
     from kb.chunker import ChunkInfo
@@ -86,8 +87,14 @@ DEFAULT_PERSIST_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / 
 
 # File extensions eligible for KB indexing (must match vector_db.py).
 KB_FILE_EXTENSIONS = {".txt", ".md", ".csv", ".html", ".xml", ".rtf"}
-_MAX_BYTES_PER_FILE = 1024 * 1024  # 1 MB
-# (size guard lives in vector_db.Chunker — keep indexing behavior in one place)
+# P6 #3: ONE knob (config.settings.KB_INDEX_MAX_FILE_BYTES) now carries this cap
+# for the directory walk below, Chunker.split_file_sync, kb.reader's keyword
+# reader and kb.storage.validate_upload. The comment that used to sit here said
+# "size guard lives in vector_db.Chunker" — wrong module (it lives in kb.chunker)
+# and wrong fact: _iter_kb_files applied its OWN copy of the cap while
+# _embed_files' whole-file fallback applied none, which is how a 1–20 MB upload
+# got indexed and then silently reported as removed.
+_MAX_BYTES_PER_FILE = KB_INDEX_MAX_FILE_BYTES  # 1 MB source-file cap
 
 # ──────────────────────────── Schema ────────────────────────────────────
 
@@ -828,7 +835,20 @@ class KBIndexStore:
 
             await self._save_to_disk(changed={key})  # P2 #20: incremental
             await self._warm_retrieval_caches(self._index)
-            logger.info("Updated index with '%s' (%d chunk(s))", key, len(entries))
+            if not entries and old_docs:
+                # P6 #3: "success" here means the file contributed NOTHING and any
+                # chunks it used to have were just deleted. That is the right
+                # outcome for an empty or over-cap file, but it must not be
+                # reported as a plain update — /upload_kb tells the user the file
+                # was indexed otherwise.
+                dropped = sum(1 for d in old_docs if d.source().lower() == key.lower())
+                logger.warning(
+                    "'%s' produced no indexable chunk(s) — %d previous chunk(s) dropped "
+                    "(empty file, or over the %s-byte cap). It stays on disk but RAG "
+                    "cannot see it.", key, dropped, f"{_MAX_BYTES_PER_FILE:,}",
+                )
+            else:
+                logger.info("Updated index with '%s' (%d chunk(s))", key, len(entries))
             return True
 
     async def reembed_contextualized(
@@ -1452,6 +1472,27 @@ class KBIndexStore:
                 chunks = []
             if not chunks:
                 # Whole-file fallback (small/unsupported files).
+                #
+                # P6 #3: the fallback must obey the SAME cap the walk and the
+                # chunker already applied. It used to call _read_file_text() — a
+                # whole-file read with no cap — so update_single_document() on a
+                # 1.5 MB file embedded ONE 1 500 000-char chunk: far past the
+                # embedder's context window (silently truncated there) and far
+                # past anything the chunker will ever produce for that file again.
+                # The next load/sync then skipped the file as "over the cap" and
+                # reported it as REMOVED — index it, then delete it, silently.
+                try:
+                    size = await asyncio.to_thread(lambda: path.stat().st_size)
+                except OSError:
+                    continue
+                if size > _MAX_BYTES_PER_FILE:
+                    logger.warning(
+                        "Not indexing '%s': %s bytes exceed the %s-byte KB file cap "
+                        "(_iter_kb_files, Chunker and validate_upload all refuse it) — "
+                        "split the file to index it",
+                        key, f"{size:,}", f"{_MAX_BYTES_PER_FILE:,}",
+                    )
+                    continue
                 try:
                     text = (await self._read_file_text(path)).strip()
                 except OSError:

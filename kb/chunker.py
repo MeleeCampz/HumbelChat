@@ -23,6 +23,8 @@ import pathlib
 import re
 from dataclasses import dataclass
 
+from config.settings import KB_INDEX_MAX_FILE_BYTES
+
 logger = logging.getLogger("kb.chunker")
 
 
@@ -140,6 +142,11 @@ class Chunker:
 
     MIN_CHUNK_SIZE = 80   # chars — below this, merge with neighbor
     MAX_CHUNK_SIZE = 7500  # chars — never exceed embedder context safety margin (2048 tokens)
+    # P6 #3: the source-file cap is ONE settings knob shared with kb.index's walk,
+    # kb.reader's keyword reader and kb.storage.validate_upload. It used to be a
+    # literal here, another literal there — and no cap at all in kb.index's
+    # whole-file fallback, which is the hole a 1–20 MB upload fell through.
+    MAX_SOURCE_FILE_BYTES = KB_INDEX_MAX_FILE_BYTES
     # A "full document" chunk must obey the same embedder budget as split
     # chunks — a 7500-8000 char file used to stay intact and silently exceed
     # the 2048-token embedder window (code review §2.3).  Existing caches are
@@ -181,8 +188,11 @@ class Chunker:
             return []
 
         try:
-            if root.stat().st_size > 1024 * 1024:
-                logger.warning("Skipping %s — larger than the 1 MB index cap", root.name)
+            if root.stat().st_size > cls.MAX_SOURCE_FILE_BYTES:
+                logger.warning(
+                    "Skipping %s — larger than the %s-byte KB index cap",
+                    root.name, f"{cls.MAX_SOURCE_FILE_BYTES:,}",
+                )
                 return []
         except OSError:
             return []

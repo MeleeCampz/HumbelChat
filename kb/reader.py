@@ -13,6 +13,8 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any, TypeVar
 
+from config.settings import KB_INDEX_MAX_FILE_BYTES
+
 
 # ──────────────────────────── Helpers ────────────────────────────────
 
@@ -131,7 +133,7 @@ def _score_file(
 def read_kb_files(
     kb_path: str | pathlib.Path,
     max_lines_per_file: int = 200,  # Increased: weapon tables are often at line 230+
-    max_bytes_per_file: int = 1024 * 1024,   # 1 MB limit
+    max_bytes_per_file: int = KB_INDEX_MAX_FILE_BYTES,   # the shared KB cap (P6 #3)
     query: str = "",
     top_n: int = 5,
 ) -> list[tuple[str, str]]:
@@ -244,7 +246,7 @@ def get_relevant_chunks(
         if ext not in {".txt", ".md", ".csv", ".html", ".xml", ".rtf"}:
             continue
         try:
-            if p.stat().st_size > 1024 * 1024:
+            if p.stat().st_size > KB_INDEX_MAX_FILE_BYTES:
                 continue
         except OSError:
             continue
@@ -277,7 +279,7 @@ def get_relevant_chunks(
             continue
 
         try:
-            if file_path.stat().st_size > 1024 * 1024:
+            if file_path.stat().st_size > KB_INDEX_MAX_FILE_BYTES:
                 continue
         except OSError:
             continue
@@ -485,7 +487,7 @@ async def _run_in_thread(func: Callable[..., _R], *args: Any,
 async def read_kb_files_async(
     kb_path: str | pathlib.Path,
     max_lines_per_file: int = 200,
-    max_bytes_per_file: int = 1024 * 1024,
+    max_bytes_per_file: int = KB_INDEX_MAX_FILE_BYTES,
     query: str = "",
     top_n: int = 5,
 ) -> list[tuple[str, str]]:

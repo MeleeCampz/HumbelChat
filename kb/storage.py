@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, TypeVar, cast
 
-from config.settings import KB_PATH
+from config.settings import KB_PATH, KB_INDEX_MAX_FILE_BYTES
 
 log = logging.getLogger("bot.kb.storage")
 
@@ -106,6 +106,19 @@ def validate_upload(
     if len(data) > MAX_FILE_SIZE:
         raise ValueError(
             f"File too large: {len(data):,} bytes (max {MAX_FILE_SIZE:,})"
+        )
+
+    # P6 #3: the transport limit and the INDEX limit are different numbers, and
+    # only the transport limit was checked here. Anything between them was
+    # accepted, written into the KB, reported as uploaded — and could never be
+    # indexed: the directory walk, Chunker.split_file_sync and (until P6 #3) the
+    # whole-file fallback all refuse it, and a file that did get embedded there
+    # was reported as REMOVED by the next load/sync. Refuse it at the door.
+    if len(data) > KB_INDEX_MAX_FILE_BYTES:
+        raise ValueError(
+            f"File '{filename or 'upload'}' is {len(data):,} bytes — the KB indexes "
+            f"files up to {KB_INDEX_MAX_FILE_BYTES:,} bytes. Split it into smaller "
+            "files (each under the cap) and upload them separately."
         )
 
     # P3 #36: reject 0-byte uploads. An empty file has nothing to index and
