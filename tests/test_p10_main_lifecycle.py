@@ -118,3 +118,179 @@ class TestBotMentionPolicy:
 #  §B  the command fingerprint must see what Discord actually registers
 # ════════════════════════════════════════════════════════════════════════
 
+class TestCommandFingerprint:
+
+    @pytest.fixture(autouse=True)
+    def _marker_isolated(self, tmp_path, monkeypatch):
+        import main
+        monkeypatch.setattr(main, "SYNC_MARKER", tmp_path / ".commands_synced")
+        main._commands_sync_ran = False
+        yield
+        main._commands_sync_ran = False
+
+    def _param(self, command, name: str):
+        return next(p for p in command.parameters if p.name == name)
+
+    def test_a_renamed_option_changes_the_fingerprint(self):
+        """`f"{cmd.name}:{cmd.description}"` cannot see options: measured on the
+        live tree — renaming /roll_items' `consume` option left the fingerprint
+        byte-identical, so the next start logs 'Command set unchanged' and Discord
+        keeps the option it already has."""
+        import main
+        cmd = next(c for c in main.bot.tree.get_commands() if c.name == "roll_items")
+        param = self._param(cmd, "consume")
+        inner = param._Parameter__parent
+        before = main._command_fingerprint()
+        old = inner.name
+        try:
+            inner.name = "consume_renamed"
+            assert main._command_fingerprint() != before, (
+                "the fingerprint is blind to option names — a changed option set "
+                "never triggers a re-sync")
+        finally:
+            inner.name = old
+
+    def test_a_new_choice_changes_the_fingerprint(self):
+        """Same for the option VALUES (/character's choices are built from the
+        character registry: adding a character must count as a change)."""
+        import main
+        cmd = next(c for c in main.bot.tree.get_commands() if c.name == "ai")
+        inner = self._param(cmd, "character")._Parameter__parent
+        before = main._command_fingerprint()
+        old = list(inner.choices or [])
+        try:
+            inner.choices = old + [discord.app_commands.Choice(name="Zzz", value="zzz")]
+            assert main._command_fingerprint() != before
+        finally:
+            inner.choices = old
+
+    def test_the_fingerprint_is_stable_when_nothing_changed(self):
+        """Otherwise every reconnect start re-uploads the whole command set —
+        the duplication bug this whole module exists to avoid."""
+        import main
+        assert main._command_fingerprint() == main._command_fingerprint()
+
+    def test_a_renamed_option_reaches_discord_on_the_next_start(self):
+        """End to end through the real startup path: with the marker holding the
+        OLD fingerprint, a changed option set must call sync_commands."""
+        import main
+        import bot_core.command_sync as cs
+        cmd = next(c for c in main.bot.tree.get_commands() if c.name == "roll_items")
+        inner = self._param(cmd, "consume")._Parameter__parent
+        old = inner.name
+        ran: list[str] = []
+
+        async def fake_sync(b):
+            ran.append("sync")
+            return {"guilds": [], "guild_names": [], "global_deleted": []}
+
+        real = cs.sync_commands
+        marker = main.SYNC_MARKER
+        before = main._command_fingerprint()
+        marker.write_text(before, encoding="utf-8")        # the marker holds the OLD signature
+        cs.sync_commands = fake_sync
+        try:
+            inner.name = "consume_renamed"
+            now = main._command_fingerprint()
+            assert now != before, "the rename did not change the fingerprint"
+            asyncio.run(main._ensure_commands_synced())
+            assert ran == ["sync"], "the marker matched although the option set changed"
+            assert marker.read_text(encoding="utf-8") == now, (
+                "a sync must refresh the marker to the signature it registered")
+        finally:
+            cs.sync_commands = real
+            inner.name = old
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §C  the sync lock must be reclaimable, like the PID lock is
+# ════════════════════════════════════════════════════════════════════════
+
+class TestCommandSyncLock:
+
+    @pytest.fixture(autouse=True)
+    def _marker_isolated(self, tmp_path, monkeypatch):
+        """The real marker and the real lock belong to the repo; neither may be
+        touched by a test."""
+        import main
+        monkeypatch.setattr(main, "SYNC_MARKER", tmp_path / ".commands_synced")
+        self.lock = tmp_path / ".commands_sync.lock"
+        main._commands_sync_ran = False
+        yield
+        main._commands_sync_ran = False
+        self.lock.unlink(missing_ok=True)
+
+    def _patch_sync(self, monkeypatch, ran):
+        import bot_core.command_sync as cs
+
+        async def fake_sync(b):
+            ran.append("sync")
+            return {"guilds": [], "guild_names": [], "global_deleted": []}
+
+        monkeypatch.setattr(cs, "sync_commands", fake_sync)
+
+    def test_a_dead_pid_lock_is_reclaimed_and_sync_runs(self, monkeypatch):
+        """A start killed mid-sync (SIGKILL, OOM, a container restart) leaves the
+        lock behind. Measured on the shipped tree: three consecutive starts all
+        logged 'Command sync already in progress; skipping this pass.' with the
+        lock holding PID 999999, and the marker was never written — the commands
+        were never registered and nothing ever tried again."""
+        import main
+        self.lock.write_text("999999", encoding="utf-8")     # a PID that does not exist
+        ran: list[str] = []
+        self._patch_sync(monkeypatch, ran)
+        main._commands_sync_ran = False
+        asyncio.run(main._ensure_commands_synced())
+        assert ran == ["sync"], "a lock left by a dead process must not block syncing forever"
+        assert not self.lock.exists(), "the stale lock must be removed, not left for the next start"
+
+    def test_a_live_pid_lock_still_blocks_the_second_instance(self, monkeypatch):
+        """The lock's real job survives: a concurrent start must not sync twice."""
+        import main
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.lock.write_text(str(proc.pid), encoding="utf-8")
+            ran: list[str] = []
+            self._patch_sync(monkeypatch, ran)
+            main._commands_sync_ran = False
+            asyncio.run(main._ensure_commands_synced())
+            assert ran == [], "two starts must not both run the sync"
+            assert self.lock.exists()
+        finally:
+            proc.terminate()
+            proc.wait()
+
+    def test_an_unreadable_lock_is_not_a_permanent_block(self, monkeypatch):
+        """Content is written by us, but a truncated/empty file must not become
+        a permanent 'already in progress' either."""
+        import main
+        self.lock.write_text("", encoding="utf-8")
+        ran: list[str] = []
+        self._patch_sync(monkeypatch, ran)
+        main._commands_sync_ran = False
+        asyncio.run(main._ensure_commands_synced())
+        assert ran == ["sync"]
+        assert not self.lock.exists()
+
+    def test_a_failed_sync_leaves_no_lock_and_no_marker(self, monkeypatch):
+        """Retry-on-next-start is the documented behaviour: the marker is the
+        promise, so a failed sync must not write it, and the lock must be gone."""
+        import main
+        import bot_core.command_sync as cs
+
+        async def boom(b):
+            raise discord.HTTPException(SimpleNamespace(status=500, reason="boom"),
+                                        {"code": 0, "message": "upstream failed"})
+
+        monkeypatch.setattr(cs, "sync_commands", boom)
+        main._commands_sync_ran = False
+        asyncio.run(main._ensure_commands_synced())
+        assert not main.SYNC_MARKER.exists()
+        assert not self.lock.exists()
+        assert main._commands_sync_ran is False
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §D  CommandNotFound is the one failure whose cause is known
+# ════════════════════════════════════════════════════════════════════════
+

@@ -225,14 +225,68 @@ SYNC_MARKER = pathlib.Path(__file__).parent / ".commands_synced"
 _commands_sync_ran = False
 
 
+def _command_signature(command: app_commands.Command) -> str:
+    """One command as Discord actually registers it: name, description, EVERY option.
+
+    The fingerprint used to be ``name:description``, which cannot see an option at
+    all. Measured on the live tree: renaming /roll_items' ``consume`` option left
+    the fingerprint byte-identical, so the next startup logged 'Command set
+    unchanged' and Discord kept the option set it already had. Options are the half
+    of a slash command a user actually touches, and /ai's ``character`` choices are
+    built from the character registry — adding a character was invisible to it too.
+
+    Read with getattr defaults on purpose: a fingerprint must never be the reason
+    startup raises.
+    """
+    bits = [f"{command.name}:{getattr(command, 'description', '') or ''}"]
+    for p in getattr(command, "parameters", None) or []:
+        choices = ",".join(f"{c.name}={c.value}" for c in (getattr(p, "choices", None) or []))
+        bits.append("|".join([
+            p.name,
+            str(getattr(p, "type", "")),
+            str(bool(getattr(p, "required", False))),
+            str(getattr(p, "description", "") or ""),
+            choices,
+            str(getattr(p, "min_value", None)),
+            str(getattr(p, "max_value", None)),
+            str(len(getattr(p, "channel_types", None) or [])),
+        ]))
+    return ";".join(bits)
+
+
 def _command_fingerprint() -> str:
-    """Stable hash of the locally defined slash commands."""
+    """Stable hash of the locally defined slash commands, options included."""
     import hashlib
-    parts = sorted(
-        f"{cmd.name}:{getattr(cmd, 'description', '')}"
-        for cmd in bot.tree.get_commands()
-    )
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+    try:
+        signatures = sorted(_command_signature(cmd) for cmd in bot.tree.get_commands())
+    except Exception:  # never let a fingerprinting bug take down startup
+        log.exception("Command fingerprinting failed; forcing a full sync")
+        return ""
+    return hashlib.sha256("\n".join(signatures).encode("utf-8")).hexdigest()
+
+
+def _sync_lock_owner(lock_path: pathlib.Path) -> tuple[bool, str]:
+    """Is the process that took the command-sync lock still alive? (P10 §C)
+
+    Returns ``(alive, detail)``. An empty or unparseable lock counts as DEAD: the
+    content is written by this same code, so a lock we cannot read is not evidence
+    of a live sync — treating it as one was a permanent 'already in progress'.
+    """
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return False, f"unreadable ({exc})"
+    if not raw:
+        return False, "empty"
+    try:
+        pid = int(raw)
+    except ValueError:
+        return False, f"unparseable content {raw!r}"
+    if pid == os.getpid():
+        return False, f"owned by this very process ({pid})"
+    if _pid_is_alive(pid):
+        return True, f"PID {pid} is alive"
+    return False, f"PID {pid} is not a running process"
 
 
 async def _ensure_commands_synced() -> None:
@@ -240,20 +294,45 @@ async def _ensure_commands_synced() -> None:
 
     ``on_ready`` runs on every gateway reconnect, so the work itself runs at
     most once per process. An exclusive lock file keeps two starts from both
-    deciding they are the first run. After the marker matches the current
-    command set, later startups still purge guild-scoped leftovers — those
-    are never part of this bot's registrations, and a global re-upload is
-    skipped so reconnects do not duplicate the menu.
+    deciding they are the first run, and a lock whose PID is gone is reclaimed the
+    same way the PID lock has always reclaimed a dead instance. After the marker
+    matches the current command set, later startups still purge guild-scoped
+    leftovers — those are never part of this bot's registrations, and a global
+    re-upload is skipped so reconnects do not duplicate the menu.
     """
     global _commands_sync_ran
     if _commands_sync_ran:
         return
 
     lock_path = SYNC_MARKER.with_name(".commands_sync.lock")
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        log.info("Command sync already in progress; skipping this pass.")
+    fd = -1
+    for attempt in (0, 1):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            alive, detail = _sync_lock_owner(lock_path)
+            if alive:
+                log.info("Command sync already in progress (%s); skipping this pass.", detail)
+                return
+            if attempt:
+                return
+            # A start killed mid-sync (SIGKILL, OOM, a container restart) leaves
+            # this file behind holding a PID that no longer exists. Measured on the
+            # shipped tree: three consecutive starts all logged 'already in
+            # progress' against a lock holding PID 999999, the marker was never
+            # written, and the bot's commands were never registered again — no
+            # retry, and no way out short of deleting the file by hand.
+            log.warning(
+                "Reclaiming the command-sync lock left behind by a dead process (%s).",
+                detail,
+            )
+            lock_path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.error("Command sync lock failed: %s", exc)
+            return
+
+    if fd < 0:
         return
     try:
         os.write(fd, str(os.getpid()).encode())
