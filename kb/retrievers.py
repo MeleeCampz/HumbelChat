@@ -709,34 +709,45 @@ async def _retrieve_vector(
     # retry ladder — check the live state first and run lexical-only instead.
     dense_off, dense_off_reason = _dense_leg_state()
     legs: list[str] = []
+    # Bound BEFORE the legs run: a dense leg that fails mid-request leaves both
+    # of these empty, and the selection/floor code below reads them whatever the
+    # dense leg did (P7 §A).
+    ranked: list[tuple[str, str, float]] = []
+    dense_scores: dict[str, float] = {}
     if dense_off:
         logger.info(
             "Dense leg skipped (%s) for %r: lexical-only retrieval", dense_off_reason, query)
-        ranked: list[tuple[str, str, float]] = []
-        dense_scores: dict[str, float] = {}
     else:
         ranked, _q_emb = await idx.query_with_embeddings(query, top_n=RAG_DENSE_TOP_K)
         if not ranked:
-            if _rewrite_task is not None:
-                _rewrite_task.cancel()  # keyword fallback needs no expansions
-            logger.warning("Vector query returned no hits for '%s'; falling back to keyword", kb_path)
-            if meta is not None:
-                meta["retrieval_legs"] = "keyword"
-            return await _keyword_fallback(query, kb_path, top_n, window_lines)
-        legs.append("dense")
+            # P7 §A. An embedder that dies mid-request and a corpus that simply
+            # has nothing to say look IDENTICAL here — query_with_embeddings()
+            # swallows the failure into ([], []). The old code read that as
+            # "vector retrieval failed" and jumped to kb.reader's first-300-lines
+            # window scan, skipping the BM25 leg over THIS live index: the
+            # weakest engine in the package answering while the second-best was
+            # already in memory. So: keep the empty ranking, let the lexical leg
+            # run below, and only reach the window scan when nothing answered.
+            logger.warning(
+                "Dense leg produced no chunks for %r (store=%s) — running the "
+                "lexical leg over the live index before any keyword fallback",
+                query, kb_path,
+            )
+        else:
+            legs.append("dense")
 
-        # Snapshot the original DENSE cosine score per chunk NOW. After hybrid RRF
-        # fusion / rerank the scores become rank-based (~0.03), so the attach-time
-        # relevance floor must gate on these raw cosine values.
-        dense_scores = {name: float(s) for name, _c, s in ranked}
+            # Snapshot the original DENSE cosine score per chunk NOW. After hybrid
+            # RRF fusion / rerank the scores become rank-based (~0.03), so the
+            # attach-time relevance floor must gate on these raw cosine values.
+            dense_scores = {name: float(s) for name, _c, s in ranked}
 
-        # Log the score distribution so RAG_REWRITE_MIN_SCORE can be tuned from
-        # real traffic (option A: rewrite only when the index is "guessing").
-        top_scores = [s for _, _, s in ranked[:8]]
-        logger.info(
-            "Vector scores for %r: top=%.3f median=%.3f min=%.3f (%d chunks)",
-            query, top_scores[0], top_scores[len(top_scores) // 2], top_scores[-1], len(ranked),
-        )
+            # Log the score distribution so RAG_REWRITE_MIN_SCORE can be tuned from
+            # real traffic (option A: rewrite only when the index is "guessing").
+            top_scores = [s for _, _, s in ranked[:8]]
+            logger.info(
+                "Vector scores for %r: top=%.3f median=%.3f min=%.3f (%d chunks)",
+                query, top_scores[0], top_scores[len(top_scores) // 2], top_scores[-1], len(ranked),
+            )
 
     # ── Min-attachment relevance floor (opt-in) ───────────────────────
     # When RAG_MIN_ATTACH_SCORE > 0, drop dense chunks scoring below the floor
@@ -832,12 +843,18 @@ async def _retrieve_vector(
         except Exception as exc:  # noqa: BLE001 — the lexical leg is a pure enhancement
             logger.warning("Hybrid lexical leg failed (%s); using dense ranking only", exc)
 
-    if dense_off and not hybrid_ranked:
-        # Both legs dead: dense skipped AND nothing matched lexically — the
-        # old keyword-window fallback is the only thing left to answer with.
+    if not hybrid_ranked:
+        # Both legs answered nothing: the dense leg produced no chunks (skipped
+        # by the gate or failed mid-request) AND BM25 over the live index had no
+        # hit — the reader.py window scan is the only engine left (P7 §A).
         if meta is not None:
             meta["retrieval_legs"] = "keyword"
-        logger.warning("Dense leg skipped and no lexical hits for '%s'; falling back to keyword", query)
+        logger.warning(
+            "No dense chunks and no lexical hits for %r (dense %s); falling back to "
+            "the keyword window scan of %s",
+            query, "skipped: " + dense_off_reason if dense_off else "returned nothing",
+            kb_path,
+        )
         return await _keyword_fallback(query, kb_path, top_n, window_lines)
 
     # ── Cross-encoder rerank of the top candidates (quality boost) ─────────

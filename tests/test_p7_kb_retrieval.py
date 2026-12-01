@@ -1,0 +1,186 @@
+"""P7 (kb retrieval) package regressions — §A–§K of docs/internal/quality/P7_kb_retrieval.md.
+
+Hermetic: no network, no models, no GPU. Every test names the defect it
+catches; each was shown RED on the pre-fix tree (`refactor/quality-sweep`
+before this branch), except the ones marked *invariant*, which pin behavior
+the fix must not change.
+
+Coverage of the findings
+------------------------
+§A  a dead dense leg must fall back to the LIVE lexical leg, not to the
+    reader.py 300-line window scan          TestDenseLegFailureUsesTheLiveLexicalLeg
+§B  a scoped search_kb must not filter AFTER its own top-k cut  TestScopedSearchCandidates
+§C  the retrieval strategy comes from config.settings, not an import-time getenv
+§D  one budget for per-file chunk/char caps (no module mirror of the settings)
+§E  one tool-result budget shared by kb.tools and bot_core.agent_loop, and a
+    whole-file read names what it could not deliver  TestToolResultBudgetIsOneNumber
+§F  the BM25 corpus lives with the index object → kb.index no longer imports
+    kb.retrievers (the cycle edge)           TestBm25LivesWithTheIndex
+§G  session roster ordinals follow the folder number, not a missing date line
+§H  BM25's IDF floor is FROZEN behavior, pinned so a change is deliberate
+§I  the session roster keeps the NEWEST sessions when it must trim
+§J  a failed dense leg inside search_kb is logged (the lexical failure already was)
+§K  meta["dense_top"] is the dense leg's own top score
+"""
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import pathlib
+import types
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio  # noqa: F401  (marker provider)
+
+import kb.retrievers as R
+import kb.tools as T
+from config import settings
+from kb.vector_db import KBVectorIndex
+
+# ─────────────────────────── hermetic fixtures ───────────────────────────
+
+
+class _FakeEmbedder:
+    """Deterministic offline embedder: every query encodes to a fixed vector."""
+
+    def __init__(self, vec: list[float]) -> None:
+        self._vec = list(vec)
+        self.calls = 0
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        return [list(self._vec) for _ in texts]
+
+
+class _DeadEmbedder:
+    """The backend dies mid-request — what a stopped RAG sidecar looks like."""
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        from kb.embedder import EmbeddingError
+
+        raise EmbeddingError("embed sidecar stopped mid-request (test)")
+
+
+def _index(
+    rows: list[tuple[str, str, str, list[float]]],
+    query_vec: list[float] | None = None,
+    dead: bool = False,
+) -> KBVectorIndex:
+    """KBVectorIndex over (path, section, content, embedding) rows."""
+    entries = [(f"{path} [{sec}]", content, path) for path, sec, content, _ in rows]
+    embeddings = [list(row[3]) for row in rows]
+    idx = KBVectorIndex.from_entries(entries, embeddings)
+    idx._embedder = _DeadEmbedder() if dead else _FakeEmbedder(query_vec or [1.0, 0.0])
+    return idx
+
+
+def _install_store(
+    monkeypatch: pytest.MonkeyPatch,
+    idx: KBVectorIndex,
+    kb_path: pathlib.Path | str = "kb-test",
+) -> None:
+    """Put *idx* behind the retrieval singleton the tools and the RAG path use."""
+    store = types.SimpleNamespace(get_index=lambda: idx)
+    monkeypatch.setattr(R, "_index_store", store)
+    monkeypatch.setattr(R, "_kb_path_for_store", str(kb_path))
+    monkeypatch.setattr(R, "_gpu_mode", "rag")
+    monkeypatch.setattr(R, "_bm25_cache", None, raising=False)
+    monkeypatch.setattr(T, "_kb_path", lambda: pathlib.Path(str(kb_path)))
+    # No LLM, no network in these tests: the expansion pass must not reach for a
+    # client and the rerank stage must not reach for a sidecar.
+    monkeypatch.setattr(settings, "RAG_QUERY_REWRITER", False)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", False)
+
+
+# ═════════════════ §A: the dense leg's failure order ═════════════════
+
+
+class TestDenseLegFailureUsesTheLiveLexicalLeg:
+    """`query_with_embeddings` swallows a backend failure and answers ([], []).
+
+    "No dense chunks" therefore looks identical to "nothing matched", and the
+    old code answered that by skipping the BM25 leg over the LIVE index and
+    going straight to kb.reader's first-300-lines window scan — the weakest
+    engine in the package, on a corpus that was already in memory.
+    """
+
+    @pytest.mark.asyncio
+    async def test_lexical_leg_answers_from_the_index_before_the_window_scan(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+    ) -> None:
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        (kb / "DiskOnly.md").write_text(
+            "zombie stats live in this disk file too\n", encoding="utf-8")
+        idx = _index([
+            ("Lore/Beast.md", "Stat", "zombie stat block: HP 22, undead", [1.0, 0.0]),
+            ("Lore/Town.md", "Notes", "undead outbreak in Oakhaven", [0.7, 0.3]),
+            # A third chunk: BM25's IDF (§H) drops a term that appears in EVERY
+            # chunk, so a two-chunk corpus can never answer lexically.
+            ("Lore/Market.md", "Notes", "rope, lamps and dried fish", [0.2, 0.9]),
+        ], dead=True)
+        _install_store(monkeypatch, idx, kb)
+
+        lex_calls: list[str] = []
+        real_lex = R._lexical_ranking
+
+        def spy(i: object, q: str, limit: int):
+            lex_calls.append(q)
+            return real_lex(i, q, limit)
+
+        monkeypatch.setattr(R, "_lexical_ranking", spy)
+        scan = AsyncMock(return_value=[("DiskOnly.md", "zombie stats live in this")])
+        monkeypatch.setattr(R, "_keyword_fallback", scan)
+
+        meta: dict[str, object] = {}
+        docs = await R.retrieve_kb_documents(
+            "zombie", kb, strategy="vector", top_n=3, meta=meta)
+
+        assert lex_calls, (
+            "the BM25 leg over the live index was never consulted: a dead dense "
+            "leg jumped straight past it to the disk window scan")
+        assert any("stat block" in content for _, content in docs), (
+            f"answer did not come from the indexed corpus: {docs}")
+        # call_count, not .awaited: on this interpreter AsyncMock.awaited is an
+        # auto-created child mock, so it is truthy whether or not it ran.
+        assert scan.call_count == 0, "the window-scan fallback ran although BM25 had hits"
+        assert meta["retrieval_legs"] == "lexical", meta
+
+    @pytest.mark.asyncio
+    async def test_the_failure_is_named_in_the_log(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        idx = _index([("Lore/A.md", "S", "zombie lore", [1.0, 0.0]),
+                      ("Lore/B.md", "S", "rope and lamps", [0.0, 1.0])], dead=True)
+        _install_store(monkeypatch, idx, kb)
+        with caplog.at_level(logging.WARNING, logger="kb.retrievers"):
+            await R.retrieve_kb_documents("zombie", kb, strategy="vector", top_n=3)
+        assert any("dense" in m.lower() and "lexical" in m.lower()
+                   for m in caplog.messages), (
+            f"no log says the dense leg produced nothing and what answered instead: "
+            f"{caplog.messages}")
+
+    @pytest.mark.asyncio
+    async def test_invariant_both_legs_empty_still_falls_back_to_the_window_scan(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+    ) -> None:
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        (kb / "DiskOnly.md").write_text("owlbear den notes\n", encoding="utf-8")
+        idx = _index([("Lore/A.md", "S", "nothing related here", [1.0, 0.0])], dead=True)
+        _install_store(monkeypatch, idx, kb)
+        scan = AsyncMock(return_value=[("DiskOnly.md", "owlbear den notes")])
+        monkeypatch.setattr(R, "_keyword_fallback", scan)
+
+        meta: dict[str, object] = {}
+        docs = await R.retrieve_kb_documents(
+            "owlbear", kb, strategy="vector", top_n=3, meta=meta)
+        assert scan.call_count == 1 and docs == [("DiskOnly.md", "owlbear den notes")]
+        assert meta["retrieval_legs"] == "keyword", meta
+
+

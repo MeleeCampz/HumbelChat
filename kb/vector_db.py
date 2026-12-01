@@ -11,10 +11,13 @@ Uses ``kb.embedder.Embedder`` powered by the configured INFER_URL
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import pathlib
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Sequence
+
+logger = logging.getLogger(__name__)
 
 
 # ──────────────────────────── Chunking provider ──────────────────────
@@ -421,7 +424,15 @@ class KBVectorIndex:
 
         try:
             q_emb = (await self._embedder.encode([_wrap_query_instruct(text)]))[0]
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — callers degrade to the lexical leg
+            # P7 §A: answering ([], []) here is indistinguishable, one layer up,
+            # from "nothing in the corpus matches" — and the old caller read it as
+            # permission to skip BM25 and scan the first 300 lines of the files.
+            # The degradation is fine; not saying which leg failed is not.
+            logger.warning(
+                "Dense query failed (%s: %s) — no chunks ranked for %r",
+                type(exc).__name__, exc, text[:80],
+            )
             return [], []
 
         # P2 #17: numpy matmul ranking (falls back to pure Python internally).
