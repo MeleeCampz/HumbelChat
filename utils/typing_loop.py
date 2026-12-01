@@ -5,9 +5,15 @@ from typing import Any
 
 import discord
 
+# Discord's own "is typing…" indicator EXPIRES 10 s after a send_typing POST,
+# which is why discord.py's context-manager form re-sends every 5 s. Sending at
+# exactly 10 s lands on the expiry plus HTTP round-trip latency: the indicator
+# dropped out between sends instead of holding steady for the whole wait.
+_TYPING_INTERVAL_S: float = 8.0
+
 
 async def typing_loop_task(channel: Any, duration_sec: float | None = 30) -> None:
-    """Send typing indicators every ~10 s.
+    """Send typing indicators every ``_TYPING_INTERVAL_S`` seconds.
 
     Used while a deferred interaction is waiting on the AI backend.
 
@@ -30,7 +36,13 @@ async def typing_loop_task(channel: Any, duration_sec: float | None = 30) -> Non
     while end_at is None or loop.time() < end_at:
         try:
             await channel.typing()
-        except (TypeError, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            # A cancelled task must END cancelled. Swallowing it here made
+            # `task.cancel(); await task` look like a clean finish, and left the
+            # only way to stop this loop being a fake CancelledError raised by a
+            # test double.
+            raise
+        except TypeError:
             # Event loop already closed (shutting down) — stop immediately
             break
         except discord.Forbidden:
@@ -43,4 +55,4 @@ async def typing_loop_task(channel: Any, duration_sec: float | None = 30) -> Non
             break
         except Exception:
             pass  # transient transport hiccup — retry at the next interval
-        await asyncio.sleep(10)
+        await asyncio.sleep(_TYPING_INTERVAL_S)
