@@ -294,3 +294,91 @@ class TestCommandSyncLock:
 #  §D  CommandNotFound is the one failure whose cause is known
 # ════════════════════════════════════════════════════════════════════════
 
+class TestCommandNotFound:
+
+    @pytest.mark.asyncio
+    async def test_a_stale_command_name_is_named(self):
+        """Tree._call raises CommandNotFound → Tree._dispatch_error calls
+        tree.on_error, i.e. this handler. The shipped answer is the generic
+        '⚠️ That command failed. Please try again.' for the one case where the
+        real cause (a registration the code no longer defines) is known."""
+        import main
+        ix = _ix()
+        await main.on_app_command_error(ix, app_commands.CommandNotFound("roll_items_old", []))
+        ix.followup.send.assert_awaited_once()
+        text = ix.followup.send.call_args.args[0]
+        assert "roll_items_old" in text, text
+        assert "sync" in text.lower(), f"the answer must point at the fix: {text!r}"
+
+    @pytest.mark.asyncio
+    async def test_the_installed_tree_routes_it_here(self):
+        """Not a hypothesis about our handler: driven through discord.py's own
+        dispatch-error path with the real tree object."""
+        import main
+        ix = _ix()
+        ix.command = None
+        await main.bot.tree._dispatch_error(ix, app_commands.CommandNotFound("ghost_cmd", []))
+        ix.followup.send.assert_awaited_once()
+        assert "ghost_cmd" in ix.followup.send.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_the_generic_failure_answer_is_unchanged_for_real_failures(self):
+        """This is a wording fix for CommandNotFound only — a command that ran
+        and threw must keep the existing, non-revealing answer."""
+        import main
+        ix = _ix()
+        err = app_commands.CommandInvokeError(SimpleNamespace(name="explode"),
+                                              ValueError("boom"))
+        await main.on_app_command_error(ix, err)
+        text = ix.followup.send.call_args.args[0]
+        assert "ValueError" not in text and "boom" not in text
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §E  shutdown must be observable, not just a request to stop
+# ════════════════════════════════════════════════════════════════════════
+
+class TestErrorPostEscapesUserText:
+
+    @pytest.mark.asyncio
+    async def test_a_display_name_mention_is_not_relived(self):
+        """The fallback names the invoking user because a bare 'That command
+        failed' in a shared channel says nothing. Display names are user text:
+        a name of '<@123456789> Humbel' was relayed verbatim into the public post."""
+        import main
+        ix = _ix()
+        ix.user.display_name = "<@123456789> Humbel"
+        ix.channel_id = 869602082552954973
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(
+                SimpleNamespace(status=401, reason="Unauthorized"),
+                {"code": 50027, "message": "Invalid Webhook Token"}))
+        err = app_commands.CommandInvokeError(SimpleNamespace(name="explode"), ValueError("boom"))
+        await main.on_app_command_error(ix, err)
+        ix.channel.send.assert_awaited_once()
+        text = ix.channel.send.call_args.args[0]
+        assert "<@123456789>" not in text, text
+        assert "Humbel" in text
+
+    @pytest.mark.asyncio
+    async def test_the_public_post_still_names_the_command(self):
+        import main
+        ix = _ix()
+        ix.command = SimpleNamespace(name="end_session")
+        ix.channel_id = 55
+        ix.followup.send = AsyncMock(
+            side_effect=discord.HTTPException(
+                SimpleNamespace(status=401, reason="Unauthorized"),
+                {"code": 50027, "message": "Invalid Webhook Token"}))
+        err = app_commands.CommandInvokeError(SimpleNamespace(name="end_session"),
+                                              ValueError("boom"))
+        await main.on_app_command_error(ix, err)
+        text = ix.channel.send.call_args.args[0]
+        assert "/end_session" in text
+        assert "ValueError" not in text and "boom" not in text
+
+
+# ════════════════════════════════════════════════════════════════════════
+#  §I  a log-level typo
+# ════════════════════════════════════════════════════════════════════════
+

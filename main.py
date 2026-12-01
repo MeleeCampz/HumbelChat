@@ -1079,11 +1079,16 @@ async def _post_error_to_channel(interaction: discord.Interaction, user_msg: str
     cmd = getattr(interaction, "command", None)
     name = getattr(cmd, "name", None)
     if isinstance(name, str) and name:
-        text += f" (`/{name}`)"
+        # cd.echo, not the raw value: this is an ordinary public channel post, so
+        # anything interpolated into it travels with no ephemeral protection.
+        text += f" (`/{channel_delivery.echo(name, 60)}`)"
     user = getattr(interaction, "user", None)
     display = getattr(user, "display_name", None)
     if isinstance(display, str) and display:
-        text += f" — for {display}"
+        # A display name is USER text. It used to be interpolated verbatim, so a
+        # name of '<@123456789> Humbel' made this last-resort post ping that
+        # account in the open channel (P10 §H).
+        text += f" — for {channel_delivery.echo(display)}"
 
     # Same delivery path as /end_session's recap: cached channel object, then the
     # REST fallback, forum parents named rather than crashed on, and never raises
@@ -1123,6 +1128,23 @@ async def on_app_command_error(
     original = getattr(error, "original", None) or error
     if isinstance(error, app_commands.CommandSignatureMismatch):
         user_msg = "⚠️ The bot ran into an internal error on that command. Please try again — and let the owner know if it keeps happening."
+    elif isinstance(error, app_commands.CommandNotFound):
+        # The one failure here whose cause is actually known (P10 §D). Discord can
+        # still offer a slash command this code no longer defines — a command that
+        # was renamed or removed, a menu left over from another build — and the
+        # installed path (Tree._call raises CommandNotFound at tree.py:1174/1189/1219,
+        # Tree._dispatch_error calls tree.on_error) delivered it with the generic
+        # "That command failed. Please try again.", which sends the user to retry a
+        # thing that can never work. `name`/`parents` come from Discord's payload,
+        # so they go through echo().
+        wanted = getattr(error, "name", None) or "?"
+        parents = [p for p in (getattr(error, "parents", None) or []) if isinstance(p, str)]
+        path = " ".join(parents + [wanted])
+        user_msg = (
+            f"⚠️ `/{channel_delivery.echo(path, 80)}` is not a command this bot has "
+            "any more — its entry in the menu is stale. An owner can run /sync to "
+            "rebuild the menu."
+        )
     elif isinstance(error, app_commands.CheckFailure):
         user_msg = "⚠️ You don't have permission to use this command."
     elif isinstance(error, app_commands.CommandInvokeError):
