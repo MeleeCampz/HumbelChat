@@ -35,19 +35,78 @@ class Character:
 
     @staticmethod
     def from_dict(key: str, data: dict[str, Any]) -> Character:
-        display = data.get("display", data.get("name", key.title()))
-        model = data.get("model", "") 
+        # A display name is a slash-command CHOICE name and the key of the
+        # case-insensitive lookup: an empty one was refused by Discord, and a
+        # numeric one reached the choice list as an int.
+        display = str(data.get("display") or data.get("name") or "").strip()
+        if not display:
+            log.warning(
+                "characters.json entry %r has no usable \"display\" name; "
+                "using %r instead.", key, key.title())
+            display = key.title()
+        model = data.get("model", "")
         return Character(
             key=key,
             display=display,
-            model=model,
+            model=model if isinstance(model, str) else str(model),
             system_prompt=data.get("system_prompt"),
-            max_tokens=data.get("max_tokens"),
-            temperature=data.get("temperature"),
+            max_tokens=_int_field(key, "max_tokens", data.get("max_tokens")),
+            temperature=_float_field(key, "temperature", data.get("temperature")),
         )
 
     def __repr__(self) -> str:
         return f"Character({self.display!r} → {self.model!r})"
+
+
+def _int_field(key: str, field: str, raw: Any) -> int | None:
+    """Read an integer persona field, or None with a warning.
+
+    characters.json is hand-edited. A quoted number (``"max_tokens": "800"``) or
+    a zero used to be passed straight into the completion request, where the API
+    refused EVERY request made with that character.
+    """
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        log.warning(
+            "characters.json entry %r has a non-numeric %s=%r; the field is "
+            "left unset (the backend default applies).", key, field, raw)
+        return None
+    if value < 1:
+        log.warning(
+            "characters.json entry %r has %s=%r, which must be >= 1; the field "
+            "is left unset.", key, field, raw)
+        return None
+    if isinstance(raw, str):
+        log.warning(
+            "characters.json entry %r has %s=%r written as a STRING; read as "
+            "%d. Remove the quotes.", key, field, raw, value)
+    return value
+
+
+def _float_field(key: str, field: str, raw: Any) -> float | None:
+    """Read a float persona field inside the range the API accepts, else None."""
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning(
+            "characters.json entry %r has a non-numeric %s=%r; the field is "
+            "left unset (the backend default applies).", key, field, raw)
+        return None
+    if not 0.0 <= value <= 2.0:
+        log.warning(
+            "characters.json entry %r has %s=%r outside the 0.0-2.0 range the "
+            "API accepts; the field is left unset.", key, field, raw)
+        return None
+    if isinstance(raw, str):
+        log.warning(
+            "characters.json entry %r has %s=%r written as a STRING; read as "
+            "%s. Remove the quotes.", key, field, raw, value)
+    return value
 
 
 # Global state (populated on import and via load_characters).
@@ -117,19 +176,23 @@ def load_characters(path: pathlib.Path) -> None:
     global _CHARACTERS, _DEFAULT_KEY, _CHAR_DISPLAY_MAP
 
     _DEFAULT_KEY, _CHARACTERS = _load_char_json(path)
+    # Keyed by the LOWERCASE display name: get_character() resolves a name
+    # case-insensitively, so an exact-match duplicate check left "Marvin" and
+    # "marvin" both in the map and let `/character set marvin` pick whichever
+    # came first in dict order — the arbitrary pick audit L9 warned about,
+    # still reachable by case.
     _CHAR_DISPLAY_MAP = {}
     for c in _CHARACTERS:
-        prev = _CHAR_DISPLAY_MAP.get(c.display)
+        name_key = c.display.lower()
+        prev = _CHAR_DISPLAY_MAP.get(name_key)
         if prev is not None:
-            # Silent last-wins made /character set <display> pick an arbitrary
-            # character when two shared a display name (audit L9) — warn.
             log.warning(
                 "Duplicate character display name %r: key %r overrides %r; "
                 "`/character set %s` will always select %r. Give each "
                 "character a unique display name.",
                 c.display, c.key, prev.key, c.display, c.key,
             )
-        _CHAR_DISPLAY_MAP[c.display] = c
+        _CHAR_DISPLAY_MAP[name_key] = c
 
 
 def all_characters() -> list[Character]:
@@ -155,18 +218,12 @@ def get_character(key_or_display: str | None) -> Character | None:
     if key_or_display is None:
         return None
 
-    # Direct key match first
+    # Direct key match first — a key always beats a display that spells it.
     for c in _CHARACTERS:
         if c.key == key_or_display:
             return c
-            
-    # Display match (case-insensitive)
-    target = key_or_display.lower()
-    for name, char in _CHAR_DISPLAY_MAP.items():
-        if name.lower() == target:
-            return char
-            
-    return None
+
+    return _CHAR_DISPLAY_MAP.get(key_or_display.strip().lower())
 
 
 def default_character() -> Character:
