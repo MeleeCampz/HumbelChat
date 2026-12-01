@@ -327,3 +327,119 @@ class TestChunkBudgetHasOneSource:
         assert docs["f.md"] == "a\n\nb"
 
 
+# ═════════════════ §E: one tool-result budget ═════════════════
+
+
+_SHEET_ROWS = [
+    ("HumbleWood/Characters/Player Characters.md", f"Section {i}",
+     f"ANCHOR-{i}: " + ("a distinctive visual anchor line " * 40), [1.0 - i * 0.001, 0.0])
+    for i in range(12)
+]
+
+
+class TestToolResultBudgetIsOneNumber:
+    """The tool layer produced up to 40 000 chars; the agent loop sliced every
+    tool result at a hard-coded 4000. Measured on the pre-fix code: a whole-file
+    read returned 30 370 chars / 12 sections and the model saw 4000 chars / 2
+    sections, cut mid-sentence, while the turn log recorded result_chars=30370.
+    """
+
+    @pytest.fixture
+    def sheet_kb(self, tmp_path: pathlib.Path) -> pathlib.Path:
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        (kb / "Player Characters.md").write_text("# sheet\n", encoding="utf-8")
+        return kb
+
+    @pytest.mark.asyncio
+    async def test_a_tool_result_never_exceeds_the_cap_the_loop_delivers(
+        self, monkeypatch: pytest.MonkeyPatch, sheet_kb: pathlib.Path,
+    ) -> None:
+        idx = _index(_SHEET_ROWS)
+        _install_store(monkeypatch, idx, sheet_kb)
+        out = await T.execute_tool("read_section", {"file": "Player Characters"})
+        assert len(out) <= T.TOOL_RESULT_CAP, (
+            f"read_section returned {len(out)} chars, the loop slices at "
+            f"{T.TOOL_RESULT_CAP} — the model silently gets a prefix")
+
+    @pytest.mark.asyncio
+    async def test_a_truncated_whole_file_read_names_what_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch, sheet_kb: pathlib.Path,
+    ) -> None:
+        idx = _index(_SHEET_ROWS)
+        _install_store(monkeypatch, idx, sheet_kb)
+        out = await T.execute_tool("read_section", {"file": "Player Characters"})
+        shown = out.count("### ")
+        assert 0 < shown < 12, out[:200]
+        assert "not shown" in out and "section" in out, (
+            "the model is not told that sections exist beyond the cut, so it "
+            f"answers as if the sheet were that short: …{out[-200:]}")
+        # A follow-up call for a named section must be possible: the note names
+        # at least one real section path fragment.
+        assert any(f"Section {i}" in out for i in range(shown, 12))
+
+    @pytest.mark.asyncio
+    async def test_sections_that_fit_are_still_delivered_whole(
+        self, monkeypatch: pytest.MonkeyPatch, sheet_kb: pathlib.Path,
+    ) -> None:
+        """Invariant (#42): a whole-file read stays 'every section in one shot'."""
+        idx = _index([
+            ("HumbleWood/Sheet.md", f"S{i}", f"short anchor {i}", [1.0 - i * 0.01, 0.0])
+            for i in range(4)])
+        _install_store(monkeypatch, idx, sheet_kb)
+        (sheet_kb / "Sheet.md").write_text("# s\n", encoding="utf-8")
+        out = await T.execute_tool("read_section", {"file": "Sheet"})
+        assert out.count("### ") == 4 and "not shown" not in out
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_uses_the_tool_layer_cap_not_a_literal(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import bot_core.agent_loop as AL
+
+        # The loop reads the tool layer's constant (imported name), so that is
+        # the patch target — and the two must hold ONE number (asserted below).
+        monkeypatch.setattr(AL, "TOOL_RESULT_CAP", 1200)
+        monkeypatch.setattr(
+            AL, "execute_tool",
+            AsyncMock(return_value="x" * 9000))
+        turns = ['{"tool": "read_section", "args": {"file": "X"}}', "answer"]
+
+        seen: list[dict] = []
+
+        async def complete_capture(messages: list[dict], model: str = "",
+                                   **kw: object) -> str:
+            seen[:] = list(messages)
+            return turns.pop(0) if turns else "answer"
+
+        _answer, meta = await AL.run_agent_loop(
+            complete=complete_capture, model="m", system_prompt="s",
+            user_message="read X", max_iterations=2, max_tool_calls=1,
+            budget_seconds=20)
+        tool_msgs = [m for m in seen if m.get("role") == "tool"]
+        assert tool_msgs, seen
+        assert len(tool_msgs[0]["content"]) == 1200, (
+            f"the loop delivered {len(tool_msgs[0]['content'])} chars of a "
+            f"{T.TOOL_RESULT_CAP}-char budget")
+        assert meta.tool_calls_detail[0]["result_chars"] == len(tool_msgs[0]["content"]), (
+            "the turn log records a different size than the model received")
+        assert meta.tool_calls_detail[0].get("result_chars_from_tool") == 9000, (
+            "a tool that overshot its own cap is silently sliced instead of named")
+        assert tool_msgs[0]["content"] in meta.gathered_context, (
+            "the fallback transcript carries a different tool text than the model saw")
+
+    def test_agent_loop_and_tools_share_one_number(self) -> None:
+        import bot_core.agent_loop as AL
+
+        assert AL.TOOL_RESULT_CAP == T.TOOL_RESULT_CAP, (
+            f"agent_loop slices at {AL.TOOL_RESULT_CAP} while kb.tools caps "
+            f"results at {T.TOOL_RESULT_CAP}")
+
+    def test_agent_loop_has_no_second_tool_result_number(self) -> None:
+        src = pathlib.Path("bot_core/agent_loop.py").read_text(encoding="utf-8")
+        assert "result[:4000]" not in src, (
+            "agent_loop still slices tool results at a magic 4000 instead of the "
+            "kb.tools cap it shares with the tool layer")
+        assert "TOOL_RESULT_CAP" in src
+
+

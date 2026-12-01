@@ -445,7 +445,7 @@ async def test_search_kb_never_emits_truncated_json(fake_store, monkeypatch):
 
     monkeypatch.setattr(R, "_lexical_ranking", _no_lex)
     monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
-    monkeypatch.setattr(tools, "_TOOL_RESULT_CAP", 400)
+    monkeypatch.setattr(tools, "TOOL_RESULT_CAP", 400)
     out = await tools.execute_tool(
         "search_kb", {"query": "plate armor AC", "scope": "rules"})
     assert "hit(s):" in out and "[truncated]" not in out
@@ -723,7 +723,9 @@ async def test_read_section_ambiguous_bare_name_keeps_legacy_cap(
 @pytest.mark.asyncio
 async def test_read_section_full_file_cap_truncates_with_hint(
         fake_store, tmp_path, monkeypatch):
-    """Worst-case files (950 KB rulebooks) must never go through whole."""
+    """Worst-case files (950 KB rulebooks) must never go through whole — and the
+    cut must say so in one number: the whole-file path is bounded by the SAME
+    TOOL_RESULT_CAP the agent loop delivers (P7 §E), not a private 40 000."""
     async def _ensure(kb_path):
         return _FakeStore(_FakeIdx(_party_index()))
 
@@ -732,10 +734,10 @@ async def test_read_section_full_file_cap_truncates_with_hint(
     monkeypatch.setattr(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
-    monkeypatch.setattr(tools, "_READ_FILE_CAP", 200)
+    monkeypatch.setattr(tools, "TOOL_RESULT_CAP", 200)
     out = await tools.execute_tool("read_section", {"file": "Player Characters"})
-    assert len(out) <= 200 + 120  # cap + the truncation hint itself
-    assert "[truncated" in out and "section' fragment" in out
+    assert len(out) <= 200, len(out)
+    assert "not shown" in out and "read_section(file=" in out, out
 
 
 @pytest.mark.asyncio

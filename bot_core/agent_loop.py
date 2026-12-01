@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Protocol
 
 from kb.tools import (
+    TOOL_RESULT_CAP,
     ToolCallParseError,
     execute_tool,
     parse_tool_call,
@@ -440,20 +441,31 @@ async def run_agent_loop(
             for (cname, cargs), result in zip(batch, results):
                 seen.add((cname, json.dumps(cargs, sort_keys=True,
                                            ensure_ascii=False)))
-                meta.tool_calls.append(cname)
-                meta.tool_calls_detail.append({
+                # One number for one budget (P7 §E): the tool layer guarantees
+                # TOOL_RESULT_CAP, so this slice is a belt, not a second cap.
+                # The turn log records the length the MODEL received — the old
+                # pair (30 370 recorded / 4 000 delivered) made a truncated read
+                # look complete in every log written afterwards.
+                content = result[:TOOL_RESULT_CAP]
+                detail: dict[str, Any] = {
                     "tool": cname,
                     "args": cargs,
-                    "result_chars": len(result),
+                    "result_chars": len(content),
                     "tool_error": result.startswith("Tool error:"),
-                })
+                }
+                if len(result) != len(content):
+                    # A tool that overshot its own cap: name it instead of
+                    # hiding the difference in a silent slice.
+                    detail["result_chars_from_tool"] = len(result)
+                meta.tool_calls.append(cname)
+                meta.tool_calls_detail.append(detail)
                 _note_gathered(
                     f"[{cname} {json.dumps(cargs, ensure_ascii=False)}]",
-                    result)
+                    content)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": f"call_{len(meta.tool_calls)}",
-                    "content": result[:4000],
+                    "content": content,
                 })
             if skipped > 0:
                 messages.append({

@@ -103,7 +103,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 _SCOPE_VALUES = ("rules", "lore", "all")
 _RULES_MARKER = "DnDRules"          # path segment marking rulebook content
 _SNIPPET_CHARS = 300                # per-hit snippet size (§3.2)
-_TOOL_RESULT_CAP = 4000             # hard cap on one tool result (prompt budget)
+# Hard cap on one tool result (prompt budget). PUBLIC on purpose (P7 §E):
+# bot_core.agent_loop slices every tool message by this SAME number — the two
+# layers used to carry 40 000 (here, whole-file reads) and a hard-coded 4000
+# (there), so the tool layer built a 30 370-char answer the loop cut to 4000
+# mid-sentence, and the model was never told the rest existed.
+TOOL_RESULT_CAP = 4000
+_SECTION_NOTE_RESERVE = 400         # room kept for the "not shown" note
+_MIN_PARTIAL_SECTION = 400          # a section head shorter than this is not worth splitting
 
 
 class ToolCallParseError(ValueError):
@@ -298,9 +305,9 @@ async def execute_tool(name: str, args: dict[str, Any]) -> str:
 
 
 def _cap(text: str) -> str:
-    if len(text) <= _TOOL_RESULT_CAP:
+    if len(text) <= TOOL_RESULT_CAP:
         return text
-    return text[:_TOOL_RESULT_CAP] + "\n…[truncated]"
+    return text[:TOOL_RESULT_CAP] + "\n…[truncated]"
 
 
 def _corpus_size(idx: object) -> int:
@@ -414,7 +421,7 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
     def _render(hit_list: list[dict[str, Any]]) -> str:
         return f"{len(hit_list)} hit(s):\n" + json.dumps(hit_list, ensure_ascii=False)
 
-    while hits and len(_render(hits)) > _TOOL_RESULT_CAP:
+    while hits and len(_render(hits)) > TOOL_RESULT_CAP:
         hits.pop()
     if not hits:
         return (f"No usable hits for {query!r} — results exceeded the tool "
@@ -427,7 +434,8 @@ def _kb_path() -> pathlib.Path:
     return pathlib.Path(KB_PATH)
 
 
-_READ_FILE_CAP = 40000  # full-file reads (see _tool_read_section)
+# (P7 §E) There is no second, larger cap for whole-file reads any more: the one
+# number the agent loop delivers is TOOL_RESULT_CAP.
 
 
 def _stem(name: str) -> str:
@@ -604,8 +612,10 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
     name is unique on disk — EVERY section of it in one shot (#42,
     2026-10-28: the old 3-chunk cap returned only the first sections of a
     multi-section sheet, so group-scene rewrites never saw all anchors).
-    Bounded by _READ_FILE_CAP (the backend context absorbs it; worst-case
-    rulebook files are ~950 KB and must NOT go through whole).
+
+    A whole-file read is bounded by ``TOOL_RESULT_CAP`` — the same number the
+    agent loop delivers (P7 §E). Sections that fit ship whole; what does not fit
+    is NAMED, not silently dropped, so the next call can ask for it.
     """
     from kb.retrievers import _ensure_index_store
 
@@ -633,13 +643,7 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
                       for n, _c in matches}
     if (matches and len(distinct_parts) == 1
             and _single_file_on_disk(next(iter(distinct_parts)))):
-        body = "\n\n".join(f"### {n}\n{c}" for n, c in matches)
-        if len(body) > _READ_FILE_CAP:
-            body = (body[:_READ_FILE_CAP]
-                    + f"\n…[truncated at {_READ_FILE_CAP} chars — this file "
-                      "has more sections; re-read with a 'section' fragment "
-                      "for the rest]")
-        return body
+        return _whole_file_read(file, matches)
 
     # Every session folder's notes is indexed under the SAME bare name
     # ('notes.md'), so a bare-name hit set is ambiguous across sessions —
@@ -663,6 +667,61 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
     for name, content in matches[:3]:
         parts.append(f"### {name}\n{content}")
     return _cap("\n\n".join(parts))
+
+
+def _section_label(name: str) -> str:
+    """The section path of an index chunk name ``"<file> [<section>]"``."""
+    file_part = name.split(" [", 1)[0]
+    return (name[len(file_part):].strip(" []") or "Full Document")[:60]
+
+
+def _whole_file_read(file: str, matches: list[tuple[str, str]]) -> str:
+    """Every section of one file that fits ``TOOL_RESULT_CAP``, plus an honest note.
+
+    P7 §E. The old path assembled up to 40 000 chars here and bot_core.agent_loop
+    sliced every tool message at a hard-coded 4000: on the real party sheet the
+    tool produced 30 370 chars / 12 sections, the model received 4 000 chars /
+    2 sections cut mid-sentence, and the turn log recorded result_chars=30370 —
+    so the log said the model had the whole sheet. Filling section-by-section
+    keeps the result inside the budget that is actually delivered, and a section
+    that does not fit is NAMED (with a re-read recipe) instead of vanishing.
+    """
+    room = TOOL_RESULT_CAP - min(_SECTION_NOTE_RESERVE,
+                                max(120, TOOL_RESULT_CAP // 4))
+    parts: list[str] = []
+    omitted: list[str] = []
+    for name, content in matches:
+        block = f"### {name}\n{content}"
+        if len(block) <= room:
+            parts.append(block)
+            room -= len(block)
+            continue
+        if room >= _MIN_PARTIAL_SECTION:
+            # A head worth reading ships, marked as incomplete; the section is
+            # still named below so the follow-up call is possible.
+            parts.append(block[:room] + "\n…[section continues — the cap was reached]")
+            room = 0
+        omitted.append(_section_label(name))
+
+    body = "\n\n".join(parts)
+    if omitted:
+        note = (
+            f"\n\n…[{len(omitted)} of {len(matches)} section(s) not shown — "
+            f"{file!r} exceeds the {TOOL_RESULT_CAP}-char tool-result limit. "
+            f"Not shown: {', '.join(omitted[:4])}"
+            + (f" (+{len(omitted) - 4} more)" if len(omitted) > 4 else "")
+            + f". Ask for one: read_section(file={file!r}, section={omitted[0]!r})."
+        )
+        if len(body) + len(note) > TOOL_RESULT_CAP:
+            # The CAP is the guarantee; the names are the bonus. Shorten the
+            # note rather than overshoot the budget the loop delivers.
+            note = (f"\n\n…[{len(omitted)} of {len(matches)} section(s) not shown — "
+                    f"{file!r} exceeds the {TOOL_RESULT_CAP}-char limit; re-read with "
+                    f"read_section(file={file!r}, section=…)")
+        if len(body) + len(note) > TOOL_RESULT_CAP:
+            note = note[:max(0, TOOL_RESULT_CAP - len(body))]
+        body += note
+    return body
 
 
 def _session_folder_text(folder_name: str) -> str | None:
