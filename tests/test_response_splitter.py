@@ -121,6 +121,25 @@ class TestChunkBudget:
         chunks = _split_long_message(text, head, limit=500)
         assert all(len(c) <= 500 and c.startswith(head) for c in chunks), [len(c) for c in chunks]
 
+    def test_a_reply_that_fits_one_chunk_comes_back_bare(self):
+        """For a single chunk the header is RESERVED, not written.
+
+        Pinned on purpose — it is the rule every caller has to know. ``/ocr`` ran
+        into it as a visible gap: a scan of 1901–1971 characters lost its header
+        while both shorter and longer scans kept theirs, so that command now
+        prepends its own header. The room is genuinely held back: one character
+        more and the reply splits, and every chunk then carries the header.
+        """
+        head = "--- Character ---"
+        text = "x" * (DISCORD_SAFE_CHUNK - len(head) - 1)
+        chunks = _split_long_message(text, head)
+        assert len(chunks) == 1
+        assert chunks[0] == text, "a just-fits reply should not be split"
+
+        chunks = _split_long_message(text + "y", head)
+        assert len(chunks) > 1, "one character over the reserved budget must split"
+        assert all(c.startswith(head) and len(c) <= DISCORD_SAFE_CHUNK for c in chunks)
+
     def test_nothing_is_dropped_between_chunks(self):
         """The splitter may drop the paragraph separator at a cut, never a
         paragraph (a paragraph longer than the budget is hard-cut by design)."""

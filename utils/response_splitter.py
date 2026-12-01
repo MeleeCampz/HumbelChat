@@ -58,9 +58,15 @@ def _split_long_message(
 ) -> list[str]:
     """Split *text* into chunks that respect Discord's message limit.
 
-    The header is included in every returned chunk and counts against the
-    safe chunk budget. The function prefers paragraph boundaries, then line
-    boundaries, then hard line cuts for extremely long tokens or URLs.
+    When the text has to be split, ``header_text`` is included in every chunk
+    and counts against the chunk budget. A reply that fits in ONE chunk is
+    returned bare — the room for the header is reserved, not charged, so the
+    single chunk of a just-fits reply carries no header. Callers that must show
+    their header either way prepend it themselves (``/ocr`` does); the budget is
+    already held back, so that stays inside the limit.
+
+    The function prefers paragraph boundaries, then line boundaries, then hard
+    line cuts for extremely long tokens or URLs.
 
     Args:
         text: The full reply text.

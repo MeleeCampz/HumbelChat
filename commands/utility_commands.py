@@ -254,6 +254,12 @@ async def handle_ocr_command(
         from utils.response_splitter import _split_long_message
         chunks = _split_long_message(reply, _HEAD)
         for i, chunk in enumerate(chunks, start=1):
+            # A reply that needs no splitting comes back BARE — _split_long_message
+            # reserves room for the header but only writes it when it actually
+            # splits. That left an OCR of 1901–1971 characters, and only that band,
+            # without the header the shorter and longer cases both got.
+            if not chunk.startswith(_HEAD):
+                chunk = f"{_HEAD}\n{chunk}"
             await interaction.followup.send(f"[{i}/{len(chunks)}] {chunk}")
 
 

@@ -337,3 +337,36 @@ class TestOCRChunking:
         joined = "".join(ix._sent)
         for p in paras:
             assert p in joined, "chunking dropped part of the OCR"
+
+    @pytest.mark.asyncio
+    async def test_ocr_header_survives_the_single_chunk_band(self, ix):
+        """A scan that needs no splitting must still show its header.
+
+        _split_long_message reserves room for the header but only writes it when
+        it actually splits, so a reply of 1901–1971 characters — above the
+        command's own short path, below the splitter's single-chunk ceiling —
+        shipped with no header at all, while every shorter and every longer scan
+        had one.
+        """
+        from commands.utility_commands import handle_ocr_command
+        from utils.response_splitter import DISCORD_MSG_LIMIT
+
+        image = MagicMock()
+        image.url = "https://example.com/scan.png"
+        image.filename = "scan.png"
+        image.read = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n")
+
+        reply = "Line 001: " + "x" * 1900        # 1910 chars: the narrow band
+        assert 1900 < len(reply) <= 1971, len(reply)
+
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(message=MagicMock(content=reply))]
+        with patch("commands.utility_commands._make_client") as MockClient:
+            inst = MagicMock()
+            inst.chat.completions.create = AsyncMock(return_value=mock_resp)
+            MockClient.return_value = inst
+            await handle_ocr_command(ix, image=image)
+
+        assert len(ix._sent) == 1, ix._sent
+        assert ix._sent[0].startswith("[1/1] 🔍 Extracted text:"), ix._sent[0][:40]
+        assert len(ix._sent[0]) <= DISCORD_MSG_LIMIT, len(ix._sent[0])
