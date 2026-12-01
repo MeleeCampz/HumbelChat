@@ -216,22 +216,23 @@ async def _keyword_fallback(
 
 
 # ────────────────── Ranked-chunk selection (vector path) ──────────────────
-
-# Keep several semantically-matched chunks per file so a query can include
-# both an overview section and the detail sections it references, while still
-# capping how much any single file may dominate the prompt.
-MAX_CHUNKS_PER_FILE = 5
-# Per-file char cap so one large file cannot consume the whole RAG budget.
-# R9 (review 2026-11): now a SETTING (RAG_MAX_CHARS_PER_FILE) — this stage's
-# per-FILE budget is distinct from the global RAG_MAX_CHARS attach cap and
-# must be scaled deliberately per corpus. The constant is the settings default.
-MAX_CHARS_PER_FILE = 24_000
+#
+# Keep several semantically-matched chunks per file so a query can include both
+# an overview section and the detail sections it references, while capping how
+# much any single file may dominate the prompt. Both caps are SETTINGS
+# (RAG_MAX_CHUNKS_PER_FILE, RAG_MAX_CHARS_PER_FILE) and are read per call.
+#
+# P7 §D: this module used to carry MAX_CHUNKS_PER_FILE = 5 and
+# MAX_CHARS_PER_FILE = 24_000 as module defaults next to those settings — a
+# second copy that every explicit caller disagreed with (the settings default
+# is 3, so a caller that omitted the argument silently got a different budget
+# than the RAG path did). The settings are the only source now.
 
 
 def select_ranked_chunks(
     ranked: list[tuple[str, str, float]],
     top_n: int = 5,
-    max_chunks_per_file: int = MAX_CHUNKS_PER_FILE,
+    max_chunks_per_file: int | None = None,
     max_chars_per_file: int | None = None,
     attach_min_score: float = 0.0,
     dense_scores: dict[str, float] | None = None,
@@ -241,8 +242,9 @@ def select_ranked_chunks(
 ) -> list[tuple[str, str]]:
     """Collapse ranked index chunks into per-file document entries.
 
-    *max_chars_per_file* None → ``config.settings.RAG_MAX_CHARS_PER_FILE``
-    (read per call so runtime overrides and test monkeypatching apply).
+    *max_chars_per_file* None → ``config.settings.RAG_MAX_CHARS_PER_FILE`` and
+    *max_chunks_per_file* None → ``config.settings.RAG_MAX_CHUNKS_PER_FILE``
+    (both read per call so runtime overrides and test monkeypatching apply).
 
     ``ranked`` is ``(display_name, content, similarity)`` sorted by relevance
     descending, where *display_name* is ``"<file> [<section path>]"``.  Each
@@ -277,6 +279,9 @@ def select_ranked_chunks(
     if max_chars_per_file is None:
         from config.settings import RAG_MAX_CHARS_PER_FILE
         max_chars_per_file = RAG_MAX_CHARS_PER_FILE
+    if max_chunks_per_file is None:
+        from config.settings import RAG_MAX_CHUNKS_PER_FILE
+        max_chunks_per_file = RAG_MAX_CHUNKS_PER_FILE
 
     from config.settings import RAG_DEDUP_COSINE_TAU, RAG_DEDUP_ENABLED
     dedup = RAG_DEDUP_ENABLED and bool(embeddings_by_name)

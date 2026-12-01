@@ -287,3 +287,43 @@ class TestRetrievalStrategySource:
         assert any("Unknown retrieval strategy" in m for m in caplog.messages)
 
 
+# ═════════════════ §D: one per-file chunk budget ═════════════════
+
+
+class TestChunkBudgetHasOneSource:
+    def test_module_declares_no_shadow_budgets(self) -> None:
+        for name in ("MAX_CHUNKS_PER_FILE", "MAX_CHARS_PER_FILE"):
+            assert not hasattr(R, name), (
+                f"kb.retrievers still carries {name}: a module-level mirror of "
+                "RAG_MAX_CHUNKS_PER_FILE / RAG_MAX_CHARS_PER_FILE that callers "
+                "silently disagree with")
+
+    def test_default_chunk_cap_follows_the_setting(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(settings, "RAG_MAX_CHUNKS_PER_FILE", 2)
+        ranked = [(f"big.md [Section {i}]", f"chunk{i}" * 10, 0.9 - i * 0.01)
+                  for i in range(8)]
+        docs = dict(R.select_ranked_chunks(ranked, top_n=5))
+        assert docs["big.md"].split("\n\n") == ["chunk0" * 10, "chunk1" * 10], (
+            "the default per-file chunk cap ignored RAG_MAX_CHUNKS_PER_FILE=2 "
+            f"(got {len(docs['big.md'].split(chr(10) * 2))} chunks)")
+
+    def test_default_char_cap_follows_the_setting(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(settings, "RAG_MAX_CHARS_PER_FILE", 150)
+        ranked = [("f.md [A]", "A" * 100, 0.9), ("f.md [B]", "B" * 100, 0.8)]
+        docs = dict(R.select_ranked_chunks(ranked, top_n=3, max_chunks_per_file=5))
+        assert len(docs["f.md"]) <= 150, docs["f.md"]
+
+    def test_explicit_arguments_still_win(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(settings, "RAG_MAX_CHUNKS_PER_FILE", 1)
+        ranked = [("f.md [A]", "a", 0.9), ("f.md [B]", "b", 0.8)]
+        docs = dict(R.select_ranked_chunks(
+            ranked, top_n=3, max_chunks_per_file=2, max_chars_per_file=10_000))
+        assert docs["f.md"] == "a\n\nb"
+
+

@@ -63,11 +63,20 @@ class TestSelectRankedChunks:
 
     def test_per_file_chunk_cap(self):
         ranked = [(f"big.md [Section {i}]", f"chunk{i}" * 10, 0.9 - i * 0.01) for i in range(8)]
-        docs = dict(select_ranked_chunks(ranked, top_n=5))
+        # The cap is the caller's (or RAG_MAX_CHUNKS_PER_FILE) — kb.retrievers no
+        # longer carries a module constant that a caller can silently disagree
+        # with (P7 §D), so the test names the budget it is checking.
+        docs = dict(select_ranked_chunks(ranked, top_n=5, max_chunks_per_file=5))
         body = docs["big.md"]
-        # Only the first MAX_CHUNKS_PER_FILE (5) chunks are kept.
+        # Only the first 5 ranked chunks of the file are kept.
         assert "chunk0" in body and "chunk4" in body
         assert "chunk5" not in body
+
+    def test_default_chunk_cap_is_the_setting_not_a_module_copy(self, monkeypatch):
+        monkeypatch.setattr("config.settings.RAG_MAX_CHUNKS_PER_FILE", 4)
+        ranked = [(f"big.md [Section {i}]", f"chunk{i}" * 10, 0.9 - i * 0.01) for i in range(8)]
+        body = dict(select_ranked_chunks(ranked, top_n=5))["big.md"]
+        assert "chunk3" in body and "chunk4" not in body
 
     def test_per_file_char_cap(self):
         big = "A" * 20_000
