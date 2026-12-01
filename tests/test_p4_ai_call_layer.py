@@ -187,6 +187,133 @@ class Test429IsClassifiedBeforeTheProseRules:
         assert isinstance(errors.classify_ai_error(exc), errors.RateLimitError)
 
 
+class Test429RetryPaysTheBackend_sWait:
+    def test_unit_arms_of_the_single_delay_rule(self):
+        ok = openai.InternalServerError("boom", response=_http_response(500), body=None)
+        # Non-429 keeps the plain exponential backoff.
+        assert ac._retry_wait_before_retry(ok, 0) == 1.5
+        assert ac._retry_wait_before_retry(ok, 1) == 3.0
+        # A 429 defers to Retry-After…
+        assert ac._retry_wait_before_retry(
+            _status_error(429, "slow down", retry_after="8"), 0) == 8.0
+        # …with no header there is nothing to honour, so the plain backoff
+        # stands (the parser's fallback is deliberately not clamped upward).
+        assert ac._retry_wait_before_retry(_status_error(429, "slow down"), 0) == 1.5
+        # …and a wait beyond the bound is DECLINED, not paid.
+        assert ac._retry_wait_before_retry(
+            _status_error(429, "slow down", retry_after="60"), 0) is None
+
+    @pytest.mark.asyncio
+    async def test_long_retry_after_skips_the_doomed_request(self, monkeypatch):
+        """A backend asking for 60 s is answered with its own message NOW.
+        Sleeping 60 s inside the completion call would stall every other
+        channel (the AI slot is process-wide); sleeping 1.5 s would fire the
+        request the backend just asked us not to fire."""
+        exc = _status_error(429, "queue saturated", retry_after="60")
+        client = _stub_client(monkeypatch, exc)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(ac, "asyncio") as mock_asyncio:
+            mock_asyncio.sleep = fake_sleep
+            with pytest.raises(errors.RateLimitError) as ei:
+                await _ask(client)
+        assert ei.value.retry_after == 60
+        assert sleeps == []                                     # no doomed retry
+        assert client.chat.completions.create.await_count == 1  # no second request
+
+    @pytest.mark.asyncio
+    async def test_short_retry_after_is_paid_exactly(self, monkeypatch):
+        exc = _status_error(429, "queue saturated", retry_after="4")
+        client = _stub_client(monkeypatch, exc)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(ac, "asyncio") as mock_asyncio:
+            mock_asyncio.sleep = fake_sleep
+            with pytest.raises(errors.RateLimitError):
+                await _ask(client)
+        # 4 s is below the clamp floor _parse_retry_after enforces, so the
+        # bot waits its floor (5 s) rather than less than the backend asked.
+        assert sleeps == [5.0]
+        assert client.chat.completions.create.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_429_is_never_mistaken_for_a_param_rejection(self):
+        """_create_with_reasoning_fallback used to retry every status < 500
+        without the reasoning param — a 429 included. That burned a request AND
+        hid the rate limit from the layer that knows what a 429 means."""
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(
+            side_effect=_status_error(429, "queue saturated"))
+        with pytest.raises(openai.RateLimitError):
+            await ac._create_with_reasoning_fallback(
+                client, "low", model="m",
+                messages=[{"role": "user", "content": "q"}])
+        assert client.chat.completions.create.await_count == 1
+
+    def test_the_bound_is_documented_and_small(self):
+        """The bound exists so a 429 cannot hold the process-wide AI slot."""
+        assert ac._COMPLETION_RETRY_429_MAX_WAIT_S <= 30
+
+
+# ─────────── 3. one reasoning-param fallback, used by every path ───────────
+
+
+class TestOneReasoningFallbackImplementation:
+    @pytest.mark.asyncio
+    async def test_retry_helper_does_the_param_fallback_itself(self):
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(
+            side_effect=[_status_error(400, "unknown parameter enable_thinking"),
+                         _resp("PONG")])
+        resp = await ac._call_completion_with_retry(
+            client, reasoning_effort="low",
+            model="m", messages=[{"role": "user", "content": "q"}],
+        )
+        assert resp is not None
+        calls = client.chat.completions.create.await_args_list
+        assert len(calls) == 2
+        assert "extra_body" in calls[0].kwargs       # the param was sent…
+        assert "extra_body" not in calls[1].kwargs   # …and dropped on the retry
+
+    @pytest.mark.asyncio
+    async def test_ask_ai_does_not_retry_an_auth_rejection(self, monkeypatch):
+        """The inline copy retried every status < 500. A 401 is not a rejected
+        parameter: the second call is a second full request against a key the
+        backend already refused."""
+        client = _stub_client(monkeypatch, _status_error(401, "Invalid token payload"))
+        with pytest.raises(Exception):
+            await _ask(client)
+        assert client.chat.completions.create.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_ask_ai_still_recovers_from_a_param_rejection(self, monkeypatch):
+        """The behaviour the inline copy existed for must survive the merge."""
+        client = _stub_client(
+            monkeypatch,
+            [_status_error(400, "unknown parameter enable_thinking"), _resp("PONG")],
+        )
+        reply, _ = await _ask(client)
+        assert reply == "PONG"
+        calls = client.chat.completions.create.await_args_list
+        assert "extra_body" in calls[0].kwargs
+        assert "extra_body" not in calls[1].kwargs
+
+    def test_there_is_exactly_one_fallback_implementation(self):
+        """Source guard: the inline copy is gone, not merely unused."""
+        src = inspect.getsource(ac)
+        assert src.count("retrying once without it") == 1
+        assert "retrying once without it" not in inspect.getsource(ac.ask_ai)
+
+
+# ───────────── 4. names that describe the prompt that was sent ─────────────
+
+
 def _ctx(**over) -> ac._AIRequestContext:
     kw: dict = dict(
         effective_model="test-model",

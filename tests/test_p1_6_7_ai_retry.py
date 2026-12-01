@@ -270,10 +270,21 @@ class TestAskAiCompletionRetry:
 
     @pytest.mark.asyncio
     async def test_429_with_header_surfaces_header_retry_after(self, monkeypatch):
-        """P1 #6 end-to-end: the raised 429 carries the header value (7 s)."""
+        """P1 #6 end-to-end: the raised 429 carries the header value (7 s).
+
+        P4: the retry now WAITS the backend's own 7 s instead of the fixed
+        1.5 s, so this test records the sleep rather than performing it — and
+        asserts the recorded value, which is the whole point of #6.
+        """
         exc = _openai_status_error(429, retry_after="7")
         client, _ = _stub_ask_ai_env(monkeypatch, exc)
-        with patch.object(ai_client, "_COMPLETION_RETRY_BACKOFF_S", 0.01):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(ai_client, "asyncio") as mock_asyncio:
+            mock_asyncio.sleep = fake_sleep
             with pytest.raises(RateLimitError) as ei:
                 await ai_client.ask_ai(
                     user_message="ping", model_slug="test-model",
@@ -281,4 +292,5 @@ class TestAskAiCompletionRetry:
                 )
 
         assert ei.value.retry_after == 7
+        assert sleeps == [7.0]  # the backend's number, not a guess
         assert client.chat.completions.create.await_count == 2  # one retry, then surface

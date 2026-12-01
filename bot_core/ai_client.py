@@ -351,6 +351,9 @@ def _apply_prompt_budget(
 # backoff delay is overridable so tests don't actually sleep.
 _COMPLETION_MAX_ATTEMPTS = 2
 _COMPLETION_RETRY_BACKOFF_S = 1.5
+# A 429's Retry-After is honoured up to this much waiting; beyond it the retry
+# is skipped rather than paid (see _retry_wait_before_retry).
+_COMPLETION_RETRY_429_MAX_WAIT_S = 20.0
 
 
 def _is_transient_api_failure(exc: BaseException) -> bool:
@@ -370,6 +373,34 @@ def _is_transient_api_failure(exc: BaseException) -> bool:
         "ConnectionError", "RemoteProtocolError",
         "TimeoutError",
     ) or "timed out" in str(exc).lower()
+
+
+def _retry_wait_before_retry(exc: BaseException, attempt: int) -> float | None:
+    """Seconds to wait before the ONE allowed retry, or ``None`` to skip it.
+
+    Two rules, one implementation:
+
+    * **429 defers to the backend.** ``bot_core.errors`` already parses
+      ``Retry-After`` to write the user-facing message, but the retry itself
+      slept a fixed 1.5 s (P1 #7 pre-dated P1 #6's parser), i.e. the bot made
+      exactly the request the backend had just asked it not to make, then
+      reported the backend's "slow down" as its own failure.
+    * **…but the AI slot is process-wide.** Waiting the full clamped
+      Retry-After (up to 120 s) inside ``_call_completion_with_retry`` stalls
+      every other channel's turn, so a backend asking for more than
+      ``_COMPLETION_RETRY_429_MAX_WAIT_S`` is answered by surfacing its
+      retry-after message NOW — an honest "try again in 60 s" beats a doomed
+      request 1.5 s later.
+
+    Any other transient failure keeps the plain exponential backoff.
+    """
+    base = float(_COMPLETION_RETRY_BACKOFF_S) * (2 ** attempt)
+    if getattr(exc, "status_code", None) != 429:
+        return base
+    wait = _parse_retry_after(_extract_retry_after(exc), fallback=int(base))
+    if wait > _COMPLETION_RETRY_429_MAX_WAIT_S:
+        return None
+    return float(max(base, wait))
 
 
 def _reasoning_extra_body(effort: str | None) -> dict[str, Any] | None:
@@ -395,11 +426,14 @@ async def _create_with_reasoning_fallback(
     """``chat.completions.create`` with a 4xx fallback for the reasoning param (#20).
 
     Sends the resolved reasoning control via ``extra_body`` (see
-    :func:`_reasoning_extra_body`). If the backend rejects it with a 4xx
-    (older LM Studio builds don't know the param), one plain retry WITHOUT
-    ``extra_body`` follows. Timeouts / 5xx / connection errors propagate
-    immediately — retrying them would only double the silence before
-    surfacing (same rule as :func:`_call_completion_with_retry`).
+    :func:`_reasoning_extra_body`). If the backend rejects the REQUEST with
+    400/422 (older LM Studio builds don't know the param), one plain retry
+    WITHOUT ``extra_body`` follows. Every other failure propagates unchanged:
+    timeouts / 5xx / connection errors (retrying them would only double the
+    silence before surfacing — same rule as
+    :func:`_call_completion_with_retry`), 401/403 (auth: dropping a parameter
+    cannot fix a rejected key) and 429 (rate limit: that is the transient
+    layer's business, not this one's).
     """
     body = _reasoning_extra_body(reasoning_effort)
     if body is not None:
@@ -408,10 +442,14 @@ async def _create_with_reasoning_fallback(
         return await client.chat.completions.create(**kwargs)
     except APIStatusError as e:
         sc = e.status_code
-        # Only a 4xx that could plausibly be a param rejection justifies the
-        # retry — 401/403 are auth errors, which dropping the param cannot
-        # fix (observed live: Studio 'Invalid token payload' 401).
-        if body is None or sc is None or sc >= 500 or sc in (401, 403):
+        # Only a request-validation rejection could plausibly be the param.
+        # 401/403 are auth errors, which dropping the param cannot fix
+        # (observed live: Studio 'Invalid token payload' 401); 429 is the
+        # backend saying "slow down", not "bad parameter" — treating it as one
+        # burned a second request AND hid the rate limit from
+        # _call_completion_with_retry, which is the layer that knows what to
+        # do with a 429 (P4).
+        if body is None or sc is None or sc >= 500 or sc not in (400, 422):
             raise
         log.warning(
             "Backend rejected reasoning control %s (HTTP %d); retrying once without it.",
@@ -421,25 +459,50 @@ async def _create_with_reasoning_fallback(
         return await client.chat.completions.create(**kwargs)
 
 
-async def _call_completion_with_retry(client: AsyncOpenAI, **kwargs: Any) -> Any:
+async def _call_completion_with_retry(
+    client: AsyncOpenAI,
+    *,
+    reasoning_effort: str | None = None,
+    **kwargs: Any,
+) -> Any:
     """Invoke ``chat.completions.create`` with one retry on transient errors.
 
     P1 #7: a transient 5xx / timeout / connection blip used to fail the whole
-    turn on the first attempt. Retried once after a short exponential
-    backoff; anything non-transient (4xx, malformed request) re-raises
-    immediately. NOTE: this wraps ONLY the completion call — the RAG query
-    rewrite sub-call in ``kb.retrievers`` keeps its own budget and is never
-    retried here.
+    turn on the first attempt. Retried once after a short backoff (429 → the
+    backend's own ``Retry-After``, see :func:`_retry_wait_before_retry`);
+    anything non-transient (4xx, malformed request) re-raises immediately.
+
+    Pass ``reasoning_effort`` to send the reasoning control through
+    :func:`_create_with_reasoning_fallback`, i.e. to get BOTH layers in one
+    call: the transient retry outside, the param-rejection fallback inside.
+    P4 removed the /ai path's inline copy of that fallback — it retried every
+    status < 500, including 401/403, so a rejected API key got a second full
+    request (the shared helper excludes auth codes because dropping the param
+    cannot fix them; observed live as Studio "Invalid token payload" 401).
+
+    NOTE: this wraps ONLY the completion call — the RAG query rewrite sub-call
+    in ``kb.retrievers`` keeps its own budget and is never retried here.
     """
     last_exc: BaseException | None = None
     for attempt in range(_COMPLETION_MAX_ATTEMPTS):
         try:
+            if reasoning_effort is not None:
+                return await _create_with_reasoning_fallback(
+                    client, reasoning_effort, **kwargs)
             return await client.chat.completions.create(**kwargs)
         except Exception as e:  # noqa: BLE001 — classified by the caller
             if attempt + 1 >= _COMPLETION_MAX_ATTEMPTS or not _is_transient_api_failure(e):
                 raise
             last_exc = e
-            delay = _COMPLETION_RETRY_BACKOFF_S * (2 ** attempt)
+            delay = _retry_wait_before_retry(e, attempt)
+            if delay is None:
+                log.warning(
+                    "Transient AI failure (%s: %s); the backend asked to wait longer "
+                    "than %.0fs, so the retry is skipped and its rate-limit answer is "
+                    "surfaced instead.",
+                    type(e).__name__, e, _COMPLETION_RETRY_429_MAX_WAIT_S,
+                )
+                raise
             log.warning(
                 "Transient AI failure (%s: %s); retrying completion call in %.1fs (attempt %d/%d)",
                 type(e).__name__, e, delay, attempt + 1, _COMPLETION_MAX_ATTEMPTS,
@@ -1245,30 +1308,16 @@ async def ask_ai(
                 if ctx.max_tokens is not None:
                     create_kwargs["max_tokens"] = ctx.max_tokens
 
-                # #20: per-task reasoning control for the /ai chat path.
-                reasoning_body = _reasoning_extra_body(AI_REASONING_EFFORT)
-                if reasoning_body is not None:
-                    create_kwargs["extra_body"] = reasoning_body
-
                 try:
-                    try:
-                        # P1 #7: one bounded retry on transient 5xx/timeout/connection
-                        # failures before we give up on the turn.
-                        resp = await _call_completion_with_retry(ctx.client, **create_kwargs)
-                    except APIStatusError as e:
-                        # #20: only a 4xx rejection of the reasoning param justifies a
-                        # plain retry without it (older backends don't know it).
-                        if (reasoning_body is not None and e.status_code is not None
-                                and e.status_code < 500):
-                            log.warning(
-                                "Backend rejected reasoning control %s (HTTP %d); "
-                                "retrying once without it.",
-                                reasoning_body, e.status_code,
-                            )
-                            create_kwargs.pop("extra_body", None)
-                            resp = await _call_completion_with_retry(ctx.client, **create_kwargs)
-                        else:
-                            raise
+                    # P1 #7 + #20 in ONE call: the transient retry lives here, the
+                    # reasoning-param 4xx fallback inside _create_with_reasoning_fallback
+                    # (P4 deleted this path's inline copy of that fallback, which also
+                    # retried 401/403 — auth failures the param cannot be blamed for).
+                    resp = await _call_completion_with_retry(
+                        ctx.client,
+                        reasoning_effort=AI_REASONING_EFFORT,
+                        **create_kwargs,
+                    )
                     # P1 #8: extract the reply safely — an empty `choices` array is a
                     # malformed backend response (AIBackendError), and a response cut
                     # off at the model's output limit with no visible answer raises
