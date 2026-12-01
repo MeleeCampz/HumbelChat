@@ -64,7 +64,13 @@ class BM25:
         for tf in self.doc_tf:
             for term in tf:
                 df[term] = df.get(term, 0) + 1
-        # +1 keeps IDF non-negative (a term in every doc still scores slightly).
+        # Okapi's +1 shift, NOT a floor: it lifts IDF but does not clamp it. A term
+        # that appears in EVERY document gets log(0.5/(n+0.5)) + 1, which is negative
+        # for every corpus size (n=1 -> -0.0986, n=3 -> -0.946), because
+        # 0.5/(n+0.5) <= 1/3 < 1/e. kb.retrievers._lexical_ranking then drops
+        # scores <= 0, so a term that is everywhere in the corpus contributes
+        # NOTHING lexically — measured behaviour the corpus size has to respect
+        # (P7 §H; pinned by tests/test_p7_kb_retrieval.py::TestBM25IDFFloor).
         self.idf = {t: math.log((self.n - df[t] + 0.5) / (df[t] + 0.5)) + 1.0 for t in df}
 
     def scores(self, query: str) -> list[float]:

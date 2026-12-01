@@ -962,8 +962,17 @@ async def _retrieve_vector(
     # score (None when the reranker never scored — e.g. backend down).
     if meta is not None:
         meta["rerank_top"] = max(rerank_gate.values()) if rerank_gate else None
-        meta["dense_top"] = dense_scores.get(
-            final_ranked[0][0]) if final_ranked else None
+        # The DENSE LEG's own best score (P7 §K). This used to be
+        # dense_scores.get(final_ranked[0][0]) — the dense score OF THE TOP FUSED
+        # CHUNK, which is None whenever the fused winner came from the lexical
+        # leg. Two different questions, one name: the field sat next to
+        # rerank_top in the turn logs and in scripts/rag_mode_compare.py's
+        # comparison table, where a lexical-answer run therefore printed
+        # dense_top=None — indistinguishable from "the dense leg found nothing",
+        # which is the opposite of why the run answered lexically. max() of the
+        # leg's own map is what the name says; None now means the dense leg
+        # produced no scores at all.
+        meta["dense_top"] = max(dense_scores.values()) if dense_scores else None
         # R8 (review 2026-11): which legs ACTUALLY produced the attached set —
         # without this, a rerank_top of None ("no gate") is indistinguishable
         # from "rerank ran", and a dense-off lexical answer looks identical to

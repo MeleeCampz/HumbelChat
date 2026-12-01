@@ -380,6 +380,14 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
         return_exceptions=True,
     )
     ranked = (list(dense_res) if isinstance(dense_res, list) else [])
+    if dense_res is not None and not isinstance(dense_res, list):
+        # P7 §J: a lexical failure was logged and a dense failure was not, so the
+        # one leg whose failure CHANGES the answer order was the silent one — a
+        # stopped embed sidecar made search_kb answer from BM25 alone and left no
+        # trace in the logs saying the dense leg was gone (the RAG path logs the
+        # same failure; kb.vector_db logs the query itself, but nothing said what
+        # the tool did with the failure).
+        log.warning("search_kb dense leg failed (%s); lexical ranking only", dense_res)
     base_lists: list[list[tuple[str, str, float]]] = [ranked] if ranked else []
     if isinstance(lex_res, list):
         if lex_res:
@@ -810,12 +818,23 @@ def _session_roster_entries() -> list[_SessionEntry]:
     """Chronological campaign session roster (oldest first).
 
     Session folders are numbered (``SESSION_02_Title`` — the date is no
-    longer part of the name), so the date for the roster comes from the
-    file's ``- Started:`` header line; the folder number is already the
-    chronological ordinal.  The legacy date-named form
-    (``2026-10-20_02_Title``) is still parsed so a not-yet-migrated vault
-    keeps working.  Shared between the ``list_sessions`` tool and the
-    /session_file command — one source of truth for the ordinals.
+    longer part of the name), so the **folder number sets the order** and the
+    date comes from the file's ``- Started:`` header line when there is one.
+    The ordinal is the 1-based POSITION in that order, which is what
+    ``/session_file N`` matches on and what the tool contract says to the model
+    ("'session 1' = oldest") — a vault with a gap still gets a dense roster, and
+    every line prints the exact folder name beside the ordinal. The legacy
+    date-named form (``2026-10-20_02_Title``) is still parsed so a not-yet-
+    migrated vault keeps working. Shared between the ``list_sessions`` tool and
+    the /session_file command — one source of truth for the ordinals.
+
+    Until P7 §G the order was ``(date, number)``, so a folder whose notes file
+    had no ``- Started:`` line got ``date=""`` and sorted BEFORE every dated
+    folder: with SESSION_01 (dated) and SESSION_02 (no Started line) the model
+    was told SESSION_02 was "Session 1" and /session_file 1 returned it. A
+    missing header line is not evidence that a session predates the campaign,
+    and a vault that stopped putting dates in folder names cannot be ordered by
+    them.
     """
     root = _kb_path()
     folders: list[pathlib.Path] = []
@@ -825,7 +844,7 @@ def _session_roster_entries() -> list[_SessionEntry]:
         folders.extend(d for d in sorted(log_dir.iterdir())
                        if d.is_dir() and (d / "notes.md").is_file())
 
-    parsed: list[tuple[tuple[str, int], _SessionEntry]] = []
+    parsed: list[tuple[tuple[int, str, str], _SessionEntry]] = []
     for d in folders:
         text = ""
         try:
@@ -846,8 +865,10 @@ def _session_roster_entries() -> list[_SessionEntry]:
             date = m.group(1) if m else ""
             title = (m.group(3) or "").strip() if m else ""
             index = int(m.group(2)) if m and m.group(2).isdigit() else 0
-        sort_key = (date, index)
-        parsed.append((sort_key, _SessionEntry(
+        # The number orders the roster; the date only breaks a tie between two
+        # folders carrying the same number, and the name makes the order total
+        # (a re-named or hand-made folder must not depend on rglob order).
+        parsed.append(((index, date, d.name), _SessionEntry(
             ordinal="", date=date, title=title, folder=d.name, path=d,
             teaser=_first_line_teaser(text),
         )))
@@ -859,7 +880,7 @@ def _session_roster_entries() -> list[_SessionEntry]:
 
 
 async def _tool_list_sessions() -> str:
-    """Chronological campaign session roster with 1-based ordinals.
+    """Chronological campaign session roster with the vault's own ordinals.
 
     Hands the model both the ordinal and the exact folder name for a
     follow-up read_section (see _session_roster_entries).
@@ -868,20 +889,44 @@ async def _tool_list_sessions() -> str:
     if not entries:
         return "No session logs found under the knowledge base."
 
-    lines = [f"{len(entries)} campaign session(s), oldest → newest:"]
+    header = f"{len(entries)} campaign session(s), oldest → newest:"
+    blocks: list[str] = []
     for e in entries:
         head = f"Session {e.ordinal}"
         if e.date:
             head += f" · {e.date}"
         if e.title:
             head += f" · {e.title}"
-        lines.append(f"{head} — folder `{e.folder}`")
+        block = f"{head} — folder `{e.folder}`"
         if e.teaser:
-            lines.append(f"    {e.teaser}")
-    lines.append("")
-    lines.append('To read a session\'s full notes: '
+            block += f"\n    {e.teaser}"
+        blocks.append(block)
+
+    tail_note = ("To read a session's full notes: "
                  'read_section(file="<folder name>").')
-    return _cap("\n".join(lines))
+    body = "\n".join(blocks) + "\n\n" + tail_note
+    if len(header) + 1 + len(body) <= TOOL_RESULT_CAP:
+        return f"{header}\n{body}"
+
+    # P7 §I: _cap keeps the HEAD, which for a list ordered oldest → newest drops
+    # the NEWEST entries. Measured on a 40-session vault: the roster named 31 and
+    # SESSION_33…40 were invisible to the model — the sessions a question about
+    # the campaign is most likely to need. A capped roster keeps the TAIL and says
+    # how many older ones it left out.
+    omitted = 0
+    while blocks:
+        note = (f"…{omitted + 1} older session(s) omitted (oldest → newest)…"
+                if omitted else "")
+        candidate = "\n".join(x for x in (header, note, *blocks, tail_note) if x)
+        if len(candidate) <= TOOL_RESULT_CAP:
+            return candidate
+        blocks.pop(0)
+        omitted += 1
+    # Even one entry plus the framing does not fit: say what is there instead of
+    # sending nothing (the count above is still the true count on disk).
+    return (f"{header}\n{omitted} session(s) omitted to fit the tool output "
+            f"limit; the newest is in folder `{entries[-1].folder}` — "
+            'read it with read_section(file="<folder name>").')
 
 
 _TEASER_SKIP = re.compile(

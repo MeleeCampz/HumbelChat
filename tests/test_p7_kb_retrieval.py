@@ -36,6 +36,7 @@ import pytest_asyncio  # noqa: F401  (marker provider)
 import kb.retrievers as R
 import kb.tools as T
 from config import settings
+from kb.lexical import BM25
 from kb.vector_db import KBVectorIndex
 
 # ─────────────────────────── hermetic fixtures ───────────────────────────
@@ -527,3 +528,214 @@ class TestTheIndexRetrieversCycleIsGone:
             ("gear.md [G]", "longsword damage and weight"),
             ("lore.md [L]", "the toll bridge at dusk"),
         ]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# §G / §I — the session roster: what orders it, and what a cap is allowed to drop
+# ──────────────────────────────────────────────────────────────────────────
+def _session_kb(tmp_path, folders: list[tuple[str, str]]) -> pathlib.Path:
+    """A vault whose SessionLogs hold *folders* (name, notes.md body)."""
+    logs = tmp_path / "humblewood" / "HumbleWood" / "SessionLogs"
+    for name, body in folders:
+        d = logs / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "notes.md").write_text(body + "\nmore notes\n", encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_roster_order_survives_a_missing_started_line(tmp_path, monkeypatch):
+    """P7 §G: the ordinal was the position in a list sorted by (date, number), so
+    a folder whose notes.md has no '- Started:' line got date="" and sorted
+    BEFORE every dated folder — SESSION_02 was reported as 'Session 1'."""
+    kb_root = _session_kb(tmp_path, [
+        ("SESSION_01_DerAnfang", "- Started: 2026-09-09\nThe party leaves the farm."),
+        ("SESSION_02_WitchHut", "They arrive at the witch's hut.  (no Started line)"),
+        ("SESSION_03_Alderheart", "- Started: 2026-10-20\nBandits at the gates."),
+    ])
+    monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
+    out = await T.execute_tool("list_sessions", {})
+
+    assert "3 campaign session(s)" in out
+    i1, i2, i3 = out.index("Session 1"), out.index("Session 2"), out.index("Session 3")
+    assert i1 < i2 < i3
+    # The dateless folder is the SECOND session, because its folder says 02.
+    assert "SESSION_02_WitchHut" in out[i2:i3], out
+    assert "SESSION_01_DerAnfang" in out[i1:i2] and "SESSION_03_Alderheart" in out[i3:]
+
+
+@pytest.mark.asyncio
+async def test_roster_numbers_are_the_positions_session_file_matches(tmp_path, monkeypatch):
+    """A gap in folder numbers must not leave a hole in the ordinals: /session_file
+    N matches e.ordinal == N and the tool says 'session 1 = oldest', so the
+    ordinal is the position in the vault-numbered order."""
+    kb_root = _session_kb(tmp_path, [
+        ("SESSION_01_A", "- Started: 2026-09-09\nfirst"),
+        ("SESSION_05_E", "- Started: 2026-10-09\nfifth"),
+    ])
+    monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
+    out = await T.execute_tool("list_sessions", {})
+    assert "Session 1 · 2026-09-09 · A" in out
+    assert "Session 2 · 2026-10-09 · E" in out
+    assert "SESSION_05_E" in out  # the exact folder name is always on the line
+
+
+@pytest.mark.asyncio
+async def test_capped_roster_keeps_the_newest_sessions(tmp_path, monkeypatch):
+    """P7 §I: _cap keeps the HEAD, so a roster longer than the tool-output limit
+    dropped the NEWEST sessions — on a 40-session vault the tool named 31 and
+    SESSION_33…40 were invisible to the model."""
+    n = 60
+    kb_root = _session_kb(tmp_path, [
+        (f"SESSION_{i:02d}_A_session_title_long_enough_to_be_realistic_{i}",
+         f"- Started: 2026-{(i % 12) + 1:02d}-0{i % 9 + 1}\n"
+         f"Session {i} notes, long enough that the whole roster cannot fit "
+         f"inside the tool output limit on its own.")
+        for i in range(1, n + 1)
+    ])
+    monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
+    out = await T.execute_tool("list_sessions", {})
+
+    assert len(out) <= T.TOOL_RESULT_CAP
+    assert f"{n} campaign session(s)" in out          # the count is the true count
+    assert "SESSION_60_" in out, out[-400:]           # the NEWEST is named
+    assert "older session(s) omitted" in out          # and the gap is said
+    assert "read_section(file=" in out                # the follow-up hint survives
+    assert "SESSION_01_" not in out                   # what was dropped is the oldest
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# §J — a dense leg that RAISES inside search_kb must be said in the logs
+# ──────────────────────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_search_kb_logs_a_dense_leg_that_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The lexical failure was logged; the dense failure was not — so the leg whose
+    failure changes the answer order was the silent one."""
+    rows = [("Lore/Bridge.md", "Bridge", "the toll bridge at dusk, toll again", [1.0, 0.0]),
+            ("Lore/Ledger.md", "Ledger", "grain tariffs and ledger notes", [0.9, 0.1])]
+    idx = _index(rows)
+    idx.query_with_embeddings = AsyncMock(
+        side_effect=RuntimeError("embed sidecar stopped mid-request"))
+    _install_store(monkeypatch, idx)
+
+    with caplog.at_level(logging.WARNING, logger="kb.tools"):
+        out = await T.execute_tool("search_kb", {"query": "toll bridge"})
+
+    assert "No hits" not in out, out          # the lexical leg still answered
+    assert "Lore/Bridge.md" in out
+    messages = [r.getMessage() for r in caplog.records if "search_kb" in r.getMessage()]
+    assert any("dense leg failed" in m for m in messages), (
+        "the tool answered from BM25 alone and no log said the dense leg was gone: "
+        f"{messages}")
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# §K — meta["dense_top"] means the dense leg's best score
+# ──────────────────────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_dense_top_is_the_dense_legs_own_top_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fused winner that came from the lexical leg made the field None — reading
+    as 'the dense leg found nothing' in the turn logs and in rag_mode_compare.py's
+    table, which is the opposite of why the run answered lexically."""
+    rows = [
+        # Dense winner: cosine 1.0 with the query vector, but its TEXT shares no
+        # term with the query, so BM25 drops it (score ≤ 0) and it is not in the
+        # lexical leg at all.
+        ("Lore/Ledger.md", "Ledger", "grain tariffs and ledger notes", [1.0, 0.0]),
+        # Fused winner: BM25 rank 1 AND inside the dense window at cosine 0.6, so
+        # its fused score beats the dense winner's (1/(k+1) + 1/(k+2) > 1/(k+1)).
+        ("Lore/Bridge.md", "Bridge", "toll bridge toll bridge toll bridge at dusk",
+         [0.6, 0.8]),
+    ]
+    idx = _index(rows, query_vec=[1.0, 0.0])
+    _install_store(monkeypatch, idx)
+    monkeypatch.setattr(settings, "RAG_DENSE_TOP_K", 48)
+    monkeypatch.setattr(settings, "RAG_ATTACH_FLOOR", 0.0)   # selection is not the point
+
+    meta: dict[str, object] = {}
+    docs = await R._retrieve_vector("toll bridge", "kb-test", top_n=2, meta=meta)
+
+    names = [n for n, _ in docs]
+    assert any("Bridge" in n for n in names), names
+    assert names[0].startswith("Lore/Bridge"), (
+        "the fixture must produce a lexical fused winner for this to test anything: "
+        f"{names}")
+    assert meta["dense_top"] == pytest.approx(1.0), (
+        f"dense_top read the FUSED winner's dense cosine ({meta['dense_top']}) "
+        "instead of the dense leg's own best score")
+    assert meta["retrieval_legs"] == "dense+lexical"
+
+
+@pytest.mark.asyncio
+async def test_dense_top_is_none_only_when_the_dense_leg_scored_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The None branch keeps its meaning: no dense scores at all."""
+    # Two docs, not one: BM25's IDF is negative for a term in EVERY document, so
+    # a one-document corpus gives the lexical leg nothing to rank (§H) and this
+    # test would be measuring the wrong emptiness.
+    rows = [("Lore/Bridge.md", "Bridge", "the toll bridge at dusk, toll again", [1.0, 0.0]),
+            ("Lore/Ledger.md", "Ledger", "grain tariffs and ledger notes", [0.9, 0.1])]
+    idx = _index(rows, dead=True)
+    _install_store(monkeypatch, idx)
+    monkeypatch.setattr(settings, "RAG_ATTACH_FLOOR", 0.0)
+
+    meta: dict[str, object] = {}
+    docs = await R._retrieve_vector("toll bridge", "kb-test", top_n=2, meta=meta)
+    assert docs, "the lexical leg must still answer (P7 §A)"
+    assert meta["dense_top"] is None
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# §H — BM25's IDF has no floor, and the lexical ranking depends on that
+# ──────────────────────────────────────────────────────────────────────────
+class TestBM25IDFFloor:
+    """PIN, not a fix: this is frozen behaviour the whole package is built on.
+
+    kb/lexical.py's own comment claimed the Okapi +1 "keeps IDF non-negative".
+    It does not: a term in EVERY document gets log(0.5/(n+0.5)) + 1, which is
+    negative for every corpus size, and _lexical_ranking() keeps only score > 0.
+    Consequences that other code now depends on:
+
+      - a term that appears in every chunk contributes nothing lexically, so a
+        query made only of such terms yields NO lexical hits at all;
+      - a one-document corpus can never produce a lexical hit whatever its text
+        says — which is why kb.index's own corpus fixture uses 3 documents and
+        why the §K fixture above needs two.
+
+    A change here (clamping at 0, changing the +1) is a retrieval-behaviour
+    change and must be a decision, not an accident. This test is the tripwire.
+    """
+
+    def test_idf_for_a_term_in_every_document_is_negative_at_every_corpus_size(self):
+        for n in range(1, 7):
+            corpus = ["toll bridge" for _ in range(n)]
+            scores = BM25(corpus).scores("toll bridge")
+            assert all(s < 0.0 for s in scores), (n, scores)
+
+    def test_the_exact_idf_formula_is_pinned(self):
+        """n=1, df=1 → log(0.5/1.5) + 1 = -0.0986…, times the tf factor k1+1 over
+        (1 + k1(1-b+b·1)) = 2.5/2.5 = 1 for a 2-token doc with avgdl=2."""
+        import math
+
+        score = BM25(["toll bridge"]).scores("toll")[0]
+        expected = math.log(0.5 / 1.5) + 1.0
+        assert score == pytest.approx(expected * (2.5 / 2.5)), score
+
+    def test_a_term_in_some_documents_is_positive_and_is_what_lexical_hits_need(self):
+        corpus = ["toll bridge at dusk", "grain tariffs", "ledger notes"]
+        scores = BM25(corpus).scores("toll bridge")
+        assert scores[0] > 0.0 and scores[1] == 0.0 and scores[2] == 0.0
+
+    def test_the_ranking_drops_non_positive_scores(self):
+        """_lexical_ranking's `score > 0` filter is where the negative IDF becomes
+        an absent hit."""
+        idx = _index([
+            ("Bridge.md", "Bridge", "toll bridge", [1.0, 0.0]),
+            ("Ledger.md", "Ledger", "toll bridge", [0.0, 1.0]),
+        ])
+        assert R._lexical_ranking(idx, "toll bridge", limit=10) == []
