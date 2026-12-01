@@ -8,9 +8,21 @@ from typing import Any
 
 import discord
 
+from bot_core import channel_delivery as cd
 from bot_core import item_state, item_tables, roll_buttons
 
 log = logging.getLogger("bot.roll_items_command")
+
+
+def _reply(text: str) -> str:
+    """An error/plain reply that survives the plain-message cap, mentions inert."""
+    return cd.fit_text(text, cd.MESSAGE_TEXT_CHARS)
+
+
+def _user_text(text: object, limit: int = 80) -> str:
+    """Text this bot did not write (a table name, a CR string, a CSV cell)."""
+    s = cd.safe_text(text)
+    return s if len(s) <= limit else s[:limit - 1] + "…"
 
 
 def _fmt_cr(value: float) -> str:
@@ -27,32 +39,75 @@ def _fmt_cr(value: float) -> str:
     return f"{value:g}"
 
 
-def _build_embed(
+def _build_embeds(
     title: str,
     rolled: list[item_tables.Item],
     footer: str | None = None,
-) -> discord.Embed:
-    embed = discord.Embed(title=title, color=discord.Color.gold())
-    for item in rolled:
-        label = f"**{item.name}**"
-        if item.rarity:
-            label += f" — {item.rarity}"
-        if item.price_gp is not None:
-            label += f" ({item.price_gp:,} gp)"
-        lines = []
-        if item.url:
-            lines.append(f"[Item page]({item.url})")
-        if item.notes:
-            lines.append(item.notes)
-        embed.add_field(name=label, value="\n".join(lines) or "—", inline=False)
-    if footer:
-        embed.set_footer(text=footer)
-    return embed
+    *,
+    buttons_cut: int = 0,
+    total_rolled: int | None = None,
+) -> list[discord.Embed]:
+    """One embed per 25 items, each inside Discord's own embed caps.
+
+    An embed holds 25 fields and a message holds 6000 characters of embed text;
+    both are enforced server-side, so a roll that produced more items than one
+    embed can carry used to answer "Item rolling failed unexpectedly — check the
+    bot logs" about a roll that had already worked (P8 §8/§F). Nothing is
+    dropped here: the items continue in follow-up embeds.
+    """
+    title = cd.clamp_field(_user_text(title, 200), cd.EMBED_TITLE_CHARS)
+    chunks = [
+        rolled[i : i + cd.EMBED_MAX_FIELDS]
+        for i in range(0, max(1, len(rolled)), cd.EMBED_MAX_FIELDS)
+    ]
+    embeds: list[discord.Embed] = []
+    for n, chunk in enumerate(chunks):
+        embed = discord.Embed(
+            title=title if n == 0 else cd.clamp_field(f"{title} (continued {n + 1})", cd.EMBED_TITLE_CHARS),
+            color=discord.Color.gold(),
+        )
+        for item in chunk:
+            label = cd.clamp_field(
+                _item_label(item),
+                cd.EMBED_FIELD_NAME_CHARS,
+            )
+            link = f"[Item page]({item.url})" if item.url else ""
+            value = cd.clamp_with_tail(_user_text(item.notes, 4000), link, cd.EMBED_FIELD_VALUE_CHARS)
+            if link and item.notes:
+                value = f"{link}\n{value}"
+            elif link:
+                value = link
+            embed.add_field(name=label, value=value or "—", inline=False)
+        if n == 0 and (footer or buttons_cut):
+            parts = [p for p in (footer or "", _budget_note(buttons_cut, total_rolled)) if p]
+            embed.set_footer(text=cd.clamp_field(" — ".join(parts), 2048))
+        embeds.append(embed)
+    return embeds
+
+
+def _item_label(item: item_tables.Item) -> str:
+    label = f"**{_user_text(item.name, 120)}**"
+    if item.rarity:
+        label += f" — {_user_text(item.rarity, 40)}"
+    if item.price_gp is not None:
+        label += f" ({item.price_gp:,} gp)"
+    return label
+
+
+def _budget_note(buttons_cut: int, total_rolled: int | None) -> str:
+    """Say what the component limit could not carry, in the reply itself."""
+    if not buttons_cut:
+        return ""
+    total = total_rolled if total_rolled is not None else buttons_cut
+    return (
+        f"{total} items rolled, {buttons_cut} without a button "
+        f"(Discord allows {roll_buttons.MAX_COMPONENTS} per message)"
+    )
 
 
 def _exhausted_error(scope: str, rarity: str | None) -> str:
     what = f"no {rarity} items in {scope}" if rarity else f"all items in {scope}"
-    return (
+    return _reply(
         f"Pool exhausted — {what} have already been rolled. "
         "Use `/reset_rolls` to put them back."
     )
@@ -96,7 +151,9 @@ async def handle_roll_items_command(
         if not item_tables.list_tables():
             return {
                 "ok": False,
-                "error": "No item tables found — add CSV files to `data/items/` (see docs/item-rolls.md).",
+                "error": _reply(
+                    "No item tables found — add CSV files to `data/items/` (see docs/item-rolls.md)."
+                ),
             }
         scope = table
         rng = random.Random()
@@ -154,7 +211,7 @@ async def handle_roll_items_command(
                     have = sorted({i.rarity for i in items})
                     return {
                         "ok": False,
-                        "error": (
+                        "error": _reply(
                             f"No `{rarity}` items in {scope}. "
                             f"Rarities available: {', '.join(have) or 'none'}."
                         ),
@@ -186,7 +243,7 @@ async def handle_roll_items_command(
         except item_tables.NoCrTiersError:
             return {
                 "ok": False,
-                "error": (
+                "error": _reply(
                     f"No CR tier table found for `{scope}` — expected "
                     f"`data/items/{item_tables.tier_filename(scope)}` (falls back to "
                     f"`cr_tiers.csv`), with columns `min_cr, rarities` "
@@ -194,15 +251,20 @@ async def handle_roll_items_command(
                 ),
             }
         except item_tables.ItemTableError as exc:
-            return {"ok": False, "error": f"Item table problem — {exc}"}
+            return {"ok": False, "error": _reply(f"Item table problem — {exc}")}
         except LookupError:
             tables = item_tables.list_tables()
             avail = ", ".join(f"`{t}`" for t in tables) or "*(none — add CSVs to `data/items/`)*"
-            return {"ok": False, "error": f"No table named `{table}`. Available tables: {avail}."}
+            return {"ok": False, "error": _reply(f"No table named `{_user_text(table)}`. Available tables: {avail}.")}
         except ValueError as exc:
             if cr is not None and "CR" in str(exc):
-                return {"ok": False, "error": f"Couldn't parse CR `{cr}` — use e.g. `4` or `1/2`."}
-            return {"ok": False, "error": f"Roll failed: {exc}"}
+                return {
+                    "ok": False,
+                    "error": _reply(
+                        f"Couldn't parse CR `{_user_text(cr, 40)}` — use e.g. `4` or `1/2`."
+                    ),
+                }
+            return {"ok": False, "error": _reply(f"Roll failed: {exc}")}
 
     try:
         result = await asyncio.to_thread(_roll)
@@ -217,6 +279,11 @@ async def handle_roll_items_command(
             (i.table, i.name)
             for i in result["items"]
         ]
+        # Discord allows 25 components per message and a CR tier may lawfully
+        # ask for more items than that; the roll already happened, so the reply
+        # carries every item (paginated embeds) and says which ones got no
+        # button (P8 §F).
+        pairs, buttons_cut = roll_buttons.cap_entries(pairs)
         # Per-item toggle buttons. For consume rolls the rolled items are
         # shown as already-consumed (↩️) even though the state write happens
         # after the send lands — a failed send loses nothing.
@@ -225,11 +292,20 @@ async def handle_roll_items_command(
         view = roll_buttons.build_view(
             pairs, set(pairs) if result.get("consume") else None
         )
+        embeds = _build_embeds(
+            result["title"],
+            result["items"],
+            result["footer"],
+            buttons_cut=buttons_cut,
+            total_rolled=len(result["items"]),
+        )
         sent = await interaction.followup.send(
-            embed=_build_embed(result["title"], result["items"], result["footer"]),
+            embed=embeds[0],
             view=view,
             wait=True,  # we need the returned message id for the button record
         )
+        for embed in embeds[1:]:
+            await interaction.followup.send(embed=embed)
         # Consume only after the reply landed — a failed send loses nothing.
         if result.get("consume"):
             await asyncio.to_thread(item_state.consume, result["consume"])
