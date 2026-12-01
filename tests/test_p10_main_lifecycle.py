@@ -540,6 +540,33 @@ class TestImportIsNotTheBootstrap:
         import main
         assert callable(getattr(main, "bootstrap_state", None))
 
+    def test_a_failed_wipe_does_not_stop_startup(self, monkeypatch, caplog):
+        """The reset is the one restore here that WRITES, so it is the one that can
+        fail. A wipe that hits a full volume used to raise out of startup: the operator
+        asked to clear history and got a bot that does not start, with the history
+        still on disk either way."""
+        import logging
+        import main
+        from bot_core import sessions as S
+
+        reached: list[str] = []
+
+        def _wipe_fails():
+            raise OSError(28, "No space left on device: 'data/history.json'")
+
+        monkeypatch.setattr("bot_core.history.reset_all_history", _wipe_fails)
+        monkeypatch.setattr(S, "load_persisted", lambda: reached.append("sessions"))
+        monkeypatch.setattr(main, "CHAT_HISTORY_RESET", True)
+        with caplog.at_level(logging.INFO, logger="bot"):
+            main.bootstrap_state()
+
+        assert reached == ["sessions"], (
+            "session recovery must not be hostage to a failed history wipe")
+        assert any("CHAT_HISTORY_RESET could not be applied" in r.message
+                   for r in caplog.records), caplog.text[:300]
+        assert any("No space left" in (r.getMessage() + str(r.exc_text or ""))
+                   for r in caplog.records), "the cause has to reach the log, not just the fact"
+
 
 # ════════════════════════════════════════════════════════════════════════
 #  §H  the last-resort post quotes a display name

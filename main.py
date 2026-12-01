@@ -18,7 +18,6 @@ load_dotenv()
 
 import discord
 from discord.ext import commands
-import discord.app_commands as app_commands
 
 from config.settings import (
     BOT_PREFIX,
@@ -186,11 +185,18 @@ def bootstrap_state() -> None:
     # Restore conversation history + active-character selections from disk.
     # §debt: CHAT_HISTORY_RESET ("clear"/1/true/yes) is now actually consumed —
     # it used to be parsed in settings but never read anywhere.
+    # Both load_persisted calls carry their own "NEVER raises" contract (their
+    # docstrings say so, with the import-time crash that motivated it). The reset is
+    # the one call here that can raise — it writes to disk — and a wipe that fails on
+    # a full volume must not be the reason the bot does not start.
     from bot_core.history import load_persisted, reset_all_history
     load_persisted()
     if CHAT_HISTORY_RESET:
         log.info("CHAT_HISTORY_RESET set — wiping all stored conversation history.")
-        reset_all_history()
+        try:
+            reset_all_history()
+        except Exception:  # noqa: BLE001 — a failed wipe is reported, not fatal
+            log.exception("CHAT_HISTORY_RESET could not be applied; history was left as it was")
 
     # Restore session state (active session + queued next-session reminders).
     # Nothing to re-arm — reminders fire from the /start_session handler.  A
@@ -236,7 +242,7 @@ SYNC_MARKER = pathlib.Path(__file__).parent / ".commands_synced"
 _commands_sync_ran = False
 
 
-def _command_signature(command: app_commands.Command) -> str:
+def _command_signature(command: Any) -> str:
     """One command as Discord actually registers it: name, description, EVERY option.
 
     The fingerprint used to be ``name:description``, which cannot see an option at
@@ -530,7 +536,7 @@ async def on_shutdown() -> None:
             _, stranded = await asyncio.wait(cancelled, timeout=BOT_SHUTDOWN_DRAIN_S)
         except Exception:  # pragma: no cover - purely defensive
             log.exception("Waiting for background tasks during shutdown failed")
-            stranded = ()
+            stranded = set()
         if stranded:
             names = ", ".join(sorted(t.get_name() for t in stranded))
             log.warning(
