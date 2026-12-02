@@ -25,24 +25,58 @@ sandbox, say so and stop: ask the user to run the kit on the host. What the sand
 
 ## Run the kit
 
-From the repo root on the host, in the project venv:
+Windows PowerShell, in the repo, with the repo's **own** interpreter (the container runs
+`python:3.12-slim`, so a global `python` is the wrong tool even when it works):
 
-```bash
-.venv\Scripts\python.exe scripts\host_gate.py --json > gate.json
+```powershell
+cd C:\Repos\GitHub_Me\HumbelChat
+.\.venv\Scripts\python.exe -V                                # 3.12.x, or you are not in the venv
+.\.venv\Scripts\python.exe scripts\host_gate.py              # the human table, ~1–2 min
+.\.venv\Scripts\python.exe scripts\host_gate.py --json > gate.json
 ```
 
-`--json` exists so nothing has to be read off a terminal. Exit code: `0` when no check
-FAILs, `1` when one does. A SKIP is a boundary (no docker here, flag not given), never
-a pass. Read `gate.json` — every row carries `status`, `detail` and the `doc` section it
+PowerShell needs the `.\` prefix on a relative executable path — `venv\Scripts\python.exe` on its own
+is a command name, not a path, and errors before the script starts. `Test-Path .\.venv\Scripts\python.exe`
+says whether the venv is where you think it is.
+
+With `--json` the rows go to stdout (so the file is pure JSON) and the **banner, the wall time and the
+tally go to stderr** — the terminal is never blank, and `gate.json` stays machine-readable. Exit code:
+`0` when no check FAILs, `1` when one does. A SKIP is a boundary (no docker here, flag not given),
+never a pass. Read `gate.json` — every row carries `status`, `detail`, `secs` and the `doc` section it
 answers. Do not summarise a run from the exit code.
+
+Subprocesses are launched with `cwd` set to the repo root, so `docker compose` answers about **this**
+repo's compose file whatever directory you invoked the gate from. Docker Desktop has to be running
+for anything service-shaped to be measured.
+
+### If it finished instantly, it measured nothing
+
+A real host run costs tens of seconds: mypy ~15–25 s, the suite ~40–60 s, the five rehearsals
+~10–20 s. The gate prints `wall N.Ns` and a per-check `(N.Ns)`, and `-v` echoes every subprocess with
+its exit code and cost. Run that you can diagnose in five seconds:
+
+```powershell
+Get-Command python | Select-Object -Expand Source     # a Store stub? wrong python
+.\.venv\Scripts\python.exe -V                          # 3.12.x?
+.\.venv\Scripts\python.exe -m mypy --version           # does this interpreter have mypy?
+.\.venv\Scripts\python.exe -m ruff --version           # …and ruff?
+.\.venv\Scripts\python.exe scripts\host_gate.py --only type_gate,lint,rehearsals   # 30 s, no suite
+```
+
+The gate also says it out loud: `HOLLOW RUN: 0 of N checks measured anything` when nothing was
+measured, and `WARN every local check SKIPped: this python has no mypy / ruff / pytest in it` when
+the interpreter is the problem. An empty `gate.json` (0 bytes) means the script produced no stdout at
+all — python never started, or it died before printing; the traceback is on the console, not in the
+file.
 
 Useful shapes:
 
-```bash
-python scripts/host_gate.py --fast              # gates + services + logs; skips the full suite
-python scripts/host_gate.py --only compose_services,helper_mode,rag_sidecars,studio
-python scripts/host_gate.py --emulate           # drive read-only slash commands in the container
-python scripts/host_gate.py --since 15m --json  # shorter log window
+```powershell
+.\.venv\Scripts\python.exe scripts\host_gate.py --fast             # gates + services + logs, no suite
+.\.venv\Scripts\python.exe scripts\host_gate.py --only compose_services,helper_mode,rag_sidecars,studio
+.\.venv\Scripts\python.exe scripts\host_gate.py --emulate        # read-only slash commands in the container
+.\.venv\Scripts\python.exe scripts\host_gate.py --since 15m --json
+.\.venv\Scripts\python.exe scripts\host_gate.py -v               # what actually ran, and what it cost
 ```
 
 Mutating checks are **opt-in and need the user's go-ahead** before you pass the flag:

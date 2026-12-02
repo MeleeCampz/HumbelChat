@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -64,6 +66,7 @@ def stub(gate: hg.Gate, *, rc: int = 0, out: str = "", err: str = "",
 
     def fake_run(argv, *, timeout: int = 600):
         calls.append(("run", *argv))
+        gate._trace(list(argv), rc, time.monotonic())   # same bookkeeping the real seam does
         return rc, out, err
 
     def fake_http(url, *, method: str = "GET", body: bytes | None = None, timeout: int = 12):
@@ -702,6 +705,126 @@ class TestARun:
         counts = hg.tally([hg.Result("a", "PASS"), hg.Result("b", "FAIL"),
                            hg.Result("c", "SKIP"), hg.Result("d", "INFO")])
         assert counts == {"PASS": 1, "FAIL": 1, "SKIP": 1, "INFO": 1}
+
+
+class TestWhatARunSaysAboutItself:
+    """The failure this kit can produce that looks like success: a run that measured nothing and
+    returned 0. Every line here is about making that visible on the screen."""
+
+    def _main(self, monkeypatch, capsys, statuses, argv):
+        monkeypatch.setattr(hg, "CHECKS", tuple(
+            hg.Check(n, "x", lambda g, n=n, s=st: hg.Result(n, s, "fixture reason"))
+            for n, st in statuses))
+        code = hg.main(argv)
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    def test_the_banner_says_what_interpreter_and_how_long(self, monkeypatch, capsys):
+        _code, out, _err = self._main(monkeypatch, capsys, [("type_gate", "PASS")], [])
+        assert "python 3." in out and "wall " in out and "repo " in out
+        assert "(0." in out, "a per-check cost should be printed: 'instant' has to be data, not vibes"
+
+    def test_a_run_that_measured_nothing_says_HOLLOW_RUN(self, monkeypatch, capsys):
+        _code, out, _err = self._main(monkeypatch, capsys,
+                                      [("type_gate", "SKIP"), ("helper_mode", "SKIP"),
+                                       ("logs_quiet", "SKIP")], [])
+        assert "HOLLOW RUN: 0 of 3 checks measured anything" in out
+        assert "not a pass and not a failure" in out
+
+    def test_local_checks_all_skipping_points_at_the_venv(self, monkeypatch, capsys):
+        """type_gate / lint / suite / rehearsals all SKIPping has one common cause: this python is
+        not the repo's .venv. The gate now says the cause, not just the fact."""
+        _code, out, _err = self._main(monkeypatch, capsys,
+                                      [(n, "SKIP") for n in hg.LOCAL_CHECKS] + [("helper_mode", "PASS")],
+                                      [])
+        assert "every local check SKIPped" in out and "mypy / ruff / pytest" in out
+        assert "HOLLOW RUN" not in out, "a service passed: it is a partial run, not an empty one"
+
+    def test_an_interpreter_that_is_not_the_shipped_one_is_named(self, monkeypatch, capsys):
+        monkeypatch.setattr(hg, "TARGET_PYTHON", (3, 99))
+        _code, out, _err = self._main(monkeypatch, capsys, [("type_gate", "PASS")], [])
+        assert "is not the deployment's 3.99" in out and "python:3.12-slim" in out
+
+    def test_the_shipped_interpreter_gets_no_warning(self, monkeypatch, capsys):
+        monkeypatch.setattr(hg, "TARGET_PYTHON", sys.version_info[:2])
+        _code, out, _err = self._main(monkeypatch, capsys, [("type_gate", "PASS")], [])
+        assert "not the deployment's" not in out
+
+    def test_json_keeps_stdout_machine_readable_and_the_banner_goes_to_stderr(self, monkeypatch, capsys):
+        """`--json > gate.json` must not be a silent terminal: the file gets the rows, the screen
+        gets the interpreter, the wall time and the tally."""
+        code, out, err = self._main(monkeypatch, capsys, [("type_gate", "PASS"), ("helper_mode", "SKIP")],
+                                    ["--json"])
+        rows = json.loads(out)                     # stdout parses, cleanly
+        assert [r["name"] for r in rows] == ["type_gate", "helper_mode"]
+        assert code == 0
+        assert "wall " in err and "PASS 1" in err and "SKIP 1" in err
+
+    def test_each_check_carries_a_measured_cost(self, monkeypatch):
+        import time as _t
+
+        def slow(_g):
+            _t.sleep(0.05)
+            return hg.Result("slow", "PASS")
+
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("slow", "x", slow),))
+        res = hg.run_checks(hg.Gate(hg.Options(), root=pathlib.Path(".")))
+        assert res[0].secs > 0.04, "no measurement, no 'instant' detection"
+
+    def test_verbose_echoes_every_subprocess_it_ran(self, tmp_path, capsys):
+        gate = make_gate(tmp_path, verbose=True)
+        stub(gate, out="All checks passed!")
+        hg.check_lint(gate)
+        err = capsys.readouterr().err
+        assert "$ " in err and "exit 0" in err and "in 0." in err
+
+    def test_without_verbose_the_gate_stays_quiet(self, tmp_path, capsys):
+        gate = make_gate(tmp_path)
+        stub(gate, out="All checks passed!")
+        hg.check_lint(gate)
+        assert capsys.readouterr().err == ""
+
+    def test_the_gate_runs_its_subprocesses_at_the_repo_root(self, tmp_path):
+        r"""`docker compose` answers about the compose file in its WORKING directory. Running the
+        gate from C:\Users\Tobias must still measure THIS repo's stack, so the seam sets cwd."""
+        gate = make_gate(tmp_path)
+        seen: list[str] = []
+        real = subprocess.run
+
+        def spy(cmd, **kw):
+            seen.append(kw["cwd"])
+            return real(["true"], capture_output=True, text=True, timeout=10)
+
+        subprocess.run = spy  # type: ignore[assignment]
+        try:
+            gate.run(["docker", "compose", "ps"])
+        finally:
+            subprocess.run = real  # type: ignore[assignment]
+        assert seen == [str(tmp_path)]
+
+
+class TestTheSourceOfTheGateIsClean:
+    def test_compiling_the_gate_emits_no_syntax_warning(self):
+        """The docstring carries Windows paths (`C:\\Repos`). A non-raw docstring turns `\\R` into a
+        SyntaxWarning printed on EVERY run — the first version of this file did exactly that, and a
+        gate that opens with a warning looks broken even when it is not."""
+        import warnings
+        source = (ROOT / "scripts" / "host_gate.py").read_text(encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            compile(source, "scripts/host_gate.py", "exec", dont_inherit=True)
+
+    def test_the_docstring_tells_a_windows_reader_which_interpreter_to_use(self):
+        import ast
+        doc = ast.get_docstring(ast.parse(
+            (ROOT / "scripts" / "host_gate.py").read_text(encoding="utf-8")))
+        assert doc and ".venv" in doc and "python:3.12-slim" in doc
+        assert "HOLLOW RUN" in doc, "the doc must say what an instant run means"
+
+    def test_the_skill_gives_the_windows_recipe(self):
+        skill = (ROOT / ".agents" / "skills" / "live-checkpoints" / "SKILL.md").read_text(encoding="utf-8")
+        assert r".\.venv\Scripts\python.exe" in skill
+        assert "HOLLOW RUN" in skill and "Get-Command python" in skill
 
 
 # ───────────────────── the registry: every check answers a real section ─────────────────────

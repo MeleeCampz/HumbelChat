@@ -347,9 +347,9 @@ Measured here, in the sandbox, where the host half cannot exist:
 | `compose_services`, `helper_mode`, `rag_sidecars`, `studio`, all log checks, both container probes | **SKIP**, each with the boundary named (no host Docker daemon; the helper is not listening; no shutdown in the window) |
 | `helper_malformed` | **SKIP** — refuses to POST at an endpoint that owns a card without `--allow-helper-post` |
 | `emulated_commands` | **SKIP** — opt-in, `--emulate` |
-| suite on this trunk | **PASS** (2 498 tests, +110 from `tests/test_host_gate.py` and the skill guards) |
+| suite on this trunk | **PASS** (2 511 tests, +123 from `tests/test_host_gate.py` and the skill guards) |
 
-`tests/test_host_gate.py` is what keeps the kit honest offline: 102 tests that drive every check
+`tests/test_host_gate.py` is what keeps the kit honest offline: 115 tests that drive every check
 through fixtures — the log shapes, the helper JSON shapes, the rehearsal tallies — plus the
 refusal itself (each mutating docker verb refused by name; a POST at `/mode` returning `None` with
 a reason), and three registry guards: every check names a doc that exists, the four `QUIET_LINES_B`
@@ -357,5 +357,19 @@ still appear in the production files that produce them, and the `NEEDS A PERSON`
 the nine things a terminal cannot see. `scripts/host_gate.py` is omitted from the coverage surface
 by name (`pyproject.toml`), next to `coverage_floors.py` and `type_gate.py`, for the reason those
 two are omitted: its tests drive it in-process and a real run is a subprocess on another machine.
+
+**§8, written after the first attempt on the host produced a 0-byte `gate.json`.** A run now
+describes itself. The banner names the interpreter (`python 3.12.x  C:\…\.venv\Scripts\python.exe`),
+the repo root, the number of checks and the **wall time**; every row carries a measured cost and a
+`secs` field in `--json`; `-v` echoes every subprocess with its exit code and its cost; and a run that
+measured nothing prints `HOLLOW RUN: 0 of N checks measured anything`, naming the cause when the local
+gates all skip (`this python has no mypy / ruff / pytest in it`). `--json` keeps stdout a pure JSON
+array and sends the banner and the tally to **stderr**, so `--json > gate.json` is never a blank
+terminal — an empty `gate.json` now means the script never started, and the console says so. The
+interpreter is named because the deployment is `python:3.12-slim` while the sweep has been
+type-checking on 3.14: run it on anything else and the gate warns on the same screen. Subprocesses are
+launched with `cwd` at the repo root, so `docker compose` always answers about *this* compose file.
+Three tests pin this, one of which fails if the file ever reintroduces a `SyntaxWarning` — the Windows
+paths in a non-raw docstring did exactly that, printing a warning on every run.
 
 

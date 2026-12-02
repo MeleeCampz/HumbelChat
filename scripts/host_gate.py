@@ -1,13 +1,30 @@
 #!/usr/bin/env python3
-"""Run the sweep's HOST-SIDE half in one command (quality sweep P16).
+r"""Run the sweep's HOST-SIDE half in one command (quality sweep P16).
 
 Run:  python scripts/host_gate.py                 # from the repo root, in the Windows .venv
       python scripts/host_gate.py --fast          # skip the pytest suite (everything else runs)
       python scripts/host_gate.py --json          # machine-readable results
       python scripts/host_gate.py --only logs_shutdown,helper_mode
+      python scripts/host_gate.py -v              # echo every subprocess: command, exit, seconds
       python scripts/host_gate.py --emulate            # drive read-only slash commands in the container
       python scripts/host_gate.py --allow-restart      # unlocks `docker compose restart bot`
       python scripts/host_gate.py --allow-helper-post  # unlocks malformed-body POSTs to the helper
+
+ON THE HOST (Windows PowerShell, the repo's OWN interpreter — the deployment is `python:3.12-slim`):
+
+      cd C:\Repos\GitHub_Me\HumbelChat
+      .\.venv\Scripts\python.exe scripts\host_gate.py
+      .\.venv\Scripts\python.exe scripts\host_gate.py --json > gate.json
+
+The second form sends the rows to a file and the banner + wall time + tally to STDERR, so the
+terminal is never blank and `gate.json` stays pure JSON. Subprocesses run at the REPO ROOT (`cwd` is
+set), so `docker compose` answers about this repo's compose file whatever directory you invoked from.
+A real run costs tens of seconds (mypy ~15-25 s, the suite ~40-60 s, five rehearsals ~10-20 s);
+`-v` makes that visible per subprocess. A run that costs ~0 s and prints `HOLLOW RUN` measured
+nothing — the usual causes are the wrong python (the Microsoft Store stub, or a global interpreter
+with no mypy/ruff/pytest), Docker Desktop not running, or the stack not up. The banner names the
+interpreter, the repo root and the wall time, and warns when the interpreter is not the one the
+container runs on.
 
 WHY THIS EXISTS
 ---------------
@@ -55,6 +72,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -132,13 +150,16 @@ class Result:
     status: str          # PASS | FAIL | SKIP | INFO
     detail: str = ""
     doc: str = ""
+    secs: float = 0.0    # measured, so a run that did nothing is VISIBLE as data
 
-    def line(self) -> str:
+    def line(self, *, timing: bool = False) -> str:
         out = f"  {self.status:5}  {self.name}"
         if self.detail:
             out += f"  — {self.detail}"
         if self.doc:
             out += f"   [{self.doc}]"
+        if timing and self.secs:
+            out += f" ({self.secs:.1f}s)"
         return out
 
 
@@ -160,6 +181,7 @@ class Options:
     suite: bool = True
     emulate: bool = False
     allow_chat: bool = False
+    verbose: bool = False
     allow_restart: bool = False
     allow_helper_post: bool = False
     log_since: str = "30m"
@@ -184,15 +206,25 @@ class Gate:
         cmd = list(argv)
         _refuse_mutating_docker(cmd, self.opts)
         try:
+            started = time.monotonic()
             proc = subprocess.run(
                 cmd, cwd=str(self.root), capture_output=True, text=True, timeout=timeout,
                 encoding="utf-8", errors="replace",
             )
         except FileNotFoundError as exc:
+            self._trace(cmd, 127, started)
             return 127, "", f"command not found: {exc}"
         except subprocess.TimeoutExpired:
             return 124, "", f"timed out after {timeout}s: {' '.join(cmd)}"
+        self._trace(cmd, proc.returncode, started)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    def _trace(self, cmd: Sequence[str], rc: int, started: float) -> None:
+        """--verbose: every subprocess the gate ran, with its exit code and cost. The answer to
+        "that finished instantly, did it do ANYTHING?" — a real host run is dozens of seconds."""
+        if self.opts.verbose:
+            print(f"    $ {' '.join(cmd)}  ->  exit {rc} in {time.monotonic() - started:.1f}s",
+                  file=sys.stderr, flush=True)
 
     def python_probe(self, source: str, *, timeout: int = 120) -> tuple[int, str, str]:
         """Run a snippet in THIS interpreter (the host venv), against the repo root."""
@@ -894,8 +926,11 @@ def run_checks(g: Gate, only: Sequence[str] = (), *, with_suite: bool = True) ->
         if chk.name == "suite" and not with_suite:
             results.append(Result("suite", "SKIP", "skipped by --fast", chk.doc))
             continue
+        started = time.monotonic()
         try:
-            results.append(chk.fn(g))
+            res = chk.fn(g)
+            res.secs = time.monotonic() - started
+            results.append(res)
         except PermissionError as exc:          # noqa: BLE001 — a refusal is a RESULT, not a crash
             results.append(Result(chk.name, "SKIP", str(exc), chk.doc))
         except Exception as exc:                # noqa: BLE001 — one unreachable service must not end the run
@@ -909,6 +944,42 @@ def tally(results: Iterable[Result]) -> dict[str, int]:
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
     return counts
+
+
+#: The interpreter the deployment runs on (`Dockerfile`: `FROM python:3.12-slim`). A type gate or a
+#: suite run on any other interpreter is a DIFFERENT measurement, and §6 of the sweep report says so;
+#: the gate now says it too, on the same screen.
+TARGET_PYTHON = (3, 12)
+
+#: The checks that measure this interpreter instead of a service. If all of them SKIP, the script is
+#: not running in the project venv — which is the usual reason a "run" finished instantly.
+LOCAL_CHECKS = ("type_gate", "lint", "suite", "rehearsals")
+
+
+def _run_notes(gate: Gate, results: list[Result], wall: float) -> list[str]:
+    """What this run actually measured, said before the table. An empty-looking run should be
+    self-diagnosing: interpreter, repo root, wall time, and what the SKIPs mean."""
+    notes = [f"python {sys.version.split()[0]}  {sys.executable}",
+             f"repo {gate.root}  checks {len(results)}  wall {wall:.1f}s"]
+    here = sys.version_info[:2]
+    if here != TARGET_PYTHON:
+        notes.append(f"WARN interpreter {here[0]}.{here[1]} is not the deployment's "
+                     f"{TARGET_PYTHON[0]}.{TARGET_PYTHON[1]} (Dockerfile: python:3.12-slim) — the type "
+                     f"gate and the suite are measuring an interpreter the bot does not run on")
+    if results and not any(r.name in LOCAL_CHECKS and r.status != "SKIP" for r in results) \
+            and any(r.name in LOCAL_CHECKS for r in results):
+        notes.append("WARN every local check SKIPped: this python has no mypy / ruff / pytest in it, "
+                     "or it is not the repo's .venv. Check `python -V` and "
+                     r"`Test-Path .venv\Scripts\python.exe`")
+    if results and not any(r.status != "SKIP" for r in results):
+        notes.append(f"HOLLOW RUN: 0 of {len(results)} checks measured anything. That is not a pass and "
+                     f"not a failure — read the SKIP reasons (no docker daemon here, stack not up, "
+                     f"or wrong python)")
+    if gate.ps_exit is not None:
+        notes.append(f"`docker compose ps` exit {gate.ps_exit}: "
+                     f"{len(gate.compose_rows())} container(s)"
+                     + (f" — {gate.ps_error}" if gate.ps_error else ""))
+    return notes
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -930,6 +1001,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--expect-traceback", action="append", default=[],
                    help="a traceback fragment this repo KNOWS to be benign (repeatable; each one is "
                         "printed in the run, so an acknowledgement is never silent)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="echo every subprocess (command, exit code, seconds) to stderr. Use it once "
+                        "to see what a real run costs; a run that costs ~0s measured nothing")
     return p
 
 
@@ -943,23 +1017,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         emulate=args.emulate,
         allow_chat=args.allow_chat,
         expected_tracebacks=tuple(args.expect_traceback),
+        verbose=args.verbose,
     )
     gate = Gate(opts)
     only = [s.strip() for s in args.only.split(",") if s.strip()]
+    started = time.monotonic()
     results = run_checks(gate, only, with_suite=opts.suite)
+    notes = _run_notes(gate, results, time.monotonic() - started)
+    counts = tally(results)
+    counts_line = (f"PASS {counts.get('PASS', 0)}   FAIL {counts.get('FAIL', 0)}   "
+                   f"SKIP {counts.get('SKIP', 0)}   INFO {counts.get('INFO', 0)}")
 
     if args.json:
+        # stdout stays a pure JSON array so it can be redirected into a file; the banner and the
+        # tally go to STDERR, so `--json > gate.json` is never a silent terminal.
         print(json.dumps([r.__dict__ for r in results], indent=2))
+        for note in notes:
+            print(note, file=sys.stderr)
+        print(counts_line, file=sys.stderr)
     else:
         print(f"\nhost gate — {gate.root}")
-        print(f"  python {sys.version.split()[0]}  interpreter {sys.executable}")
+        for note in notes:
+            print(f"  {note}")
         if opts.expected_tracebacks:
             print(f"  acknowledged tracebacks: {list(opts.expected_tracebacks)}")
+        print()
         for r in results:
-            print(r.line())
-        counts = tally(results)
-        print(f"\n  PASS {counts.get('PASS', 0)}   FAIL {counts.get('FAIL', 0)}   "
-              f"SKIP {counts.get('SKIP', 0)}   INFO {counts.get('INFO', 0)}")
+            print(r.line(timing=True))
+        print()
+        print(f"  {counts_line}")
         print("\n  NEEDS A PERSON (a green run here does not cover these):")
         for label, doc in NEEDS_A_PERSON:
             print(f"    - {label}   [{doc}]")
