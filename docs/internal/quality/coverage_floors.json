@@ -25,7 +25,7 @@
       "floor_pct": 81.5,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 81.5,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -44,7 +44,7 @@
       "floor_pct": 93.6,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 93.63,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -60,7 +60,7 @@
       "floor_pct": 98.5,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 98.54,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -83,7 +83,7 @@
       "floor_pct": 91.5,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 91.52,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -100,7 +100,7 @@
       "floor_pct": 98.5,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 98.53,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -119,7 +119,7 @@
       "floor_pct": 91.8,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 91.82,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -138,7 +138,7 @@
       "floor_pct": 92.8,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 92.76,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -158,7 +158,7 @@
       "floor_pct": 88.4,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 88.44,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -182,7 +182,7 @@
       "floor_pct": 87.6,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 87.61,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -201,7 +201,7 @@
       "floor_pct": 85.7,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 85.73,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -223,7 +223,7 @@
       "floor_pct": 92.3,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 92.27,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },
@@ -249,7 +249,7 @@
       "floor_pct": 89.0,
       "last_verified": {
         "at": "2026-12-03",
-        "rev": "15fd9f2",
+        "rev": "410fdf4",
         "coverage_pct": 89.03,
         "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
       },

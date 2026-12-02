@@ -877,6 +877,11 @@ def check_perms_table(g: Gate) -> Result:
     if rc == 127 or "no such service" in (out + err).lower():
         return Result("perms_table", "SKIP", "cannot exec into the bot container from here",
                       "P14_live_checkpoint §8")
+    if rc and not g.compose_rows():
+        # The stack reported nothing: there is no container to exec into, which is not a verdict about
+        # the table. On a host where compose answers and `bot` is missing, the probe's own words show.
+        return Result("perms_table", "SKIP", "no containers are reported, so there is no bot container "
+                      "to exec into", "P14_live_checkpoint §8")
     m = re.search(r"not a real discord\.Permissions attribute:\s*(\[.*\])", out)
     if not m:
         return Result("perms_table", "SKIP", f"probe printed no answer (exit {rc}): {(err or out)[:160]}",
@@ -896,6 +901,9 @@ def check_anchor_shape(g: Gate) -> Result:
     if rc == 127 or "no such service" in (out + err).lower():
         return Result("anchor_shape", "SKIP", "cannot exec into the bot container from here",
                       "P14_live_checkpoint §7")
+    if rc and not g.compose_rows():
+        return Result("anchor_shape", "SKIP", "no containers are reported, so there is no bot container "
+                      "to exec into", "P14_live_checkpoint §7")
     n_anchors, n_legacy, per_name = parse_anchor_probe(out)
     if n_anchors is None:
         return Result("anchor_shape", "SKIP", f"probe printed no answer (exit {rc}): {(err or out)[:160]}",
