@@ -205,7 +205,7 @@ interpreter it runs under (`--python-version`, which stdlib stubs it reads):
 
 | claim | measured on | is that the deployment? |
 |---|---|---|
-| `2562 passed` | sandbox Python 3.14, pytest 9.2.0 (pyproject pins 9.1.1) | no |
+| `2575 passed` | sandbox Python 3.14, pytest 9.2.0 (pyproject pins 9.1.1) | no |
 | `mypy: 0 errors over 66 files` | sandbox Python 3.14, mypy 2.3.1 | no |
 | `Success: no issues found` with `--python-version=3.12` | sandbox mypy 2.3.1 against a 3.12 **target** | close, and not the same as mypy running inside 3.12 |
 | `perms_table`, `anchor_shape`, index coverage, the six log checks | the container's own interpreter and the host's own files | **yes** |
@@ -224,7 +224,7 @@ relies on. Written as a **candidate**, because nothing has measured it.
 
 | gate | where it runs | state |
 |---|---|---|
-| pytest | sandbox + host `.venv` | 2562 passed here (was 2518 at `15fd9f2`) |
+| pytest | sandbox + host `.venv` | 2575 passed here (was 2518 at `15fd9f2`) |
 | ruff | sandbox + host | clean |
 | type gate | sandbox clean (3.14, and clean again at `--python-version=3.12`); **host: never ran** | §6 |
 | coverage floors | `scripts/coverage_floors.py` | all held; P10 81.5 (was 80.9), P13 98.5 (was 98.4), swept total 90.03% |

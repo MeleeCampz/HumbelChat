@@ -404,7 +404,7 @@ Tally: **PASS 9 FAIL 3 SKIP 5 INFO 3, wall 9.6 s.**
 | check | host | sandbox |
 |---|---|---|
 | `type_gate` | **FAIL — verdict: 1 error(s)** at **0.11 s** | clean on 3.14 with the same mypy 2.3.1; `mypy --python-version=3.12` is clean too |
-| `suite` | **FAIL — 0 passed** at **0.05 s** | 2 573 passed |
+| `suite` | **FAIL — 0 passed** at **0.05 s** | 2 575 passed |
 | `rehearsals` | **FAIL** — all five, each `exit 1`, 0.80 s total | all five rehearsals pass |
 
 **Why the first two attempts on the host printed nothing at all.** `.\.venv\Scripts\python.exe -V` wrote
@@ -452,14 +452,14 @@ the committed file is byte-identical to what the writer produces.
 **Still open — and it is not a type error** (P17 §6). Nothing the host measured showed one: the
 `1 error(s)` was `No module named mypy`, and `mypy --python-version=3.12` on the pinned set is clean.
 The open item is that **the host's static half has never run** — `type_gate` and `suite` never ran,
-`lint` SKIPped — so "mypy: 0 errors over 66 files" is a Python 3.14 statement and "2 573 passed" is a
+`lint` SKIPped — so "mypy: 0 errors over 66 files" is a Python 3.14 statement and "2 575 passed" is a
 Python 3.14 / pytest 9.2.0 statement (pyproject pins 9.1.1). Neither has been measured on the machine
 the bot ships from. The command that closes it is `P17_live_checkpoint.md` §7. If a real 3.12 run does
 report something, `main.py`'s `DEFAULT_IMAGE_MODEL` (`str | None` handed to `openai.AsyncOpenAI(model=…)`)
 is the likely site, and the two repairs there — a guard at the call site, or a narrower annotation in
 the owner's `config/settings.py` — are not equivalent.
 
-**Standing after P17:** `pytest` 2 573 · `ruff` clean · type gate clean here (3.14, and at a 3.12 target)
+**Standing after P17:** `pytest` 2 575 · `ruff` clean · type gate clean here (3.14, and at a 3.12 target)
 / **host: never ran** · 12 coverage floors held (P10 81.5, P13 98.5, swept total 90.03%) · five
 rehearsals green · `host_gate` green on the host's stack (4 containers, helper `mode=rag`, both RAG
 sidecars, index 6023/6023, no tracebacks, perms table and anchor shape resolved against the container's

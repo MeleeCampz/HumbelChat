@@ -139,7 +139,7 @@ This is the part of "the suite passes" that a reader needs before believing it a
 | the host `.venv` today | 3.12.3 | — | — | 9.1.1 ✓ |
 | the container the bot ships in | `python:3.12-slim` | not installed (runtime image) | not installed | not installed |
 
-So: **2562 passed** is a Python 3.14 / pytest 9.2.0 statement. `Success: no issues found in 66 source
+So: **2575 passed** is a Python 3.14 / pytest 9.2.0 statement. `Success: no issues found in 66 source
 files` is a Python 3.14 statement, and it is also clean with `--python-version=3.12` on the pinned
 mypy — which is a *target-version* statement, not the same thing as running mypy inside 3.12. Neither
 has been measured on the host.
