@@ -956,11 +956,61 @@ TARGET_PYTHON = (3, 12)
 LOCAL_CHECKS = ("type_gate", "lint", "suite", "rehearsals")
 
 
+def _venv_notes(root: pathlib.Path, executable: str) -> list[str]:
+    """Notes about the folder this repo keeps its interpreter in, printed with the run.
+
+    Measured on the host 2026-12-02: `\\.venv\\Scripts\\python.exe -V` printed NOTHING and exited at
+    once, so a gate run looked like it had finished instantly. The folder explained it — `.venv`
+    carried a Windows venv (`Scripts/`, Sep–Oct) AND a Unix one (`bin/python` -> a path that exists
+    only inside the sandbox), because an agent sharing the host's working tree had run a `venv` create
+    into it. A launcher whose base interpreter is gone fails without a word. A run that cannot be
+    seen failing has to describe the shape of the thing it is running on."""
+    venv = root / ".venv"
+    if not venv.is_dir():
+        return ["  no .venv in this repo: the local checks run on the interpreter you invoked"]
+    notes: list[str] = []
+    scripts, unix = venv / "Scripts", venv / "bin"
+    if scripts.is_dir() and unix.is_dir():
+        link = unix / "python"
+        if link.is_symlink() and not link.exists():
+            notes.append(f"  WARN {link} is a link to {link.resolve()} which does not exist on this "
+                         "machine")
+        notes.append("  WARN .venv carries TWO venv layouts in one folder (Scripts/ and bin/): a tool "
+                     "from the other side of the mount ran `python -m venv` into the host's own venv. "
+                     "That can leave the launcher pointing at an interpreter that is not installed, and "
+                     "that fails silently — no output, instant exit. Rebuild it: "
+                     r"Remove-Item -Recurse -Force .\.venv; py -3.12 -m venv .venv")
+    win_py = scripts / "python.exe"
+    exe = pathlib.Path(executable)
+    if win_py.is_file():
+        try:
+            same = win_py.resolve() == exe.resolve()
+        except OSError:
+            same = False
+        if not same:
+            notes.append(f"  note this run is NOT .venv's python: it is {exe}, and the local checks "
+                         "(lint especially) run on what THAT interpreter has installed")
+    elif unix.is_dir() and not scripts.is_dir():
+        notes.append("  WARN .venv has no Scripts/python.exe — it is a Unix-layout venv, which cannot "
+                     "be the one a Windows host runs")
+    cfg = venv / "pyvenv.cfg"
+    if cfg.is_file():
+        m = re.search(r"version_info\s*=\s*(\d+)\.(\d+)", cfg.read_text(encoding="utf-8",
+                                                                         errors="replace"))
+        if m and exe.name.lower().startswith("python") and venv in exe.parents:
+            claimed = f"{m.group(1)}.{m.group(2)}"
+            if not sys.version.split()[0].startswith(claimed + "."):
+                notes.append(f"  WARN pyvenv.cfg says version_info {claimed} but the interpreter "
+                             f"answering inside .venv is {sys.version.split()[0]}")
+    return notes
+
+
 def _run_notes(gate: Gate, results: list[Result], wall: float) -> list[str]:
     """What this run actually measured, said before the table. An empty-looking run should be
     self-diagnosing: interpreter, repo root, wall time, and what the SKIPs mean."""
     notes = [f"python {sys.version.split()[0]}  {sys.executable}",
              f"repo {gate.root}  checks {len(results)}  wall {wall:.1f}s"]
+    notes += _venv_notes(gate.root, sys.executable)
     here = sys.version_info[:2]
     if here != TARGET_PYTHON:
         notes.append(f"WARN interpreter {here[0]}.{here[1]} is not the deployment's "

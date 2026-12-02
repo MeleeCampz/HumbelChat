@@ -275,6 +275,13 @@ fast-forward whenever you want it.
 still names the sweep's base `49b648a`, so both ends of the sweep already have names and both are
 recoverable.
 
+**Status update, 2026-12-02 (§12): the runbook has been run.** The kit measured the host stack for
+the first time — 4 containers, the gpu-switch helper in `rag` mode with both RAG sidecars answering,
+Studio reachable with its model loaded, and the log-shape checks clean. The decision to hold `main`
+stands, but the reason changed: not "no live evidence", now "three checks FAIL on the deployment
+interpreter" (`type_gate`, `suite`, `rehearsals`). §12 records what passed, what failed and what has
+to be read out of the next `--json` run before a fast-forward is worth doing.
+
 ### Runbook, when you want it
 
 Live evidence first (host — the sandbox cannot reach Docker). Since P16 this starts with one
@@ -371,5 +378,37 @@ type-checking on 3.14: run it on anything else and the gate warns on the same sc
 launched with `cwd` at the repo root, so `docker compose` always answers about *this* compose file.
 Three tests pin this, one of which fails if the file ever reintroduces a `SyntaxWarning` — the Windows
 paths in a non-raw docstring did exactly that, printing a warning on every run.
+
+## 12. The first host run, and the interpreter it exposed
+
+`py -3.12 scripts\host_gate.py` on the deployment machine (Docker Desktop up), 2026-12-02. Read off the
+console; the exact strings come from the next `--json` run.
+
+**Measured green on the host** — the half this sweep could never measure from a sandbox:
+`compose_services` (4 containers) · `helper_mode` (`mode=rag`, `reranker=True`) · `rag_sidecars`
+(reranker-llama:8009 up, embedder up) · `studio` (`host.docker.internal:8888/v1`, model loaded) ·
+`logs_quiet` · `legacy_anchor_log` · `logs_import_shape` · `logs_image_payload` · `logs_tracebacks` ·
+`perms_table` (8 CHECKS names resolve) · `anchor_shape` (6 anchors, all typed) · `helper_malformed`
+INFO. **Skipped as boundaries:** `lint` (no ruff in the interpreter used), `logs_shutdown`,
+`logs_fill_counts`, `emulated_commands`, `restart_shutdown`.
+
+**Three failures, all of them real findings** (backlog #105):
+
+| check | host | sandbox |
+|---|---|---|
+| `type_gate` | **FAIL — verdict: 1 error** on Python 3.12.3 | clean on 3.14 with the **same mypy 2.3.1**; `mypy --python-version=3.12` here is also clean, so the version flag alone does not explain it |
+| `suite` | **FAIL** | 2 511 passed |
+| `rehearsals` | **FAIL** — `scripts/qa_p5_session_rehearsal.py` exit 1 | all five rehearsals pass |
+
+**Why the first two attempts on the host printed nothing at all.** `.\.venv\Scripts\python.exe -V` wrote
+0 bytes to `vtest.log` while `py -3.12 -V` wrote `Python 3.12.3`: the repo's `.venv` held **two venvs in
+one folder** — the host's Windows one (`Scripts/`) and a Unix one (`bin/python` → a path that exists
+only inside the agent sandbox, and no longer there), created by an agent running `venv` into the shared
+working tree. `pyvenv.cfg` claims `version_info = 3.12.12`; the base install answering is 3.12.3. A
+launcher whose base interpreter is gone exits instantly and prints nothing. `AGENTS.md` now carries the
+rule (`.venv` belongs to the host; agents never create a venv inside the repo), the skill carries the
+rebuild recipe, and `_venv_notes` prints the folder's shape in every run's banner. This is the same
+lesson as the interpreter warning, one layer down: **a gate that measures the wrong environment is
+worse than no gate, because it looks like an answer.**
 
 

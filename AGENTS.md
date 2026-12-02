@@ -98,6 +98,22 @@ Two physical cards, two backends — **never mix them up**:
   the user to run host-side commands (`docker compose up -d --build`, GPU
   exposure, …).
 
+## `.venv` belongs to the host (shared-working-tree hazard)
+
+The sandbox mounts the host's working tree, so a virtualenv created **inside the repo** from the
+sandbox lands in the same folder as the host's `.venv`. On 2026-12-02 that left the host with **two
+venv layouts in one directory** (`Scripts/` from Windows, `bin/python` → a path that only exists in
+the sandbox), and `.venv\Scripts\python.exe` then exited at once **printing nothing** — indistinguishable
+from "the script finished instantly". Rules:
+
+- run this repo's tooling in the sandbox on the sandbox's own interpreter (`python3`), never with
+  `uv venv` / `python -m venv` inside the repo;
+- if a venv is genuinely needed here, put it **outside** the repo (`$HOME/…`), not in `.venv`;
+- `scripts/host_gate.py` prints the shape of `.venv` in its banner (two layouts, a dangling
+  `bin/python` with its target named, a run that is not the venv's python, a `pyvenv.cfg` that
+  disagrees with the interpreter inside it), so this failure mode is visible instead of silent;
+- the host owns `.venv` — rebuilding it is the user's command to run, not the agent's.
+
 ## Backlog workflow
 
 - **`.pi/backlog.md` is the single task list.** The user drives work with "Backlog reference —

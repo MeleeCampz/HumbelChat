@@ -69,6 +69,33 @@ the interpreter is the problem. An empty `gate.json` (0 bytes) means the script 
 all — python never started, or it died before printing; the traceback is on the console, not in the
 file.
 
+### If `python -V` prints *nothing*, the `.venv` is contaminated
+
+Measured on this host 2026-12-02: `.\.venv\Scripts\python.exe -V` printed no version and no error and
+exited at once, so a gate run looked like it had finished instantly. The folder told the story — the
+repo's `.venv` held **two venvs in one directory**: the host's Windows one (`Scripts/`) and a **Unix**
+one (`bin/python` → a path inside the agent sandbox that no longer exists), because an agent that
+shares this working tree ran a `venv` create into it. A launcher whose base interpreter is gone says
+nothing at all. The gate now prints this on the same screen as the run:
+
+```
+WARN …/.venv/bin/python is a link to /home/agent/… which does not exist on this machine
+WARN .venv carries TWO venv layouts in one folder (Scripts/ and bin/) …
+```
+
+Fix it by rebuilding the venv on the host (nothing in `data/`, `logs/`, `.env`, `characters.json` or
+`hf-cache/` lives inside `.venv`):
+
+```powershell
+Remove-Item -Recurse -Force .\.venv
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -V            # must print Python 3.12.x this time
+```
+
+And tell an agent working in this repo **not to create a virtualenv inside it** — `.venv` belongs to
+the host, and a second layout in that folder breaks the host's launcher silently.
+
 Useful shapes:
 
 ```powershell

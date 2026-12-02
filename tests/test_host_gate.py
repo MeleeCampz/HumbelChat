@@ -784,6 +784,66 @@ class TestWhatARunSaysAboutItself:
         hg.check_lint(gate)
         assert capsys.readouterr().err == ""
 
+    def test_a_contaminated_venv_is_named_by_the_banner(self, tmp_path, monkeypatch, capsys):
+        """What actually happened on the host 2026-12-02: `.venv` held a Windows venv AND a Unix one,
+        `\\.venv\\Scripts\\python.exe -V` printed NOTHING, and a gate run looked like it had finished
+        instantly. The banner has to describe the folder, because the launcher itself says nothing."""
+        venv = tmp_path / ".venv"
+        (venv / "Scripts").mkdir(parents=True)
+        (venv / "Scripts" / "python.exe").write_bytes(b"MZ")
+        (venv / "bin").mkdir()
+        gone = tmp_path / "not-here" / "python3.12"
+        (venv / "bin" / "python").symlink_to(gone)
+        notes = hg._venv_notes(tmp_path, str(venv / "Scripts" / "python.exe"))
+        joined = "\n".join(notes)
+        assert "TWO venv layouts" in joined and "bin/" in joined
+        assert "does not exist on this machine" in joined and "not-here" in joined
+        assert "Remove-Item" in joined, "the note has to end in the command that fixes it"
+
+    def test_a_healthy_windows_venv_prints_no_venv_warning(self, tmp_path):
+        venv = tmp_path / ".venv"
+        (venv / "Scripts").mkdir(parents=True)
+        exe = venv / "Scripts" / "python.exe"
+        exe.write_bytes(b"MZ")
+        joined = "\n".join(hg._venv_notes(tmp_path, str(exe)))
+        assert "WARN" not in joined and "TWO venv layouts" not in joined
+
+    def test_running_outside_the_venv_says_so(self, tmp_path):
+        venv = tmp_path / ".venv"
+        (venv / "Scripts").mkdir(parents=True)
+        (venv / "Scripts" / "python.exe").write_bytes(b"MZ")
+        joined = "\n".join(hg._venv_notes(tmp_path, str(tmp_path / "py-3.12.exe")))
+        assert "this run is NOT .venv's python" in joined
+
+    def test_a_unix_layout_venv_on_a_windows_host_is_flagged(self, tmp_path):
+        venv = tmp_path / ".venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "python").write_text("#!/bin/sh\n")
+        joined = "\n".join(hg._venv_notes(tmp_path, str(tmp_path / "python.exe")))
+        assert "Unix-layout venv" in joined and "no Scripts/python.exe" in joined
+
+    def test_pyvenv_cfg_that_disagrees_with_the_interpreter_inside_it_is_named(self, tmp_path):
+        venv = tmp_path / ".venv"
+        (venv / "Scripts").mkdir(parents=True)
+        exe = venv / "Scripts" / "python.exe"
+        exe.write_bytes(b"MZ")
+        (venv / "pyvenv.cfg").write_text("home = C:/elsewhere\nversion_info = 3.99.1\n",
+                                         encoding="utf-8")
+        joined = "\n".join(hg._venv_notes(tmp_path, str(exe)))
+        assert "pyvenv.cfg says version_info 3.99" in joined
+
+    def test_no_venv_at_all_is_said_plainly(self, tmp_path):
+        joined = "\n".join(hg._venv_notes(tmp_path, str(tmp_path / "python.exe")))
+        assert "no .venv in this repo" in joined
+
+    def test_the_venv_notes_reach_the_console_banner(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / ".venv" / "bin").mkdir(parents=True)
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("type_gate", "x",
+                                                   lambda g: hg.Result("type_gate", "PASS", "fixture")),))
+        monkeypatch.setattr(hg, "ROOT", tmp_path)
+        hg.main([])
+        assert "no Scripts/python.exe" in capsys.readouterr().out
+
     def test_the_gate_runs_its_subprocesses_at_the_repo_root(self, tmp_path):
         r"""`docker compose` answers about the compose file in its WORKING directory. Running the
         gate from C:\Users\Tobias must still measure THIS repo's stack, so the seam sets cwd."""
