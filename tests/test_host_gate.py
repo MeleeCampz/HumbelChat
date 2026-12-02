@@ -1,0 +1,765 @@
+"""P16 — the host gate (`scripts/host_gate.py`) tested where it can be tested: offline.
+
+`host_gate.py` is the sweep's host-side half: the type gate on the shipping interpreter, the five
+rehearsals, the compose/helper/sidecar services, and the log greps the live-checkpoint docs asked
+a human to type. Most of what it measures needs the owner's machine, so what THIS file measures is
+the gate's own behaviour:
+
+  * each check DECIDES correctly against a fixture — the log shapes, the helper JSON shapes, the
+    probe outputs, the rehearsal tallies — with the reason a SKIP carries stated,
+  * the gate cannot mutate the stack by accident: the docker-verb refusal is in one place and a
+    POST at the GPU endpoint is opt-in,
+  * one unreachable service degrades to a SKIP with a reason and never ends the run,
+  * every check names the checkpoint section it answers, and that file exists.
+
+`scripts/host_gate.py` is omitted from the coverage surface (pyproject), the same reason
+`coverage_floors.py` and `type_gate.py` are: its tests drive it hermetically, and a real run is a
+subprocess on a machine this suite is not on.
+"""
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import scripts.host_gate as hg  # noqa: E402
+
+QUALITY_DOCS = ROOT / "docs" / "internal" / "quality"
+
+
+# ─────────────────────────── fixtures ───────────────────────────
+
+def make_gate(tmp_path: pathlib.Path, **opts: object) -> hg.Gate:
+    """A gate rooted in a scratch dir with a synthetic .env — never the real repo's config."""
+    (tmp_path / ".env").write_text(
+        "HOST_GPU_SWITCH_PORT=8123\n"
+        "IMAGE_INFER_URL=http://studio.test:8888/v1\n",
+        encoding="utf-8",
+    )
+    return hg.Gate(hg.Options(**opts), root=tmp_path)
+
+
+RUNNING_STACK = [{"name": "humbelchat-bot", "service": "bot", "state": "running", "health": "healthy"},
+                 {"name": "humbelchat-gpu-switch", "service": "gpu-switch", "state": "running",
+                  "health": "healthy"}]
+
+
+def stub(gate: hg.Gate, *, rc: int = 0, out: str = "", err: str = "",
+         logs: str = "", http: object | None = None,
+         rows: list[dict[str, str]] | None = RUNNING_STACK,
+         ps_exit: int | None = 0) -> list[tuple[str, ...]]:
+    """Replace the seams every check goes through, and record what was asked for.
+
+    `rows` is the compose stack the gate believes is running: most checks ask a running service,
+    and the gate refuses to report a service outage when it cannot see the stack at all. Pass
+    `rows=[]` with a non-zero `rc` to measure a daemon that refused the question.
+    """
+    calls: list[tuple[str, ...]] = []
+    gate.compose_rows = lambda: list(rows or [])  # type: ignore[method-assign]
+
+    def fake_run(argv, *, timeout: int = 600):
+        calls.append(("run", *argv))
+        return rc, out, err
+
+    def fake_http(url, *, method: str = "GET", body: bytes | None = None, timeout: int = 12):
+        calls.append(("http", method, url))
+        return http(url, method, body) if callable(http) else (200, "{}", "")  # type: ignore[misc]
+
+    def fake_rows() -> list[dict[str, str]]:
+        # mirrors Gate.compose_rows' bookkeeping so a test never hand-sets the gate's internals
+        gate.ps_exit, gate.ps_error = ps_exit, (err.strip()[:200] if ps_exit else "")
+        return list(rows or [])
+
+    gate.compose_rows = fake_rows  # type: ignore[method-assign]
+    gate.run = fake_run  # type: ignore[method-assign]
+    gate.http = fake_http  # type: ignore[method-assign]
+    gate.compose_logs = lambda service="bot": logs  # type: ignore[method-assign]
+    return calls
+
+
+MODE_RAG = json.dumps({"mode": "rag", "image_loaded": False, "docker_ok": True,
+                       "rag": {"reranker_running": True, "embedder_running": True}})
+MODE_IMAGE = json.dumps({"mode": "image", "image_loaded": True, "docker_ok": True,
+                         "rag": {"reranker_running": False, "embedder_running": False}})
+FILL_WINDOW = ("Contextual fill round: 12 line(s) generated, 34 chunk(s) vector-repaired; "
+               "210 lagging left; coverage now 5734/5944.")
+FILL_WINDOW_ADVANCED = ("Contextual fill round: 9 line(s) generated, 20 chunk(s) vector-repaired; "
+                        "190 lagging left; coverage now 5754/5944.")
+
+
+# ─────────────────────── pure readers, exactly as used ───────────────────────
+
+class TestTheReaders:
+    def test_env_reader_ignores_comments_and_quotes(self, tmp_path):
+        (tmp_path / "x.env").write_text(
+            "# a comment\nHOST_GPU_SWITCH_PORT=8099\n#PORT=8080\nNAME=\"quoted \"value\"\n\n",
+            encoding="utf-8",
+        )
+        env = hg.read_env_file(tmp_path / "x.env")
+        assert env == {"HOST_GPU_SWITCH_PORT": "8099", "NAME": "quoted \"value"}
+
+    def test_missing_env_is_an_empty_answer_not_an_error(self, tmp_path):
+        assert hg.read_env_file(tmp_path / "absent.env") == {}
+
+    def test_publish_map_reads_the_service_a_port_belongs_to(self, tmp_path):
+        text = (
+            "services:\n"
+            "  bot:\n"
+            "    build: .\n"
+            "  reranker-llama:\n"
+            "    environment:\n"
+            "      - CUDA_VISIBLE_DEVICES=0\n"
+            "    ports:\n"
+            "      - \"127.0.0.1:8090:8080\"\n"
+            "  gpu-switch:\n"
+            "    ports:\n"
+            "      - \"127.0.0.1:${HOST_GPU_SWITCH_PORT:-8082}:8080\"\n"
+        )
+        got = hg.compose_publish_map(text)
+        assert got["reranker-llama"] == ["127.0.0.1:8090:8080"]
+        assert got["gpu-switch"] == ["127.0.0.1:${HOST_GPU_SWITCH_PORT:-8082}:8080"]
+        assert "bot" not in got, "an env list item must not be read as a published port"
+
+    def test_compose_var_substitution_uses_the_env_then_the_default(self, tmp_path):
+        gate = make_gate(tmp_path)
+        assert hg.expand_compose_vars("${HOST_GPU_SWITCH_PORT:-8082}", gate.env) == "8123"
+        assert hg.expand_compose_vars("${NOT_SET_AT_ALL:-8082}", gate.env) == "8082"
+
+    def test_host_port_is_second_from_the_end_in_both_shapes(self):
+        assert hg.host_port_of("127.0.0.1:8090:8080") == "8090"
+        assert hg.host_port_of("8082:8080") == "8082"
+        assert hg.host_port_of("8080") == ""
+
+    def test_ps_rows_survive_both_compose_output_shapes(self):
+        array = json.dumps([{"Name": "humbelchat-bot", "State": "running", "Health": "healthy"},
+                           {"Name": "humbelchat-gpu-switch", "State": "running",
+                            "Labels": "compose.service.health=healthy"}])
+        lines = json.dumps({"Name": "humbelchat-bot", "State": "running"})
+        rows = hg.parse_compose_ps(array) + hg.parse_compose_ps(lines)
+        assert [r["name"] for r in rows] == ["humbelchat-bot", "humbelchat-gpu-switch", "humbelchat-bot"]
+        assert rows[1]["health"] == "healthy", "the labels form is what older compose prints"
+        assert hg.parse_compose_ps("") == []
+        assert hg.parse_compose_ps("NAME  STATE\nbot  running") == []
+
+    def test_fill_windows_parse_the_shipped_sentence(self):
+        windows = hg.parse_fill_lines(f"…\n{FILL_WINDOW}\nnoise\n{FILL_WINDOW_ADVANCED}\n…")
+        assert windows == [
+            {"lines": 12, "repaired": 34, "lagging": 210, "now": 5734, "total": 5944},
+            {"lines": 9, "repaired": 20, "lagging": 190, "now": 5754, "total": 5944},
+        ]
+
+    def test_anchor_probe_parses_its_own_report(self):
+        out = ("anchors: 9 | legacy (single-paragraph): 2\n"
+               "  Boss Frey: 7 clause(s); negated: none\n"
+               "  Old Bridge: 1 clause(s); negated: ['no lanterns']\n")
+        assert hg.parse_anchor_probe(out) == (9, 2, [("Boss Frey", 7), ("Old Bridge", 1)])
+        assert hg.parse_anchor_probe("nothing useful") == (None, None, [])
+
+    def test_scan_lines_returns_the_whole_line_it_matched(self):
+        text = "info line\nWARNING: unreadable embedding blob for 12 chunk(s)\nother"
+        hits = hg.scan_lines(text, ("unreadable embedding blob",))
+        assert hits == ["WARNING: unreadable embedding blob for 12 chunk(s)"]
+
+
+class TestEmulatedCommands:
+    def test_the_emulator_is_opt_in_and_says_what_it_writes(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate)
+        res = hg.check_emulated_commands(gate)
+        assert res.status == "SKIP" and "--emulate" in res.detail and "history entries" in res.detail
+
+    def test_read_only_commands_are_what_a_green_run_proves_without_a_card_being_touched(self):
+        names = [name for name, _opts in hg.EMULATED_SAFE_COMMANDS]
+        assert names == ["/item_stats", "/list_kb_docs", "/character", "/help"]
+        banned = ("generate_image", "reindex_kb", "sync_kb", "upload_kb", "end_session",
+                  "start_session", "clear_history", "reset_rolls", "roll_items", "remind")
+        assert not any(b in name for name in names for b in banned), \
+            "an emulator default must not switch the 4070, rebuild the index or rewrite a session"
+
+    def test_all_four_are_driven_and_a_green_exit_is_a_pass(self, tmp_path):
+        gate = make_gate(tmp_path, emulate=True)
+        calls = stub(gate, out="output captured, 1 embed(s), 0.4s elapsed")
+        res = hg.check_emulated_commands(gate)
+        assert res.status == "PASS", res.detail
+        driven = [c[c.index("scripts/e2e_emulate.py") + 1]
+                  for c in calls if c[0] == "run" and "scripts/e2e_emulate.py" in c]
+        assert driven == ["/item_stats", "/list_kb_docs", "/character", "/help"]
+
+    def test_a_failing_command_is_named_with_its_exit(self, tmp_path):
+        gate = make_gate(tmp_path, emulate=True)
+        stub(gate, rc=1, out="ERROR: no output captured")
+        res = hg.check_emulated_commands(gate)
+        assert res.status == "FAIL" and res.detail.count("exit 1") == 4
+
+    def test_a_container_that_is_not_running_is_a_skip_after_the_first_probe(self, tmp_path):
+        gate = make_gate(tmp_path, emulate=True)
+        calls = stub(gate, rc=1, err='service "bot" is not running')
+        res = hg.check_emulated_commands(gate)
+        assert res.status == "SKIP" and "bot container is not reachable" in res.detail
+        assert sum(1 for c in calls if c[0] == "run") == 1, "no point probing four times"
+
+    def test_ai_is_not_driven_without_the_chat_flag(self, tmp_path):
+        gate = make_gate(tmp_path, emulate=True)
+        calls = stub(gate, out="ok")
+        hg.check_emulated_commands(gate)
+        assert not any("/ai" in c for c in calls), "/ai spends a real inference: --allow-chat only"
+        gate2 = make_gate(tmp_path, emulate=True, allow_chat=True)
+        calls2 = stub(gate2, out="ok")
+        res = hg.check_emulated_commands(gate2)
+        assert res.status == "PASS" and any("/ai" in c for c in calls2)
+
+
+# ───────────────────── the §E4 judge: the shape it hunts ─────────────────────
+
+class TestTheFillJudge:
+    def test_no_window_is_a_skip_not_a_pass(self):
+        status, detail = hg.judge_fill([])
+        assert status == "SKIP" and "no `Contextual fill round` window" in detail
+
+    def test_one_window_reports_instead_of_claiming(self):
+        status, _ = hg.judge_fill(hg.parse_fill_lines(FILL_WINDOW))
+        assert status == "INFO"
+
+    def test_two_windows_that_move_are_the_pass(self):
+        status, detail = hg.judge_fill(hg.parse_fill_lines(FILL_WINDOW + "\n" + FILL_WINDOW_ADVANCED))
+        assert status == "PASS" and "lagging 210 -> 190" in detail
+
+    def test_repaired_but_nothing_moved_is_the_bug(self):
+        same = FILL_WINDOW + "\n" + FILL_WINDOW.replace("12 line(s)", "8 line(s)")
+        status, detail = hg.judge_fill(hg.parse_fill_lines(same))
+        assert status == "FAIL" and "vector-repaired" in detail and "NOTHING moved" in detail
+
+    def test_a_number_that_rises_the_wrong_way_is_said_not_blamed(self):
+        backwards = FILL_WINDOW + "\n" + FILL_WINDOW.replace("210 lagging", "260 lagging")
+        status, detail = hg.judge_fill(hg.parse_fill_lines(backwards))
+        assert status == "INFO" and "not monotone" in detail
+
+
+# ───────────────────────── mutation cannot be accidental ─────────────────────────
+
+class TestTheGateRefusesToChangeAnything:
+    @pytest.mark.parametrize("verb", ["restart", "up", "stop", "build", "down", "rm", "cp"])
+    def test_mutating_docker_verbs_are_refused_by_name(self, verb):
+        with pytest.raises(PermissionError, match=f"docker compose {verb}"):
+            hg._refuse_mutating_docker(["docker", "compose", verb, "bot"], hg.Options())
+
+    @pytest.mark.parametrize("verb", ["ps", "logs", "exec", "config", "version"])
+    def test_read_only_verbs_pass(self, verb):
+        hg._refuse_mutating_docker(["docker", "compose", verb, "bot"], hg.Options())
+
+    def test_restart_is_unlocked_only_by_the_flag(self):
+        hg._refuse_mutating_docker(["docker", "compose", "restart", "bot"],
+                                   hg.Options(allow_restart=True))
+
+    def test_the_refusal_is_enforced_in_the_seam_not_in_the_check(self, tmp_path):
+        gate = make_gate(tmp_path)
+        with pytest.raises(PermissionError):
+            gate.run(["docker", "compose", "restart", "bot"])
+
+    def test_a_post_to_the_gpu_endpoint_is_opt_in(self, tmp_path):
+        gate = make_gate(tmp_path)
+        status, body, err = gate.http(gate.helper_url(), method="POST", body=b'{"mode":"image"}')
+        assert status is None and "--allow-helper-post" in err and body == ""
+        assert "refused" in err
+
+    def test_the_malformed_body_check_skips_instead_of_reaching_the_switcher(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate)
+        res = hg.check_helper_malformed(gate)
+        assert res.status == "SKIP" and "owns a GPU" in res.detail
+
+    def test_with_the_flag_it_runs_the_four_bodies_and_expects_400(self, tmp_path):
+        gate = make_gate(tmp_path, allow_helper_post=True)
+
+        def fake_http(url, method, body):
+            return (400, json.dumps({"error": "expected a JSON object, got null"}), "")
+
+        stub(gate, http=fake_http)
+        res = hg.check_helper_malformed(gate)
+        assert res.status == "PASS"
+        assert res.detail.count("-> 400") == 4
+
+    def test_a_closed_connection_is_reported_as_the_pre_fix_shape(self, tmp_path):
+        gate = make_gate(tmp_path, allow_helper_post=True)
+        stub(gate, http=lambda url, method, body: (None, "", "connection reset"))
+        res = hg.check_helper_malformed(gate)
+        assert res.status == "FAIL" and "helper outage" in res.detail
+
+
+# ───────────────────────────── the local checks ─────────────────────────────
+
+class TestLocalChecks:
+    def test_type_gate_reports_the_canonical_verdict(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="Success: no issues found in 66 source files\nverdict: clean\n")
+        assert hg.check_type_gate(gate).status == "PASS"
+
+    def test_a_mypy_failure_is_a_FAIL_and_says_the_line(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, out="bot_core/sessions.py:12: error: missing return type  [no-any-return]\n"
+                             "Found 1 error in 1 file (checked 66 source files)\n")
+        res = hg.check_type_gate(gate)
+        assert res.status == "FAIL" and "Found 1 error" in res.detail
+
+    def test_a_missing_interpreter_tool_is_a_SKIP(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=127, err="command not found: x")
+        assert hg.check_type_gate(gate).status == "SKIP"
+
+    def test_lint_reports_its_last_line(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="All checks passed!")
+        assert hg.check_lint(gate).status == "PASS"
+        stub(gate, rc=1, out="F401 imported but unused\nFound 3 errors.")
+        res = hg.check_lint(gate)
+        assert res.status == "FAIL" and res.detail == "Found 3 errors."
+
+    def test_lint_without_ruff_installed_says_so(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="/usr/bin/python: No module named ruff")
+        assert hg.check_lint(gate).status == "SKIP"
+
+    def test_suite_counts_are_said_back(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="2388 passed, 14 skipped in 34.11s")
+        res = hg.check_suite(gate)
+        assert res.status == "PASS" and "2388 passed" in res.detail and "14 skipped" in res.detail
+
+    def test_a_failing_suite_is_not_wrapped_in_optimism(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, out="2 failed, 2386 passed in 30s")
+        res = hg.check_suite(gate)
+        assert res.status == "FAIL" and "2 FAILED" in res.detail
+
+    def test_rehearsals_are_re_run_and_their_tallies_collected(self, tmp_path):
+        gate = make_gate(tmp_path)
+        calls = stub(gate, out="17/17 checks passed")
+        res = hg.check_rehearsals(gate)
+        assert res.status == "PASS"
+        assert res.detail.count("checks passed") == len(hg.REHEARSALS)
+        assert all(any(rel in c for c in calls) for rel in hg.REHEARSALS), \
+            "every rehearsal in the list has to actually be run"
+
+    def test_a_rehearsal_that_fails_names_its_check(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, out="FAIL  the fill falls back to the SMALL hosted model — picked None\n"
+                             "FAILED: the fill falls back to the SMALL hosted model\n"
+                             "16/17 checks passed")
+        res = hg.check_rehearsals(gate)
+        assert res.status == "FAIL" and "SMALL hosted model" in res.detail
+
+    def test_the_rehearsal_list_is_the_five_the_sweep_left(self):
+        assert hg.REHEARSALS == (
+            "scripts/qa_p5_session_rehearsal.py", "scripts/qa_p6_kb_index_rehearsal.py",
+            "scripts/qa_p8_items_rehearsal.py", "scripts/qa_p10_main_rehearsal.py",
+            "scripts/qa_p11_image_rehearsal.py",
+        )
+        for rel in hg.REHEARSALS:
+            assert (ROOT / rel).is_file(), f"{rel} is listed but not in the repo"
+
+
+# ─────────────────────── services: compose, helper, sidecars ───────────────────
+
+class TestServiceChecks:
+    def test_both_services_present_is_a_pass(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[{"name": "humbelchat-bot", "service": "bot", "state": "running",
+                          "health": "healthy"},
+                         {"name": "humbelchat-gpu-switch", "service": "gpu-switch",
+                          "state": "running", "health": "healthy"},
+                         {"name": "humbelchat-embedder-llama", "service": "embedder-llama",
+                          "state": "running", "health": ""}])
+        res = hg.check_compose_services(gate)
+        assert res.status == "PASS" and "embedder-llama" in res.detail
+
+    def test_a_missing_bot_is_a_failure_naming_it(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[{"name": "humbelchat-gpu-switch", "service": "gpu-switch",
+                          "state": "running", "health": ""}])
+        res = hg.check_compose_services(gate)
+        assert res.status == "FAIL" and "humbelchat-bot" in res.detail
+
+    def test_no_containers_is_a_skip_with_the_reason(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[])
+        res = hg.check_compose_services(gate)
+        assert res.status == "SKIP" and "no containers reported" in res.detail
+
+    def test_a_compose_that_errors_says_what_it_said(self, tmp_path):
+        """'no containers' from a working daemon and 'no containers' from a daemon that refused the
+        question are different situations, and a gate that prints the same sentence for both hides
+        which one to fix."""
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[], ps_exit=1, err="failed to connect to the docker API at npipe: ...")
+        res = hg.check_compose_services(gate)
+        assert res.status == "SKIP" and "exited 1" in res.detail and "docker API" in res.detail
+        res = hg.check_compose_services(gate)
+        assert res.status == "SKIP" and "no containers" in res.detail
+
+    def test_unhealthy_is_said_with_the_switch_caveat_not_as_red(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[{"name": "humbelchat-bot", "service": "bot", "state": "running",
+                          "health": "healthy"},
+                         {"name": "humbelchat-gpu-switch", "service": "gpu-switch",
+                          "state": "running", "health": "unhealthy"}])
+        res = hg.check_compose_services(gate)
+        assert res.status == "INFO" and "cosmetic" in res.detail
+
+    def test_helper_mode_in_rag_is_read_field_by_field(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, MODE_RAG, ""))
+        res = hg.check_helper_mode(gate)
+        assert res.status == "PASS"
+        for part in ("mode=rag", "reranker=True", "embedder=True", "docker_ok=True"):
+            assert part in res.detail
+
+    def test_no_stack_is_a_boundary_SKIP_not_a_helper_outage(self, tmp_path):
+        """A sandbox has no host containers. Reporting 'the helper is down' there is a lie that
+        trains everyone to ignore the red."""
+        gate = make_gate(tmp_path)
+        stub(gate, rows=[])
+        res = hg.check_helper_mode(gate)
+        assert res.status == "SKIP" and "boundary" in res.detail and "not an outage" in res.detail
+
+    def test_the_helper_url_honours_the_same_variable_the_cli_honours(self, tmp_path):
+        gate = make_gate(tmp_path)
+        assert gate.helper_url() == "http://127.0.0.1:8123/mode"
+
+    def test_docker_ok_false_stops_everything_below_it(self, tmp_path):
+        gate = make_gate(tmp_path)
+        bad = json.dumps({"mode": "rag", "docker_ok": False, "rag": {}})
+        stub(gate, http=lambda url, method, body: (200, bad, ""))
+        res = hg.check_helper_mode(gate)
+        assert res.status == "FAIL" and "docker.sock" in res.detail
+
+    def test_image_mode_is_not_an_error(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, MODE_IMAGE, ""))
+        assert hg.check_helper_mode(gate).status == "INFO"
+
+    def test_a_helper_that_answers_with_prose_is_a_failure(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, "mode: rag (probably)", ""))
+        res = hg.check_helper_mode(gate)
+        assert res.status == "FAIL" and "no JSON" in res.detail
+
+    def test_sidecars_are_probed_on_the_ports_compose_publishes(self, tmp_path):
+        gate = make_gate(tmp_path)
+        (tmp_path / "docker-compose.yml").write_text(
+            "services:\n  reranker-llama:\n    ports:\n      - \"127.0.0.1:8090:8080\"\n"
+            "  embedder-llama:\n    ports:\n      - \"127.0.0.1:8091:8080\"\n", encoding="utf-8")
+        calls = stub(gate, http=lambda url, method, body: (
+            200, MODE_RAG, "") if "mode" in url else (200, "ok", ""))
+        res = hg.check_rag_sidecars(gate)
+        assert res.status == "PASS", res.detail
+        probed = [c[2] for c in calls if c[0] == "http"]
+        assert any(":8090/health" in u for u in probed) and any(":8091/health" in u for u in probed)
+
+    def test_sidecars_down_while_the_helper_says_rag_is_the_failure_that_matters(self, tmp_path):
+        gate = make_gate(tmp_path)
+        (tmp_path / "docker-compose.yml").write_text(
+            "services:\n  reranker-llama:\n    ports:\n      - \"127.0.0.1:8090:8080\"\n"
+            "  embedder-llama:\n    ports:\n      - \"127.0.0.1:8091:8080\"\n", encoding="utf-8")
+        stub(gate, http=lambda url, method, body: (
+            200, MODE_RAG, "") if "mode" in url else (None, "", "connection refused"))
+        res = hg.check_rag_sidecars(gate)
+        assert res.status == "FAIL" and "fails open" in res.detail
+
+    def test_in_image_mode_the_sidecars_are_stopped_on_purpose(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, MODE_IMAGE, ""))
+        res = hg.check_rag_sidecars(gate)
+        assert res.status == "SKIP" and "BY DESIGN" in res.detail
+
+    def test_sidecars_skip_when_the_mode_is_unknown_rather_than_double_failing(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (None, "", "connection refused"))
+        res = hg.check_rag_sidecars(gate)
+        assert res.status == "SKIP" and "mode is unknown" in res.detail
+
+    def test_a_service_with_no_published_host_port_says_that(self, tmp_path):
+        gate = make_gate(tmp_path)
+        (tmp_path / "docker-compose.yml").write_text(
+            "services:\n  reranker:\n    profiles: [\"tei-rerank\"]\n", encoding="utf-8")
+        stub(gate, http=lambda url, method, body: (200, MODE_RAG, ""))
+        res = hg.check_rag_sidecars(gate)
+        assert res.status == "SKIP" and "compose network only" in res.detail
+
+    def test_studio_reachable_is_a_pass_and_a_404_is_not_dressed_as_one(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, "[]", ""))
+        assert hg.check_studio(gate).status == "PASS"
+        stub(gate, http=lambda url, method, body: (404, "", ""))
+        res = hg.check_studio(gate)
+        assert res.status == "INFO" and "reachable, but this probe's path is not served" in res.detail
+
+    def test_studio_unreachable_is_a_failure_because_the_helper_then_refuses_to_switch(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (None, "", "connection refused"))
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL" and "REFUSES an image switch" in res.detail
+
+    def test_no_IMAGE_INFER_URL_says_which_fallback_applies(self, tmp_path):
+        gate = make_gate(tmp_path)
+        gate.env.pop("IMAGE_INFER_URL")      # the real host .env may or may not carry it
+        stub(gate)
+        res = hg.check_studio(gate)
+        assert res.status == "SKIP" and "INFER_URL" in res.detail
+
+
+# ─────────────────────────────── the log checks ───────────────────────────────
+
+class TestLogChecks:
+    def test_quiet_on_a_healthy_system(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="index loaded\nserving 5944 chunks\n")
+        assert hg.check_logs_quiet(gate).status == "PASS"
+
+    @pytest.mark.parametrize("line", hg.QUIET_LINES_B)
+    def test_each_of_the_four_lines_is_reported_as_information_about_this_machine(
+            self, tmp_path, line):
+        gate = make_gate(tmp_path)
+        stub(gate, logs=f"INFO  starting\nWARNING {line} for 12 chunk(s) in Session 04.md\n")
+        res = hg.check_logs_quiet(gate)
+        assert res.status == "INFO" and line in res.detail
+
+    def test_no_logs_is_a_skip_not_a_quiet_pass(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="")
+        assert hg.check_logs_quiet(gate).status == "SKIP"
+
+    def test_a_module_level_cycle_shape_is_caught(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="ImportError: cannot import name 'query_with_embeddings' from 'kb.retrievers'\n")
+        res = hg.check_logs_import_shape(gate)
+        assert res.status == "FAIL" and "module-level" in res.detail
+
+    def test_an_empty_payload_that_became_a_type_error_is_named(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="TypeError: 'NoneType' object is not subscriptable\n")
+        res = hg.check_logs_image_payload(gate)
+        assert res.status == "FAIL" and "P11 §E6" in res.detail
+
+    def test_the_word_nonetype_alone_is_not_the_shape(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="WARN NoneType passed to a formatter (handled)\n")
+        assert hg.check_logs_image_payload(gate).status == "PASS"
+
+    def test_a_traceback_fails_and_points_at_where_to_read(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="ERROR session write failed\nTraceback (most recent call last):\n  File x\n")
+        res = hg.check_logs_tracebacks(gate)
+        assert res.status == "FAIL" and "docker compose logs bot" in res.detail
+
+    def test_an_acknowledged_traceback_is_printed_not_hidden(self, tmp_path):
+        gate = make_gate(tmp_path, expected_tracebacks=("known-benign teardown",))
+        stub(gate, logs="Traceback (most recent call last): known-benign teardown\n")
+        assert hg.check_logs_tracebacks(gate).status == "PASS"
+
+    def test_clean_shutdown_is_the_shape_of_the_fix(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="Closing the shared embeddings client\nBot shutdown complete\n")
+        res = hg.check_logs_shutdown(gate)
+        assert res.status == "PASS" and "absent is the shape" in res.detail
+
+    def test_a_close_failure_is_a_failure(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="Closing the shared embeddings client failed: ConnectionError\n")
+        assert hg.check_logs_shutdown(gate).status == "FAIL"
+
+    def test_no_shutdown_in_the_window_wants_the_restart_flag(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="serving 5944 chunks\n")
+        res = hg.check_logs_shutdown(gate)
+        assert res.status == "SKIP" and "--allow-restart" in res.detail
+
+    def test_fill_counts_come_from_the_running_bots_own_numbers(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs=f"{FILL_WINDOW}\nother\n{FILL_WINDOW_ADVANCED}\n")
+        res = hg.check_logs_fill_counts(gate)
+        assert res.status == "PASS" and "coverage 5734 -> 5754" in res.detail
+
+    def test_legacy_anchor_log_reports_rather_than_verdicts(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, logs="WARN Visual Anchor 'Boss Frey' is in the legacy single-paragraph form\n")
+        res = hg.check_legacy_anchor_log(gate)
+        assert res.status == "INFO" and "1 announcement line" in res.detail
+
+
+# ───────────────────────── container probes (real vault, real discord.py) ─────────────────────────
+
+class TestContainerProbes:
+    def test_perms_table_clean_reads_back_the_count(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="CHECKS: 8 not a real discord.Permissions attribute: []\n")
+        res = hg.check_perms_table(gate)
+        assert res.status == "PASS" and "8 CHECKS" in res.detail
+
+    def test_a_typo_in_the_table_is_said_with_why_it_is_invisible(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="CHECKS: 8 not a real discord.Permissions attribute: ['send_messagse']\n")
+        res = hg.check_perms_table(gate)
+        assert res.status == "FAIL" and "send_messagse" in res.detail and "getattr" in res.detail
+
+    def test_a_container_that_is_not_running_is_a_skip(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="service \"bot\" is not running")
+        assert hg.check_perms_table(gate).status == "SKIP"
+
+    def test_all_typed_anchors_is_the_clean_answer(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="anchors: 9 | legacy (single-paragraph): 0\n")
+        assert hg.check_anchor_shape(gate).status == "PASS"
+
+    def test_a_legacy_anchor_that_splits_into_one_clause_is_the_incident_shape(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="anchors: 9 | legacy (single-paragraph): 1\n"
+                       "  Old Bridge: 1 clause(s); negated: ['no lanterns']\n")
+        res = hg.check_anchor_shape(gate)
+        assert res.status == "FAIL" and "Old Bridge" in res.detail and "character by character" in res.detail
+
+    def test_legacy_anchors_that_split_properly_are_a_to_do_list_not_a_failure(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out="anchors: 9 | legacy (single-paragraph): 2\n"
+                       "  Boss Frey: 7 clause(s); negated: none\n"
+                       "  Marvin: 5 clause(s); negated: none\n")
+        res = hg.check_anchor_shape(gate)
+        assert res.status == "INFO" and "should be typed" in res.detail
+
+    def test_the_probes_import_the_production_names_the_checkpoint_doc_names(self):
+        """A probe that imports the wrong name is a green SKIP forever. These are the real ones."""
+        assert "from bot_core.perms_report import CHECKS" in hg._PROBE_PERMS
+        assert "from bot_core.images import _load_anchors" in hg._PROBE_ANCHORS
+        assert "from bot_core.image_prompt import _split, has_negation" in hg._PROBE_ANCHORS
+
+        from bot_core.images import _load_anchors  # noqa: F401
+        from bot_core.image_prompt import _split, has_negation  # noqa: F401
+        from bot_core.perms_report import CHECKS  # noqa: F401
+        assert _split("a; b") and has_negation("no lanterns") and CHECKS
+
+
+# ───────────────────────────── how a run behaves ─────────────────────────────
+
+class TestARun:
+    def test_a_check_that_raises_degrades_to_a_skip_with_the_exception_named(self, tmp_path, monkeypatch):
+        gate = make_gate(tmp_path)
+
+        def explode(_g):
+            raise RuntimeError("the helper socket hung")
+
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("explode", "test", explode),))
+        results = hg.run_checks(gate)
+        assert results[0].status == "SKIP" and "RuntimeError: the helper socket hung" in results[0].detail
+
+    def test_a_refusal_inside_a_check_is_a_skip_not_a_crash(self, tmp_path, monkeypatch):
+        gate = make_gate(tmp_path)
+
+        def wants_a_restart(_g):
+            hg._refuse_mutating_docker(["docker", "compose", "up", "-d", "bot"], hg.Options())
+            return hg.Result("never", "PASS")
+
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("needs_up", "test", wants_a_restart),))
+        results = hg.run_checks(gate)
+        assert results[0].status == "SKIP" and "--allow-restart" in results[0].detail
+
+    def test_fast_skips_the_suite_and_says_why(self, tmp_path, monkeypatch):
+        gate = make_gate(tmp_path)
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("suite", "gate", lambda g: hg.Result("suite", "PASS")),))
+        results = hg.run_checks(gate, with_suite=False)
+        assert results[0].status == "SKIP" and "--fast" in results[0].detail
+
+    def test_only_selects_checks_by_name(self, tmp_path, monkeypatch):
+        gate = make_gate(tmp_path)
+        monkeypatch.setattr(hg, "CHECKS", (
+            hg.Check("a", "x", lambda g: hg.Result("a", "PASS")),
+            hg.Check("b", "x", lambda g: hg.Result("b", "PASS")),
+        ))
+        assert [r.name for r in hg.run_checks(gate, ["b"])] == ["b"]
+
+    def test_exit_code_is_red_only_for_a_failure(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("skipped", "x",
+                                                   lambda g: hg.Result("skipped", "SKIP", "no docker")),))
+        assert hg.main(["--json"]) == 0
+        assert json.loads(capsys.readouterr().out)[0]["status"] == "SKIP"
+
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("broken", "x",
+                                                   lambda g: hg.Result("broken", "FAIL", "boom")),))
+        assert hg.main(["--json"]) == 1
+
+    def test_a_human_run_prints_the_needs_a_person_list(self, monkeypatch, capsys):
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("a", "x", lambda g: hg.Result("a", "PASS")),))
+        hg.main([])
+        out = capsys.readouterr().out
+        assert "NEEDS A PERSON" in out and "does not cover these" in out
+        assert "A SKIP is this sandbox-or-host boundary" in out
+
+    def test_tally_counts_every_status(self):
+        counts = hg.tally([hg.Result("a", "PASS"), hg.Result("b", "FAIL"),
+                           hg.Result("c", "SKIP"), hg.Result("d", "INFO")])
+        assert counts == {"PASS": 1, "FAIL": 1, "SKIP": 1, "INFO": 1}
+
+
+# ───────────────────── the registry: every check answers a real section ─────────────────────
+
+class TestTheRegistry:
+    def test_every_check_names_what_it_answers(self):
+        assert hg.CHECKS, "the gate has no checks — the whole script is decoration"
+        names = [c.name for c in hg.CHECKS]
+        assert len(names) == len(set(names)), f"duplicate check names: {names}"
+        for chk in hg.CHECKS:
+            assert chk.doc, f"{chk.name} answers nothing"
+            assert callable(chk.fn)
+
+    def test_every_doc_reference_names_a_file_that_exists(self):
+        """The gate is a pointer into the checkpoint docs. A pointer at a deleted doc is a lie."""
+        refs = {chk.doc for chk in hg.CHECKS} | {doc for _label, doc in hg.NEEDS_A_PERSON}
+        missing: list[str] = []
+        for ref in refs:
+            for name in ref.replace("–", " ").split():
+                if name.endswith("_checkpoint") or name.endswith(".md"):
+                    stem = name[:-3] if name.endswith(".md") else name
+                    # A reference with a path in it (docs/e2e-testing.md) is repo-root relative;
+                    # AGENTS.md lives at the root; everything else is a quality doc.
+                    if "/" in name:
+                        where = ROOT / name
+                    else:
+                        where = ROOT / name if name == "AGENTS.md" else QUALITY_DOCS / f"{stem}.md"
+                    if not where.is_file():
+                        missing.append(f"{ref} -> {stem}.md")
+        assert not missing, f"checks point at docs that are not in the repo: {missing}"
+
+    def test_the_need_a_person_list_covers_the_checks_no_terminal_can_run(self):
+        """Five of the sweep's live checks are about what a human SEES in Discord. If this list
+        shrinks, a green host run starts meaning something it does not."""
+        text = " ".join(label for label, _doc in hg.NEEDS_A_PERSON).lower()
+        for topic in ("end_session", "fence", "ocr", "ephemeral", "typing", "image", "perms",
+                      "reminder"):
+            assert topic in text, f"the human half no longer mentions {topic}"
+        assert len(hg.NEEDS_A_PERSON) >= 8
+
+    def test_the_quiet_lines_are_the_four_the_fixes_added(self):
+        """P14 §B added exactly these log lines. Renaming one in production without renaming it
+        here turns a quiet-on-healthy check permanently green."""
+        sources = {
+            "kb/index.py": ("unreadable embedding blob", "could not re-chunk the file"),
+            "kb/vector_db.py": ("numpy ranking failed",),
+            "utils/typing_loop.py": ("typing indicator send failed",),
+        }
+        for rel, needles in sources.items():
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for needle in needles:
+                assert needle in text, f"{needle} is no longer said in {rel} — update the gate"
+        assert set(hg.QUIET_LINES_B) == {n for needles in sources.values() for n in needles}
+
+    def test_the_script_is_omitted_from_coverage_by_name(self):
+        """scripts/host_gate.py drives production over subprocesses: sweeping it would report 0 %
+        for a module this file tests in-process. It must be NAMED, not wildcard-omitted."""
+        import tomllib
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        omits = cfg["tool"]["coverage"]["run"]["omit"]
+        assert "scripts/host_gate.py" in omits, "name it in [tool.coverage.run] omit"

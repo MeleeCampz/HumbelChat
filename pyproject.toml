@@ -117,6 +117,10 @@ source = ["bot_core", "commands", "kb", "utils", "config", "main", "scripts"]
 # and scripts/type_gate.py (P14 §E) are omitted for a narrower reason: their own tests
 # drive them in a SUBPROCESS (the real CLI, hermetically), which coverage.py cannot see,
 # so sweeping them would report 0 % for a module that is tested.
+# scripts/host_gate.py (P16) joins that pair for the same reason, and a second one: its checks
+# shell out to `docker`, `mypy`, `pytest` and the live gpu-switch helper, so a swept run would
+# measure a host machine this suite is not on. tests/test_host_gate.py drives all 19 of its
+# checks through injected fixtures instead, and asserts this line stays here.
 #
 # tests/test_coverage_ratchet.py asserts this list still says what it means: every
 # scripts/**/*.py is either swept or named by an omit pattern, so a new script cannot
@@ -137,6 +141,7 @@ omit = [
     "scripts/e2e_*.py",
     "scripts/coverage_floors.py",
     "scripts/type_gate.py",
+    "scripts/host_gate.py",
     "scripts/contextual_reindex.py",
     "scripts/regen_session_merge.py",
     "scripts/image_rewrite_trace.py",
