@@ -31,7 +31,10 @@ import inspect
 import json
 import logging
 import re
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 log = logging.getLogger("bot.contextual_gen")
 
@@ -66,7 +69,7 @@ def parse_json_array(text: str, expected: int) -> list[str] | None:
     return None
 
 
-def make_fill_client():
+def make_fill_client() -> AsyncOpenAI:
     """The chat client the fill talks to (same endpoint/credentials as /ai).
 
     A thin indirection over ``bot_core.ai_client._make_client`` so the readiness
@@ -81,7 +84,7 @@ def make_fill_client():
 _defer_notices = 0
 
 
-def _defer_log(msg: str, *args) -> None:
+def _defer_log(msg: str, *args: Any) -> None:
     """Loud the first time, quiet afterwards.
 
     Both deferral reasons (embedder offline because the GPU is painting, a model
@@ -112,10 +115,12 @@ async def resolve_fill_model(client: Any, timeout: float | None = None) -> tuple
     timeout override, so an unreachable backend would otherwise sit on its
     default for minutes).
     """
-    from bot_core.ai_client import DEFAULT_MODEL
+    # DEFAULT_MODEL comes from config.settings directly (P14 §E): bot_core.ai_client
+    # only re-exports it, and an implicit re-export is something mypy will not vouch for.
     from config.settings import (
         CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK,
         CONTEXTUAL_FILL_MODEL,
+        DEFAULT_MODEL,
         CONTEXTUAL_FILL_LLM_TIMEOUT_S,
     )
 
@@ -253,21 +258,32 @@ async def generate_missing_context_lines(
         if not ok:
             return 0
         model = resolved or DEFAULT_MODEL
-    model = await _validate_model(client, model)
+    # `or ""`: DEFAULT_MODEL is `str | None` and _validate_model promises a str round
+    # trip; an empty name is what the backend check answers with an explicit error
+    # instead of a None reaching a request (P14 §E, same rule as the image rewrite).
+    model = await _validate_model(client, model or "")
     generated = 0
     # #77: per-batch re-embed of exactly the chunks just contextualized. Looked
     # up dynamically so duck-typed stores without the method (tests, third-party
     # callers) keep working — they just skip the vector refresh.
-    reembed_fn = getattr(index, "reembed_contextualized", None) if reembed else None
+    reembed_fn: Callable[[set[str]], Any] | None = (
+        getattr(index, "reembed_contextualized", None) if reembed else None
+    )
     if reembed and reembed_fn is None:
         log.debug("Contextual fill: store has no reembed_contextualized(); vectors left unchanged")
     reembedded = 0
     pending_reembed: set[str] = set()
 
-    async def _reembed(hashes: set[str]) -> int:
-        """Call the store's targeted re-embed (sync or async); never raises."""
+    async def _reembed(hashes: set[str], fn: Callable[[set[str]], Any]) -> int:
+        """Call the store's targeted re-embed (sync or async); never raises.
+
+        `fn` is a parameter, not the enclosing `reembed_fn`: both call sites below already
+        prove it non-None, and a nested function does not inherit narrowing from its
+        enclosing scope — reading the closure variable here meant a None-test no caller
+        could reach (P14 §E). The only callable in this body is one typed as callable.
+        """
         try:
-            result = reembed_fn(hashes)
+            result = fn(hashes)
             if inspect.isawaitable(result):
                 result = await result
             return int(result or 0)
@@ -315,7 +331,7 @@ async def generate_missing_context_lines(
                     index.save_context_lines(index._context_lines)
                     index.reload_context_lines()
                     if reembed_fn is not None and batch_hashes:
-                        n_re = await _reembed(batch_hashes)
+                        n_re = await _reembed(batch_hashes, reembed_fn)
                         reembedded += n_re
                         if n_re < len(batch_hashes):
                             # Retry these once after the loop (downed embedder,
@@ -353,7 +369,7 @@ async def generate_missing_context_lines(
         if bi < len(batches) and batch_pause > 0:
             await asyncio.sleep(batch_pause)
     if reembed_fn is not None and pending_reembed:
-        n_retry = await _reembed(set(pending_reembed))
+        n_retry = await _reembed(set(pending_reembed), reembed_fn)
         reembedded += n_retry
         if n_retry < len(pending_reembed):
             log.warning(

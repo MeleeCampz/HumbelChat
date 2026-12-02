@@ -18,8 +18,12 @@ import asyncio
 import logging
 import pathlib
 import time
+from typing import TYPE_CHECKING
 
 import discord
+
+if TYPE_CHECKING:
+    from kb.index import KBIndexStore
 
 from config.settings import (
     CONTEXTUAL_BACKGROUND_FILL,
@@ -35,7 +39,7 @@ from config.settings import (
 log = logging.getLogger("bot")
 
 
-def fill_heartbeat_path(persist_dir=None) -> pathlib.Path:
+def fill_heartbeat_path(persist_dir: pathlib.Path | str | None = None) -> pathlib.Path:
     """The sidecar-lock heartbeat shared with scripts/contextual_reindex.py (#80).
 
     The offline script refreshes it while it is writing the cache; the fill loop
@@ -49,7 +53,8 @@ def fill_heartbeat_path(persist_dir=None) -> pathlib.Path:
     return pathlib.Path(persist_dir) / "fill_heartbeat"
 
 
-def offline_fill_active(persist_dir=None, *, max_age_s: float = 120.0) -> bool:
+def offline_fill_active(persist_dir: pathlib.Path | str | None = None,
+                      *, max_age_s: float = 120.0) -> bool:
     """True when an offline contextual_reindex run claims to be writing the cache now.
 
     Freshness comes from the timestamp the script WROTE, not the file's mtime —
@@ -87,7 +92,7 @@ def offline_fill_active(persist_dir=None, *, max_age_s: float = 120.0) -> bool:
     return False
 
 
-async def fill_round_readiness(store) -> tuple[bool, int, int]:
+async def fill_round_readiness(store: KBIndexStore) -> tuple[bool, int, int]:
     """Can a fill round actually RUN right now? → (go, chunks_without_line, vector_lag).
 
     Three gates, each one a real failure mode seen in production:

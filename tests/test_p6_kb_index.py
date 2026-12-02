@@ -382,7 +382,7 @@ class TestFillModelChoice:
         monkeypatch.setattr(contextual_gen, "_defer_log", lambda *a, **k: None)
         monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "")
         monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK", True)
-        monkeypatch.setattr("bot_core.ai_client.DEFAULT_MODEL", "not-hosted-model:latest")
+        monkeypatch.setattr("config.settings.DEFAULT_MODEL", "not-hosted-model:latest")
 
         client = object()
         with patch("bot_core.ai_client._backend_model_ids",
@@ -410,7 +410,7 @@ class TestFillModelChoice:
         monkeypatch.setattr(contextual_gen, "_defer_log", lambda *a, **k: None)
         monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "")
         monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK", True)
-        monkeypatch.setattr("bot_core.ai_client.DEFAULT_MODEL", "not-hosted-model:latest")
+        monkeypatch.setattr("config.settings.DEFAULT_MODEL", "not-hosted-model:latest")
 
         with patch("bot_core.ai_client._backend_model_ids",
                    new=AsyncMock(return_value=set(hosted))):

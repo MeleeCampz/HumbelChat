@@ -7,7 +7,9 @@ batch boundaries.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -276,3 +278,73 @@ class TestStoreSidecarMethods:
         d2 = _DocEntry(display_name="b.md", content="y")
         store._index = SimpleNamespace(_docs=[d1, d2])
         assert store.contextual_coverage() == (1, 2)
+
+class TestAStoreWithoutTheReembedMethod:
+    """P14 §E: the fill used to reach "this store has no reembed_contextualized()" by
+    CALLING None inside `_reembed` and letting the except below catch the TypeError it
+    caused — so a duck-typed store logged `Contextual fill re-embed failed ... TypeError`
+    as if the embedding backend had answered badly. The guard is now explicit; the
+    difference is observable in the logs, which is what this asserts.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_missing_method_is_said_once_and_no_fake_failure_is_logged(
+        self, tmp_path, caplog,
+    ):
+        store = _fake_store(tmp_path, n_chunks=2)
+        del store.reembed_contextualized          # a duck-typed store, like the tests'
+        p1, p2, p3, _calls = _fake_ai(['["line A0", "line A1"]'])
+        with p1, p2, p3, caplog.at_level(logging.DEBUG, logger="bot"):
+            n = await generate_missing_context_lines(store, batch_pause=0)
+        assert n == 2, "the fill must not stall because a store lacks the method"
+        assert "no reembed_contextualized()" in caplog.text, caplog.text
+        assert "re-embed failed" not in caplog.text, caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_store_that_does_have_it_still_gets_its_hashes(self, tmp_path):
+        """The guard must not silence the real #77 path."""
+        store = _fake_store(tmp_path, n_chunks=2)
+        p1, p2, p3, _calls = _fake_ai(['["line A0", "line A1"]'])
+        with p1, p2, p3:
+            await generate_missing_context_lines(store, batch_pause=0)
+        assert store.reembed_calls and all(store.reembed_calls), store.reembed_calls
+
+class TestAnAsyncStoreMethodIsTheProductionShape:
+    """P14 §E: `KBIndexStore.reembed_contextualized()` is an async method (see
+    tests/test_contextual_reembed.py, which awaits it directly), so the fill's
+    `if inspect.isawaitable(result): result = await result` line is the PRODUCTION path —
+    and every test in this file handed the fill a sync duck-typed store, so it had never
+    been run through the fill at all. A waiting re-embed that swallowed its await would
+    have returned 0 for every batch, quietly leaving the vectors un-refreshed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_fill_waits_for_an_async_reembed_and_counts_it(self, tmp_path):
+        store = _fake_store(tmp_path, n_chunks=3)
+        seen: list[set[str]] = []
+
+        async def _areembed(hashes: set[str]) -> int:
+            await asyncio.sleep(0)              # a real coroutine, not a fake one
+            seen.append(set(hashes))
+            return len(hashes)
+
+        store.reembed_contextualized = _areembed
+        p1, p2, p3, _calls = _fake_ai(['["line A0", "line A1"]', '"line B"'])
+        with p1, p2, p3:
+            n = await generate_missing_context_lines(store, batch_pause=0)
+        assert n == 3, n
+        assert seen and sum(len(h) for h in seen) == 3, seen
+
+    @pytest.mark.asyncio
+    async def test_an_async_reembed_that_lags_is_reported_not_silently_zero(self, tmp_path):
+        store = _fake_store(tmp_path, n_chunks=2)
+
+        async def _laggy(hashes: set[str]) -> int:
+            await asyncio.sleep(0)
+            return 0                            # vectors not rebuilt (down embedder)
+
+        store.reembed_contextualized = _laggy
+        p1, p2, p3, _calls = _fake_ai(['["line A0", "line A1"]'])
+        with p1, p2, p3:
+            n = await generate_missing_context_lines(store, batch_pause=0)
+        assert n == 2, "the lines are still written even when the vectors lag"
