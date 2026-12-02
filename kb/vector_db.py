@@ -145,6 +145,10 @@ class KBVectorIndex:
     # lock; the real constructors give each index its own.
     _bm25_cache: tuple[Any, list[_DocEntry], int] | None = None
     _bm25_lock: ClassVar[threading.Lock] = threading.Lock()
+    # P14 §B4: same reason as the two above — this class is also built by
+    # `from_entries` (cls.__new__, no __init__) and by test doubles that skip both, so
+    # the flag the numpy-fallback report reads has to exist on every instance.
+    _rank_fallback_reported: bool = False
 
     def __init__(self) -> None:
         self._docs: list[_DocEntry] = []
@@ -158,6 +162,9 @@ class KBVectorIndex:
         # (see bm25()). It used to be a kb.retrievers module global.
         self._bm25_cache: tuple[Any, list[_DocEntry], int] | None = None
         self._bm25_lock = threading.Lock()
+        # P14 §B4: the numpy ranking path falls back to pure Python on any failure.
+        # One report per index, not one per query (see _rank).
+        self._rank_fallback_reported = False
         from config.settings import effective_embedding_model
         self._embedder = Embedder(model_name=effective_embedding_model())
 
@@ -455,7 +462,20 @@ class KBVectorIndex:
                 if len(out) >= top_n:
                     break
             return out
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — a different algorithm answers below
+            # P14 §B4: "numpy missing" (the except above) is a supported deployment and
+            # stays quiet. This one is not: a ragged matrix, a bad norm, a shape mismatch
+            # means the matmul path died and _rank_py produced the ranking instead — a
+            # DIFFERENT algorithm answering the same query, with nothing in the log to say
+            # the scores came from somewhere else. Reported once per index so a broken
+            # cache does not add a line to every query.
+            if not self._rank_fallback_reported:
+                self._rank_fallback_reported = True
+                logger.warning(
+                    "numpy ranking failed (%s: %s) — ranking %d chunk(s) with the pure-Python "
+                    "path instead (reported once per index)",
+                    type(exc).__name__, exc, self.count(),
+                )
             return self._rank_py(q_emb, top_n)
 
     # ── Querying ────────────────────────────────────────────────────

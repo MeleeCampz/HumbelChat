@@ -189,3 +189,44 @@ class TestB1QueryAnswersEmptyForTwoDifferentReasons:
         assert not _records(caplog, logging.WARNING, "kb.vector_db")
 
 
+class TestB4RankingAlgorithmSwapIsVisible:
+    async def test_the_numpy_path_failing_is_reported_once(self, tmp_path, kb_dir, caplog, monkeypatch):
+        store = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store._embedder = FakeEmbedder()
+        idx = await build_index(store)
+
+        def boom() -> None:
+            raise ValueError("ragged embeddings")
+
+        monkeypatch.setattr(idx, "_ensure_matrix", boom)
+        with caplog.at_level(logging.WARNING, logger="kb.vector_db"):
+            first = idx._rank(text_vector("old bridge"), top_n=3)
+            second = idx._rank(text_vector("old bridge"), top_n=3)
+
+        assert first and second, "the pure-Python fallback must still answer"
+        msgs = _records(caplog, logging.WARNING, "kb.vector_db")
+        assert msgs, "a different ranking algorithm answered without saying the first one died"
+        assert len(msgs) == 1, f"the fallback spams the log on every query: {msgs}"
+        assert "ragged embeddings" in msgs[0] or "ValueError" in msgs[0]
+
+    async def test_a_missing_numpy_is_not_reported_as_an_error(self, tmp_path, kb_dir, caplog, monkeypatch):
+        """numpy absent is a supported deployment, not a fault — that path stays quiet."""
+        store = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store._embedder = FakeEmbedder()
+        idx = await build_index(store)
+        import builtins
+
+        real_import = builtins.__import__
+
+        def no_numpy(name, *a, **kw):
+            if name == "numpy":
+                raise ImportError("numpy is not installed")
+            return real_import(name, *a, **kw)
+
+        monkeypatch.setattr(builtins, "__import__", no_numpy)
+        with caplog.at_level(logging.WARNING, logger="kb.vector_db"):
+            out = idx._rank(text_vector("old bridge"), top_n=3)
+        assert out
+        assert not _records(caplog, logging.WARNING, "kb.vector_db")
+
+
