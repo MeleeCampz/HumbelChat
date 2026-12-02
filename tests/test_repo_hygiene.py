@@ -490,3 +490,35 @@ class TestTheAgentSkillsSayWhatTheyGovern:
         for cmd in ("/generate_image", "/reindex_kb", "/sync_kb", "/upload_kb"):
             assert cmd in skill, f"the skill never says {cmd} is out of an unattended run's reach"
         assert "docker compose up" in skill or "docker compose up / down / build" in skill
+
+
+class TestNoSourceWarnsWhenItIsCompiled:
+    """A Windows path or a regex written without `r` turns `\\P`, `\\R`, `\\(` into a SyntaxWarning the
+    first time the file is imported — printed on the host, on every run, before the first line of real
+    output. `host_gate.py` did this until P16 §8, and `type_gate.py` did it again in P17 (a docstring
+    quoting `…\\Python312\\python.exe`), so the guard covers the tree rather than the file someone
+    complained about."""
+
+    def test_no_repo_source_emits_a_syntax_warning(self):
+        import warnings
+        files = _tree("bot_core", "commands", "kb", "utils", "config", "scripts", "tests")
+        files.append(ROOT / "main.py")
+        offenders: list[str] = []
+        for p in files:
+            rel = str(p.relative_to(ROOT))
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", SyntaxWarning)
+                    compile(p.read_text(encoding="utf-8"), rel, "exec", dont_inherit=True)
+            except SyntaxWarning as exc:
+                offenders.append(f"{rel}: {exc}")
+            except (SyntaxError, ValueError) as exc:
+                offenders.append(f"{rel}: does not parse ({exc})")
+        assert not offenders, f"sources that warn when compiled: {offenders}"
+
+    def test_the_two_files_that_taught_this_guard_are_still_raw(self):
+        """Both gate scripts quote Windows paths in their module docstrings. Losing the `r` is a
+        one-character change that a green suite does not notice."""
+        for rel in ("scripts/host_gate.py", "scripts/type_gate.py"):
+            src = _source(rel)
+            assert re.match(r'#!/usr/bin/env python3\nr"""', src), f"{rel} is no longer a raw docstring"

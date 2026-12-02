@@ -563,7 +563,7 @@ class TestA200WithNoPayload:
     async def test_empty_payload_is_an_image_error_not_a_typeerror(self, card):
         client = FakeImageClient([None])
         client.data_is_none = True
-        with pytest.raises(B.ImageGenError, match="no image data \(empty response\)"):
+        with pytest.raises(B.ImageGenError, match=r"no image data \(empty response\)"):
             await B._generate_one(client, "a lantern on the table", 1024)
 
     @pytest.mark.asyncio

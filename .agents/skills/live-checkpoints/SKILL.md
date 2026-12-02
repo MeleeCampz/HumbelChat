@@ -39,6 +39,26 @@ PowerShell needs the `.\` prefix on a relative executable path — `venv\Scripts
 is a command name, not a path, and errors before the script starts. `Test-Path .\.venv\Scripts\python.exe`
 says whether the venv is where you think it is.
 
+### Install the dev extras first, or the static half is three fake results
+
+Measured on this host 2026-12-02: a `.venv` built from `requirements.txt` ran the gate and reported
+`type_gate FAIL — verdict: 1 error(s)` and `suite FAIL — 0 passed`. Both were the **interpreter
+answering `No module named mypy` / `No module named pytest`** in well under a second — those tools are
+not in `requirements.txt`, they are in `pyproject.toml [project.optional-dependencies].dev`.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"     # mypy 2.3.1, ruff 0.16.8, pytest 9.1.1
+```
+
+The first row of the run is `dev_tools`, and it is the row that tells you whether the static half is a
+measurement at all. If it says SKIP with a list of tools, nothing after it about mypy or pytest means
+anything about the code.
+
+And **`py -3.12` is not the venv**: `py -3.12 scripts\host_gate.py` ran the gate on the *system*
+interpreter that day, and the banner caught it —
+`note this run is NOT .venv's python: it is C:\Users\…\Python312\python.exe`. Read the banner's first
+two lines before believing a single row: they name the interpreter and the `.venv`'s shape.
+
 With `--json` the rows go to stdout (so the file is pure JSON) and the **banner, the wall time and the
 tally go to stderr** — the terminal is never blank, and `gate.json` stays machine-readable. Exit code:
 `0` when no check FAILs, `1` when one does. A SKIP is a boundary (no docker here, flag not given),
@@ -68,6 +88,26 @@ measured, and `WARN every local check SKIPped: this python has no mypy / ruff / 
 the interpreter is the problem. An empty `gate.json` (0 bytes) means the script produced no stdout at
 all — python never started, or it died before printing; the traceback is on the console, not in the
 file.
+
+**A check that finished in 0.1 s measured nothing.** The host's `type_gate` row cost 0.11 s and the
+`suite` row 0.05 s: no run over 66 files or 2 500 tests is that fast. When a row is fast and its status
+is red, look for the tool before the code — that is exactly how a missing mypy became "1 error(s)" and a
+missing pytest became "0 passed".
+
+### Reading `gate.json` after a run
+
+PowerShell's `*>` writes **UTF-16LE** and folds the gate's stderr banner into the file, so the artifact is
+a banner followed by a JSON array — `json.load` on it fails, and the banner is the part that explains the
+rows. Either read the human table on the console, or redirect deliberately:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\host_gate.py --json | Set-Content -Encoding utf8 gate.json
+```
+
+`gate.json` and `*.log` are gitignored scratch (`.gitignore`). **The record is the checkpoint doc**
+(`docs/internal/quality/P*_live_checkpoint.md`): quote the command, the interpreter banner, the tally and
+the FAIL rows into it — `P17_live_checkpoint.md` is the shape to copy, including the three redirect logs
+that turned three red rows into three explained ones.
 
 ### If `python -V` prints *nothing*, the `.venv` is contaminated
 
@@ -184,10 +224,11 @@ than editing the doc to make the run look clean.
 
 ## Order to run in
 
-1. `--fast` first: cheap gates, then services, then logs. A FAIL here is a broken
+1. `pip install -e ".[dev]"` if `dev_tools` has ever said SKIP in this repo.
+2. `--fast` first: cheap gates, then services, then logs. A FAIL here is a broken
    build or a stopped service — settle it before anything else.
-2. The full run (no `--fast`): adds the suite on the shipping interpreter.
-3. `--emulate` once the services are green: the dispatch/retrieval half, in-container.
-4. Ask the user before unlocking any mutating flag.
-5. Read the `NEEDS A PERSON` list back to the user verbatim and ask them to run those
+3. The full run (no `--fast`): adds the suite on the shipping interpreter.
+4. `--emulate` once the services are green: the dispatch/retrieval half, in-container.
+5. Ask the user before unlocking any mutating flag.
+6. Read the `NEEDS A PERSON` list back to the user verbatim and ask them to run those
    — they are the difference between "the stack is healthy" and "the bot works".

@@ -381,34 +381,104 @@ paths in a non-raw docstring did exactly that, printing a warning on every run.
 
 ## 12. The first host run, and the interpreter it exposed
 
-`py -3.12 scripts\host_gate.py` on the deployment machine (Docker Desktop up), 2026-12-02. Read off the
-console; the exact strings come from the next `--json` run.
+`py -3.12 scripts\host_gate.py --json *> gate.json` on the deployment machine (Docker Desktop up),
+2026-12-02. `docs/internal/quality/P17_live_checkpoint.md` quotes the artifacts (the 20-check JSON, the
+interpreter banner, `mypy312.log`, `suite.log`, `p5.log`); the numbers below are read off those, not off
+the console — the first version of this section was written from the console and three of its lines were
+wrong, which is the reason that doc exists.
 
 **Measured green on the host** — the half this sweep could never measure from a sandbox:
-`compose_services` (4 containers) · `helper_mode` (`mode=rag`, `reranker=True`) · `rag_sidecars`
-(reranker-llama:8009 up, embedder up) · `studio` (`host.docker.internal:8888/v1`, model loaded) ·
-`logs_quiet` · `legacy_anchor_log` · `logs_import_shape` · `logs_image_payload` · `logs_tracebacks` ·
-`perms_table` (8 CHECKS names resolve) · `anchor_shape` (6 anchors, all typed) · `helper_malformed`
-INFO. **Skipped as boundaries:** `lint` (no ruff in the interpreter used), `logs_shutdown`,
-`logs_fill_counts`, `emulated_commands`, `restart_shutdown`.
+`compose_services` (4 containers, both rag-mode sidecars named) · `helper_mode` (`mode=rag`,
+`reranker=True`, `image_loaded=False`, `docker_ok=True`) · `rag_sidecars` (reranker-llama:8090 up,
+embedder-llama:8091 up) · `logs_quiet` (none of the four §B lines) · `logs_import_shape` ·
+`logs_image_payload` · `logs_tracebacks` (none) · `perms_table` (8 CHECKS names resolve on the
+container's own `discord.Permissions` 2.7.1) · `anchor_shape` (6 anchors, all typed). **INFO:**
+`studio` (`http://host.docker.internal:8888/v1/models` → **HTTP 401**, §14), `logs_fill_counts`
+(**coverage 6023/6023, lagging 0**), `legacy_anchor_log`. **Skipped as boundaries:** `lint` (no ruff in
+the interpreter used), `logs_shutdown`, `helper_malformed`, `emulated_commands`, `restart_shutdown`.
 
-**Three failures, all of them real findings** (backlog #105):
+Tally: **PASS 9 FAIL 3 SKIP 5 INFO 3, wall 9.6 s.**
+
+**Three failures** (backlog #105). §13 says what two of them turned out to be:
 
 | check | host | sandbox |
 |---|---|---|
-| `type_gate` | **FAIL — verdict: 1 error** on Python 3.12.3 | clean on 3.14 with the **same mypy 2.3.1**; `mypy --python-version=3.12` here is also clean, so the version flag alone does not explain it |
-| `suite` | **FAIL** | 2 511 passed |
-| `rehearsals` | **FAIL** — `scripts/qa_p5_session_rehearsal.py` exit 1 | all five rehearsals pass |
+| `type_gate` | **FAIL — verdict: 1 error(s)** at **0.11 s** | clean on 3.14 with the same mypy 2.3.1; `mypy --python-version=3.12` is clean too |
+| `suite` | **FAIL — 0 passed** at **0.05 s** | 2 573 passed |
+| `rehearsals` | **FAIL** — all five, each `exit 1`, 0.80 s total | all five rehearsals pass |
 
 **Why the first two attempts on the host printed nothing at all.** `.\.venv\Scripts\python.exe -V` wrote
 0 bytes to `vtest.log` while `py -3.12 -V` wrote `Python 3.12.3`: the repo's `.venv` held **two venvs in
 one folder** — the host's Windows one (`Scripts/`) and a Unix one (`bin/python` → a path that exists
 only inside the agent sandbox, and no longer there), created by an agent running `venv` into the shared
-working tree. `pyvenv.cfg` claims `version_info = 3.12.12`; the base install answering is 3.12.3. A
-launcher whose base interpreter is gone exits instantly and prints nothing. `AGENTS.md` now carries the
-rule (`.venv` belongs to the host; agents never create a venv inside the repo), the skill carries the
-rebuild recipe, and `_venv_notes` prints the folder's shape in every run's banner. This is the same
-lesson as the interpreter warning, one layer down: **a gate that measures the wrong environment is
-worse than no gate, because it looks like an answer.**
+working tree. `pyvenv.cfg` then claimed `version_info = 3.12.12` while the base install answering was
+3.12.3. A launcher whose base interpreter is gone exits instantly and prints nothing. `AGENTS.md` now
+carries the rule (`.venv` belongs to the host; agents never create a venv inside the repo), the skill
+carries the rebuild recipe, and `_venv_notes` prints the folder's shape in every run's banner. This is
+the same lesson as the interpreter warning, one layer down: **a gate that measures the wrong environment
+is worse than no gate, because it looks like an answer.**
+
+The `.venv` was rebuilt after that, and is the folder `P17_live_checkpoint.md` §4 describes: Windows
+layout only, `version = 3.12.3`, `requirements.txt` installed, `pytest 9.1.1` present, **no mypy, no
+ruff, no coverage**. Which is §13's whole story in one line — that venv can run the suite and cannot run
+the type gate.
+
+---
+
+## 13. P17 — what the host run found, and the two FAILs that were the gate lying
+
+`qa/p17-host-findings`, full write-up in `docs/internal/quality/P17_host_findings.md` and the run's
+artifacts in `P17_live_checkpoint.md`. The interpreter that ran the static half had the **runtime**
+dependencies in it (`requirements.txt`); mypy and ruff live only in
+`pyproject.toml [project.optional-dependencies].dev`. So the two tool FAILs were not measurements:
+
+| the console said | the machine said |
+|---|---|
+| `type_gate FAIL — verdict: 1 error(s)` | `No module named mypy`. The verdict line was mypy's **exit status**, not its count: 1 for one error, 1 for a hundred, 1 for a missing tool. Now it quotes mypy's own `Found N errors`, and a missing mypy gets status 4 → **SKIP** with `pip install -e .[dev]` as the reason |
+| `suite FAIL — 0 passed` | `No module named pytest` → invented "0 passed". Now **SKIP** naming the fix, and a run that printed no counts says what it printed |
+| `rehearsals FAIL — exit 1` ×5 | `/tmp` scratch dirs resolved to `C:/tmp` (drive root, refused) and `shutil.rmtree` died on git's read-only objects (`WinError 5`). A shared `scripts/_rehearsal_space.py` fixes both; the check now carries the traceback tail, because `FAILED:` lines were the only detail it kept |
+
+**The dangerous one was underneath them.** `main.py::_pid_is_alive` asked "is this PID alive?" with
+`os.kill(pid, 0)`. That is a probe on POSIX and `OpenProcess` + **`TerminateProcess`** on Windows, so
+on the deployment host the single-instance guard would have **killed the other bot instance** and then
+started anyway — and the P10 rehearsal that proved the guard refuses a live lock passed while killing
+its own child process. Windows now answers through `GetExitCodeProcess`/`STILL_ACTIVE`, and the
+rehearsal checks the thing that was invisible (`victim.poll() is None`).
+
+Also fixed in passing: `coverage_floors.py --update` rewrote all 276 lines of the evidence file to
+move three numbers (writer style ≠ file style). The writer now matches the file, and a test asserts
+the committed file is byte-identical to what the writer produces.
+
+**Still open — and it is not a type error** (P17 §6). Nothing the host measured showed one: the
+`1 error(s)` was `No module named mypy`, and `mypy --python-version=3.12` on the pinned set is clean.
+The open item is that **the host's static half has never run** — `type_gate` and `suite` never ran,
+`lint` SKIPped — so "mypy: 0 errors over 66 files" is a Python 3.14 statement and "2 573 passed" is a
+Python 3.14 / pytest 9.2.0 statement (pyproject pins 9.1.1). Neither has been measured on the machine
+the bot ships from. The command that closes it is `P17_live_checkpoint.md` §7. If a real 3.12 run does
+report something, `main.py`'s `DEFAULT_IMAGE_MODEL` (`str | None` handed to `openai.AsyncOpenAI(model=…)`)
+is the likely site, and the two repairs there — a guard at the call site, or a narrower annotation in
+the owner's `config/settings.py` — are not equivalent.
+
+**Standing after P17:** `pytest` 2 573 · `ruff` clean · type gate clean here (3.14, and at a 3.12 target)
+/ **host: never ran** · 12 coverage floors held (P10 81.5, P13 98.5, swept total 90.03%) · five
+rehearsals green · `host_gate` green on the host's stack (4 containers, helper `mode=rag`, both RAG
+sidecars, index 6023/6023, no tracebacks, perms table and anchor shape resolved against the container's
+own discord.py). `main` remains held at `d945f18` — the landing decision is §10's, and the evidence
+behind it is now a command rather than a promise.
+
+---
+
+## 14. What the host run taught the kit (same package, later commits)
+
+Four changes, each one because a real number on the host was unreadable:
+
+| change | why |
+|---|---|
+| `check_dev_tools`, **first** in `CHECKS` | a missing mypy arrived as `type_gate FAIL`, a missing pytest as `suite FAIL — 0 passed`, and nothing connected them. The gate now asks its own interpreter for mypy/pytest/ruff and prints one instruction (`pip install -e .[dev]`, mypy 2.3.1 · pytest 9.1.1 · ruff 0.16.8) before the consequences. It probes the trio `pyproject [dev]` declares, and a test reads pyproject to make sure it stays that trio |
+| `check_studio` sends a credential | the host answered `HTTP 401` and the gate reported INFO, which is not a decision. It now sends the bearer the image backend itself would send (`IMAGE_INFER_API_KEY`, else `INFER_API_KEY`): 2xx → PASS saying whether it was authenticated; 401/403 **with** the key → **FAIL**, because a card that rejects the bot's credential is a card `/image` cannot paint with; 401 with no key set → INFO naming the variable. The key is never printed |
+| the pins quoted in the gate's own strings | it said `pytest==8.4.3`, which pyproject has not pinned for a while (9.1.1). A gate that misquotes the pinned set teaches the wrong install line |
+| `/gate.json` and `*.log` gitignored, `P17_live_checkpoint.md` written | a host run leaves UTF-16 artifacts in the repo root. Their content is evidence and belongs in a doc; the files themselves must not ride into a commit |
+
+`tests/test_host_gate.py` is now 139 tests (was 115), including the credential shapes and the pin check.
 
 

@@ -1,0 +1,202 @@
+# P17 live checkpoint — the host run, as its own artifacts recorded it
+
+Sweep item #105. Every other package in `docs/internal/quality/` has a `*_live_checkpoint.md`
+written from a run on the owner's machine. This one is the first of the sweep, and it is written from
+**the files that run left behind**, not from memory of it:
+
+| artifact | what it is | state |
+|---|---|---|
+| `gate.json` | `scripts/host_gate.py --json` output (20 checks) | gitignored scratch (`/gate.json` in `.gitignore`), quoted below in full |
+| `mypy312.log` | `py -3.12 -m mypy bot_core commands kb utils config main.py` | gitignored (`*.log`), quoted verbatim in §3 |
+| `suite.log` | `py -3.12 -m pytest -q --tb=short` | ditto |
+| `p5.log` | `py -3.12 scripts\qa_p5_session_rehearsal.py` | ditto — the traceback behind the `rehearsals` FAIL |
+| `vtest.log`, `vtest2.log` | `.venv\Scripts\python.exe -V` and `py -3.12 -V`, from the earlier "the gate finished instantly" diagnosis (P16 §9) | ditto |
+
+PowerShell wrote all six **UTF-16LE with a BOM**, and it merged the gate's stderr banner into
+`gate.json`, so the file is a banner followed by a JSON array — a JSON reader must skip the prefix.
+That is also why these files are gitignored: they are machine-shaped scratch, and their *content*
+belongs in a doc like this one.
+
+---
+
+## §1 The command, and the interpreter it actually used
+
+From the banner the artifact begins with:
+
+```
+py : python 3.12.3  C:\Users\<owner>\AppData\Local\Programs\Python\Python312\python.exe
+At line:1 char:1
++ py -3.12 scripts\host_gate.py --json *> gate.json
+repo C:\Repos\GitHub_Me\HumbelChat  checks 20  wall 9.6s
+  note this run is NOT .venv's python: it is C:\Users\<owner>\AppData\Local\Programs\Python\Python312\python.exe,
+  and the local checks (lint especially) run on what THAT interpreter has installed
+`docker compose ps` exit 0: 4 container(s)
+PASS 9   FAIL 3   SKIP 5   INFO 3
+```
+
+Two things to read off that before any check:
+
+* **It ran the system Python 3.12.3, not the repo's `.venv`.** The command says `py -3.12`, and the
+  banner (`host_gate.py::_venv_notes`, added in P16 §9) said so unprompted. The half of the gate that
+  runs *inside* the interpreter therefore measured an interpreter with no dev tools in it (§3).
+* **The banner is what made this diagnosable.** Before P16 §8 the run printed a table and a tally and
+  nothing about what it had run on; 9.6 s of wall time looked like a measurement.
+
+## §2 All 20 checks, as `gate.json` reported them
+
+| check | status | secs | detail (trimmed) |
+|---|---|---|---|
+| `type_gate` | **FAIL** | 0.11 | verdict: 1 error(s) |
+| `lint` | **SKIP** | 0.05 | ruff is not installed in this interpreter |
+| `suite` | **FAIL** | 0.05 | 0 passed |
+| `rehearsals` | **FAIL** | 0.80 | qa_p5 / qa_p6 / qa_p8 / qa_p10 / qa_p11: exit 1 (five, no reason) |
+| `compose_services` | **PASS** | 0.16 | 4 container(s); rag-mode sidecars: `humbelchat-embedder-llama`, `humbelchat-reranker-llama` |
+| `helper_mode` | **PASS** | 0.06 | mode=rag; reranker=True; embedder=True; image_loaded=False; docker_ok=True |
+| `rag_sidecars` | **PASS** | 0.03 | reranker-llama:8090 up; embedder-llama:8091 up |
+| `studio` | **INFO** | 0.02 | `http://host.docker.internal:8888/v1/models` → HTTP 401 |
+| `logs_quiet` | **PASS** | 0.19 | none of the four §B lines in the last 30m |
+| `logs_shutdown` | **SKIP** | 0.19 | no shutdown in this log window; `--allow-restart` unlocks `docker compose restart bot` |
+| `logs_fill_counts` | **INFO** | 0.19 | 1 window: lagging 0, coverage **6023/6023** |
+| `legacy_anchor_log` | **INFO** | 0.19 | no legacy-anchor announcement in this window |
+| `logs_import_shape` | **PASS** | 0.16 | no import-shape lines |
+| `logs_image_payload` | **PASS** | 0.20 | no `not subscriptable` line |
+| `logs_tracebacks` | **PASS** | 0.19 | no tracebacks |
+| `perms_table` | **PASS** | 5.99 | 8 CHECKS names all resolve on the container's own `discord.Permissions` |
+| `anchor_shape` | **PASS** | 1.03 | 6 anchors, all typed |
+| `helper_malformed` | **SKIP** | 0.00 | opt-in (`--allow-helper-post`): POSTs to `/mode` |
+| `emulated_commands` | **SKIP** | 0.00 | opt-in (`--emulate`) |
+| `restart_shutdown` | **SKIP** | 0.00 | opt-in (`--allow-restart`) |
+
+**`PASS 9 FAIL 3 SKIP 5 INFO 3`, wall 9.6 s.**
+
+## §3 The three FAILs, and the artifact that explains each
+
+### `type_gate` — 0.11 s, and the interpreter's own answer
+
+```
+py : C:\Users\<owner>\AppData\Local\Programs\Python\Python312\python.exe: No module named mypy
+At line:1 char:1
++ py -3.12 -m mypy bot_core commands kb utils config main.py *> mypy312 …
+```
+
+No run over 66 source files finishes in a tenth of a second. `verdict: 1 error(s)` was mypy's **exit
+status** printed as a count (`scripts/type_gate.py`, fixed in P17 §1): mypy exits 1 for one error, for
+a hundred, and for "No module named mypy". **There was no type error in that number.** See §6.
+
+### `suite` — 0.05 s
+
+```
+py : C:\Users\<owner>\AppData\Local\Programs\Python\Python312\python.exe: No module named pytest
++ py -3.12 -m pytest -q --tb=short *> suite.log
+```
+
+"0 passed" was manufactured by a regex that found no counts and defaulted to zero (fixed in P17 §2).
+
+### `rehearsals` — 0.80 s for five scripts, one line of detail each
+
+```
+  File "C:\Repos\GitHub_Me\HumbelChat\scripts\qa_p5_session_rehearsal.py", line 31, in <module>
+    shutil.rmtree(ROOT)
+  …
+PermissionError: [WinError 5] Access is denied:
+  '\\tmp\\p5\\install\\humblewood.git\\objects\\09\\903581ad2d76b7db4dd2cf58d37ed7fe361772'
+```
+
+The crash is in the **cleanup of a copy of the repo's own `.git`** before the rehearsal has rehearsed
+anything: `pathlib` resolves `/tmp/…` on Windows to a folder at the root of the drive, git writes
+object files read-only, and `shutil.rmtree` cannot unlink them. Fixed in P17 §3
+(`scripts/_rehearsal_space.py`: `fresh_root()` on the platform temp dir keyed by PID, `remove_tree()`
+with an `onexc` rescue). The gate's other half of the fix: a `FAILED:` line and a traceback tail
+instead of `exit 1`.
+
+## §4 The `.venv` that was there (read from the shared mount after the run)
+
+```
+home = C:\Users\<owner>\AppData\Local\Programs\Python\Python312
+include-system-site-packages = false
+version = 3.12.3
+executable = C:\Users\<owner>\AppData\Local\Programs\Python\Python312\python.exe
+command = C:\Users\<owner>\…\python.exe -m venv C:\Repos\GitHub_Me\HumbelChat\.venv
+```
+
+Windows layout only (`Scripts/`, no `bin/`) — the mixed-layout contamination diagnosed in P16 §9 was
+rebuilt before this run. What is installed in it: 24 launcher exes, `pytest 9.1.1`, `pytest_asyncio
+1.4.0`, `discord_py 2.7.1`, `openai 2.44.0`, `httpx 0.28.1`, `numpy 1.26.4`, `fastembed 0.8.0`,
+`pillow 12.3.0` … and **no mypy, no ruff, no coverage**. That is `requirements.txt` (which carries
+pytest and pytest-asyncio) and not `pyproject [project.optional-dependencies].dev`.
+
+`vtest.log` is **0 bytes** and `vtest2.log` is `Python 3.12.3` — the P16 §9 pair: the contaminated
+launcher printed nothing, the system interpreter answered.
+
+## §5 Which versions each measurement belongs to
+
+This is the part of "the suite passes" that a reader needs before believing it across machines:
+
+| where | interpreter | mypy | ruff | pytest |
+|---|---|---|---|---|
+| the sweep's own runs (this sandbox) | **3.14** | 2.3.1 ✓ pinned | 0.16.8 ✓ pinned | **9.2.0** (pyproject pins 9.1.1) |
+| `pyproject.toml [dev]` pins | — | 2.3.1 | 0.16.8 | 9.1.1, pytest-asyncio 1.4.0, pytest-cov 7.0.0 |
+| the host `.venv` today | 3.12.3 | — | — | 9.1.1 ✓ |
+| the container the bot ships in | `python:3.12-slim` | not installed (runtime image) | not installed | not installed |
+
+So: **2562 passed** is a Python 3.14 / pytest 9.2.0 statement. `Success: no issues found in 66 source
+files` is a Python 3.14 statement, and it is also clean with `--python-version=3.12` on the pinned
+mypy — which is a *target-version* statement, not the same thing as running mypy inside 3.12. Neither
+has been measured on the host.
+
+## §6 What the host has therefore never measured
+
+| gate | host state on 2026-12-02 | why |
+|---|---|---|
+| `type_gate` | **never ran** | `No module named mypy` in the interpreter that ran it |
+| `lint` | SKIP | no `ruff` module there |
+| `suite` | **never ran** | `No module named pytest` in that interpreter |
+| `rehearsals` | ran and failed | the POSIX scratch-space bug (§3), fixed after the run |
+| everything that asks the stack | measured and green | compose, helper, sidecars, six log checks, perms table, anchor shape |
+
+There is **no open type error** in these artifacts, and recording that matters: the run said
+"1 error(s)" and it would have been easy to write a finding about `main.py` and a `str | None`. The
+finding is instead that **the static half of the sweep has never been run on the deployment machine**
+— and `SWEEP_REPORT.md` §10's "main is not landed" rests on that, not on a failure.
+
+## §7 The next run, in the order that avoids the two traps
+
+```powershell
+cd C:\Repos\GitHub_Me\HumbelChat
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"        # mypy 2.3.1, ruff 0.16.8, pytest 9.1.1
+.\.venv\Scripts\python.exe scripts\host_gate.py --json *> gate.json
+```
+
+Use `.venv`'s launcher, **not `py -3.12`**: the first banner line has to read
+`python 3.12.3  C:\Repos\GitHub_Me\HumbelChat\.venv\Scripts\python.exe`, and `dev_tools` (added after
+this run, `scripts/host_gate.py::check_dev_tools`) has to read `PASS`. If the banner says
+`…\Programs\Python\Python312\python.exe`, the run is measuring the wrong interpreter again and the
+static half will be three results about a tool that is not there.
+
+The three opt-ins that turn the remaining SKIPs into measurements — each unlocks something with a side
+effect, which is why they are flags:
+
+```powershell
+… scripts\host_gate.py --allow-restart        # logs_shutdown + restart_shutdown (restarts the bot)
+… scripts\host_gate.py --allow-helper-post    # helper_malformed (POSTs to the endpoint that owns a GPU)
+… scripts\host_gate.py --emulate              # emulated_commands (writes history rows in the container)
+```
+
+## §8 What the green half proves, and what it does not
+
+Proven on the deployment machine, first time in this sweep:
+
+* the stack is up and shaped right — 4 containers, both rag-mode sidecars present by name;
+* the gpu-switch helper answers its own mode JSON: `mode=rag`, reranker and embedder running, no image
+  loaded, `docker_ok=True` — i.e. the card is in the state the bot leaves it in;
+* the index is whole: **coverage 6023/6023, lagging 0**;
+* none of the four P14 §B lines appear, and **no tracebacks at all** in the window;
+* `perms_report.CHECKS` — the table P14 §D guarded — resolves against **the container's own**
+  `discord.Permissions` (2.7.1), not the sandbox's;
+* all 6 Visual Anchors are typed field lines, so the composer's verbatim-painting path is live data,
+  not a fixture.
+
+Not proven: a fresh shutdown (§5), the malformed-body rejections at `/mode`, the emulated command
+surface, whether Studio accepts **the bot's own credential** (the 401 in §2 — `check_studio` now sends
+the `IMAGE_INFER_API_KEY`/`INFER_API_KEY` bearer the image backend sends, so the next run answers that
+question instead of reporting INFO), and the whole static half (§6).

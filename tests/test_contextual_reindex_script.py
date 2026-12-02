@@ -69,7 +69,7 @@ def cache(tmp_path):
 
 
 class TestStampAndStatus:
-    """The #80 re-embed stamp (\`__v__\`) as seen from the CLI."""
+    """The #80 re-embed stamp (`__v__`) as seen from the CLI."""
 
     def test_status_reports_lines_vectors_and_orphans(self, cache):
         persist, kb = cache
