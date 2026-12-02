@@ -14,11 +14,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
-import openai
 import pytest
 
 import bot_core.image_backend as B
@@ -213,3 +211,43 @@ class TestLoadRetryTiming:
 
 
 # ── §C the helper's verdict is read as a substring of its prose ──────────
+class TestSwitchVerdictContract:
+    async def test_a_detail_that_only_mentions_a_refusal_is_not_a_refusal(
+            self, card, modes):
+        card["server"].mode_reply = {
+            "ok": True, "mode": "rag",
+            "detail": "rag mode restored (the earlier image switch was refused; "
+                      "reranker+embedder healthy on GPU 0)"}
+        await B._switch_gpu_mode("rag")           # must NOT raise
+        assert modes == ["rag"], "retrieval must be told the card is back in rag mode"
+
+    async def test_the_documented_refusal_shape_is_still_a_refusal(self, card, modes):
+        card["server"].mode_reply = {
+            "ok": True, "mode": "rag",
+            "detail": "refused: image backend unreachable — staying in rag mode"}
+        with pytest.raises(B.ImageGenError, match="refused the switch to image"):
+            await B._switch_gpu_mode("image")
+        assert modes == [], "a refused switch must not change what retrieval believes"
+
+    async def test_a_restore_whose_health_check_failed_is_a_warning(self, card, logs):
+        """The helper says the sidecars did not come back. 'gpu mode -> rag' at
+        INFO is the same line a healthy restore writes — the degradation is the
+        point of the message."""
+        card["server"].mode_reply = {
+            "ok": True, "mode": "rag",
+            "detail": "rag mode restored BUT health check failed (check docker logs)"}
+        await B._switch_gpu_mode("rag")
+        rec = [r for r in logs if "gpu mode -> rag" in r.getMessage()]
+        assert rec, [r.getMessage() for r in logs]
+        assert rec[0].levelno >= logging.WARNING, (
+            f"an unhealthy rag restore was logged at {rec[0].levelname}")
+
+    async def test_a_healthy_restore_stays_an_info_line(self, card, logs):
+        card["server"].mode_reply = {"ok": True, "mode": "rag",
+                                     "detail": "reranker+embedder healthy on GPU 0"}
+        await B._switch_gpu_mode("rag")
+        rec = [r for r in logs if "gpu mode -> rag" in r.getMessage()]
+        assert rec and rec[0].levelname == "INFO", [r.getMessage() for r in logs]
+
+
+# ── §D a proxy answering 200 with HTML escapes as a raw JSON error ───────

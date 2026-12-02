@@ -319,7 +319,15 @@ async def _switch_gpu_mode(mode: str) -> None:
     async with httpx.AsyncClient(timeout=GPU_SWITCH_TIMEOUT_S) as client:
         out = await _helper(client, "POST", "/mode", json={"mode": mode})
     detail = str(out.get("detail", out))
-    if "refused" in detail:
+    # The helper's OWN verdict, per its documented contract
+    # (scripts/gpu_switch_helper.py): a refused switch is a 200 whose detail
+    # STARTS with "refused:"; a hard failure is a 500, which _helper has already
+    # raised. Matching "refused" anywhere in the prose was wrong in both
+    # directions: a healthy rag restore whose detail merely MENTIONED an earlier
+    # refusal raised ImageGenError (so the caller believed the card was not back
+    # in rag mode) and skipped the retrieval notification the restore exists to
+    # make.
+    if out.get("ok") is False or detail.startswith("refused:"):
         # The helper deliberately kept the card in rag mode because the image
         # backend is unreachable — do NOT proceed to paint against a card
         # that never got the diffusion slot.
@@ -327,7 +335,18 @@ async def _switch_gpu_mode(mode: str) -> None:
     global _bot_switched
     if mode == "image":
         _bot_switched = True
-    log.info("gpu mode -> %s (%.1f s): %s", mode, time.monotonic() - t0, detail[:160])
+    if "health check failed" in detail:
+        # SEVERITY only, not behaviour: the card IS in rag mode, so the mode
+        # claim sent to retrieval stays "rag" — but this is not the healthy
+        # restore line and must not read like one. The reranker/embedder may be
+        # down, and an INFO line buried among successful switches is how that
+        # stays invisible for a whole session. (The helper has no structured
+        # health field to read here; adding one is a gpu-switch-helper change,
+        # not a bot-side one.)
+        log.warning("gpu mode -> %s (%.1f s): %s — verify with: scripts/gpu_switch.sh status",
+                    mode, time.monotonic() - t0, detail[:160])
+    else:
+        log.info("gpu mode -> %s (%.1f s): %s", mode, time.monotonic() - t0, detail[:160])
     _notify_retrievers_gpu_mode(mode)
 def _image_client() -> AsyncOpenAI:
     """OpenAI client for the IMAGE backend (Studio; IMAGE_INFER_URL).
