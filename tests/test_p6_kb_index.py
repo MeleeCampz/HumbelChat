@@ -418,6 +418,49 @@ class TestFillModelChoice:
         assert picked == "llama3.1:8b"
 
     @pytest.mark.asyncio
+    async def test_the_fill_reads_its_model_from_settings_not_the_reexport(self, monkeypatch):
+        """`DEFAULT_MODEL` has two names in this repo and only one is the source.
+
+        `bot_core.ai_client.DEFAULT_MODEL` is a re-export of
+        `config.settings.DEFAULT_MODEL`, and `resolve_fill_model` reads the
+        settings one (P14 §E made that explicit, because an implicit re-export is
+        something mypy will not vouch for). The P6 rehearsal kept patching the
+        re-export for eleven packages and passed; after the read moved it measured
+        nothing and reported `picked None`. Which name is authoritative is
+        therefore a promise, and this is where it is pinned — in both directions.
+        """
+        from kb import contextual_gen
+        import bot_core.ai_client as AI
+
+        hosted = {"settings-side-model:latest", "llama3.1:8b"}
+        monkeypatch.setattr(contextual_gen, "_defer_log", lambda *a, **k: None)
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_MODEL", "")
+        monkeypatch.setattr("config.settings.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK", True)
+        # The settings value IS hosted, the re-export value is not.
+        monkeypatch.setattr("config.settings.DEFAULT_MODEL", "settings-side-model:latest")
+        monkeypatch.setattr(AI, "DEFAULT_MODEL", "reexport-side-model:9")
+
+        with patch("bot_core.ai_client._backend_model_ids",
+                   new=AsyncMock(return_value=set(hosted))):
+            ok, picked = await contextual_gen.resolve_fill_model(object(), timeout=1)
+        assert (ok, picked) == (True, None), (
+            "the fill chose a fallback model although the model config.settings names "
+            "is hosted — something is reading DEFAULT_MODEL from the wrong module"
+        )
+
+        # The mirror: a hosted re-export must NOT stop the fallback that the
+        # settings value triggers.
+        monkeypatch.setattr("config.settings.DEFAULT_MODEL", "not-hosted-model:latest")
+        monkeypatch.setattr(AI, "DEFAULT_MODEL", "settings-side-model:latest")
+        with patch("bot_core.ai_client._backend_model_ids",
+                   new=AsyncMock(return_value=set(hosted))):
+            ok, picked = await contextual_gen.resolve_fill_model(object(), timeout=1)
+        assert (ok, picked) == (True, "llama3.1:8b"), (
+            "the re-export silenced the fallback — the settings value is the one that "
+            "must decide"
+        )
+
+    @pytest.mark.asyncio
     async def test_pinned_model_that_is_not_hosted_still_defers(self, monkeypatch):
         """The refusal path is unchanged: a pinned id the backend does not host."""
         from kb import contextual_gen

@@ -194,9 +194,14 @@ async def main() -> int:
     hosted = ["Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf", "llama3.1:8b"]
     S.CONTEXTUAL_FILL_MODEL = ""
     S.CONTEXTUAL_FILL_ALLOW_MODEL_FALLBACK = True
+    # Set the knob the fill READS. `resolve_fill_model` imports DEFAULT_MODEL from
+    # config.settings (P14 §E); `bot_core.ai_client.DEFAULT_MODEL` is only a
+    # re-export. This rehearsal used to patch the re-export and passed for eleven
+    # packages; once the read moved it measured nothing — `want` was empty, the
+    # function answered "use the default", and the check reported `picked None`.
+    S.DEFAULT_MODEL = "not-hosted-model:latest"
     import bot_core.ai_client as AI
 
-    AI.DEFAULT_MODEL = "not-hosted-model:latest"
     with patch.object(AI, "_backend_model_ids", new=AsyncMock(return_value=set(hosted))):
         ok, picked = await contextual_gen.resolve_fill_model(object(), timeout=1)
     check("the fill falls back to the SMALL hosted model", ok and picked == "llama3.1:8b",
