@@ -18,6 +18,7 @@ subprocess on a machine this suite is not on.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import pathlib
 import subprocess
@@ -36,11 +37,16 @@ QUALITY_DOCS = ROOT / "docs" / "internal" / "quality"
 
 # ─────────────────────────── fixtures ───────────────────────────
 
-def make_gate(tmp_path: pathlib.Path, **opts: object) -> hg.Gate:
-    """A gate rooted in a scratch dir with a synthetic .env — never the real repo's config."""
+def make_gate(tmp_path: pathlib.Path, env_extra: str = "", **opts: object) -> hg.Gate:
+    """A gate rooted in a scratch dir with a synthetic .env — never the real repo's config.
+
+    `env_extra` appends lines to that synthetic file, because `Gate` reads .env once in its
+    constructor: writing the file after the gate exists would change a file the gate never re-read.
+    """
     (tmp_path / ".env").write_text(
         "HOST_GPU_SWITCH_PORT=8123\n"
-        "IMAGE_INFER_URL=http://studio.test:8888/v1\n",
+        "IMAGE_INFER_URL=http://studio.test:8888/v1\n"
+        + env_extra,
         encoding="utf-8",
     )
     return hg.Gate(hg.Options(**opts), root=tmp_path)
@@ -69,9 +75,16 @@ def stub(gate: hg.Gate, *, rc: int = 0, out: str = "", err: str = "",
         gate._trace(list(argv), rc, time.monotonic())   # same bookkeeping the real seam does
         return rc, out, err
 
-    def fake_http(url, *, method: str = "GET", body: bytes | None = None, timeout: int = 12):
-        calls.append(("http", method, url))
-        return http(url, method, body) if callable(http) else (200, "{}", "")  # type: ignore[misc]
+    def fake_http(url, *, method: str = "GET", body: bytes | None = None,
+                  headers: dict[str, str] | None = None, timeout: int = 12):
+        calls.append(("http", method, url, headers))
+        if not callable(http):
+            return (200, "{}", "")
+        # A fixture that only speaks the oldest shape of this seam could not measure a check that uses
+        # a newer parameter, so the fixture is asked which shape it takes.
+        if "headers" in inspect.signature(http).parameters:  # type: ignore[arg-type]
+            return http(url, method, body, headers)  # type: ignore[misc]
+        return http(url, method, body)  # type: ignore[misc]
 
     def fake_rows() -> list[dict[str, str]]:
         # mirrors Gate.compose_rows' bookkeeping so a test never hand-sets the gate's internals
@@ -946,3 +959,166 @@ class TestTheRegistry:
         cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         omits = cfg["tool"]["coverage"]["run"]["omit"]
         assert "scripts/host_gate.py" in omits, "name it in [tool.coverage.run] omit"
+
+
+class TestWhatAMissingToolLooksLike:
+    """P17 §1/§2 — the host's first run (2026-12-02) reported `type_gate FAIL "verdict: 1 error(s)"`
+    and `suite FAIL "0 passed"` on an interpreter that had **no mypy and no pytest installed**. Both
+    were the wrapper mistaking a tool's failure-to-start for a measurement of the code. A missing tool
+    is a boundary: it is reported as SKIP with the install command in the reason, exactly like a
+    sandbox that cannot see Docker.
+    """
+
+    def test_type_gate_skips_when_the_wrapper_says_there_is_no_mypy(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=hg.TYPE_GATE_NO_TOOL,
+             out="verdict: mypy is not installed in this interpreter — `pip install -e .[dev]\"")
+        res = hg.check_type_gate(gate)
+        assert res.status == "SKIP", res.detail
+        assert "not installed" in res.detail and ".[dev]" in res.detail
+
+    def test_type_gate_skips_on_the_raw_no_module_named_shape(self, tmp_path):
+        """Also without the wrapper: a bare `python -m mypy` failing this way is not a type error."""
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="/usr/local/bin/python3.12: No module named mypy")
+        res = hg.check_type_gate(gate)
+        assert res.status == "SKIP" and "not installed" in res.detail
+
+    def test_the_number_a_failing_type_gate_prints_is_the_number_mypy_found(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, out="main.py:761: error: No overload variant  [call-overload]\n"
+                             "Found 1 error in 1 file (checked 66 source files)\nverdict: 1 error(s)")
+        res = hg.check_type_gate(gate)
+        assert res.status == "FAIL" and res.detail == "verdict: 1 error(s)", res.detail
+
+    def test_a_suite_with_no_pytest_is_not_reported_as_zero_tests(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="/usr/local/bin/python3.12: No module named pytest")
+        res = hg.check_suite(gate)
+        assert res.status == "SKIP", res.detail
+        assert "not installed" in res.detail and "not a failed suite" in res.detail
+
+    def test_a_suite_that_reported_no_counts_says_what_it_printed(self, tmp_path):
+        """Inventing "0 passed" for a collection crash reads like a suite that ran and lost."""
+        gate = make_gate(tmp_path)
+        stub(gate, rc=2, out="ERROR tests/test_x.py - ImportError while importing test module\n"
+                             "no tests ran in 0.04s")
+        res = hg.check_suite(gate)
+        assert res.status == "FAIL"
+        assert "ImportError" in res.detail, res.detail
+
+    def test_a_rehearsal_failure_carries_the_reason_not_just_an_exit_code(self, tmp_path):
+        """Five `exit 1`s in one line told the reader nothing; the p5 cause was a WinError 5 three
+        lines above the exit. The last thing a script printed is carried out now."""
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="Traceback (most recent call last):\n"
+                             "  File \"scripts/qa_p5_session_rehearsal.py\", line 31, in <module>\n"
+                             "    shutil.rmtree(ROOT)\n"
+                             "PermissionError: [WinError 5] Access is denied: "
+                             "'C:/tmp/p5/install/humblewood.git/objects/09/903581ad'")
+        res = hg.check_rehearsals(gate)
+        assert res.status == "FAIL"
+        assert "WinError 5" in res.detail, res.detail
+
+    def test_a_rehearsal_that_cannot_import_the_project_names_the_environment(self, tmp_path):
+        """Not a broken rehearsal: the interpreter cannot import the repo at all. That is the same
+        boundary as `suite`, and it has to be said as one."""
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err="ModuleNotFoundError: No module named 'discord'")
+        res = hg.check_rehearsals(gate)
+        assert res.status == "FAIL" and "dependencies" in res.detail, res.detail
+
+    def test_the_two_wrappers_agree_on_what_no_tool_means(self):
+        """`host_gate` reads `type_gate`'s status, so "no tool here" has to be one number."""
+        import scripts.type_gate as tg
+        assert hg.TYPE_GATE_NO_TOOL == tg.NO_TOOL_EXIT
+
+
+class TestTheDevToolsProbe:
+    """P17 §1/§2: a missing mypy reached the host's reader as `type_gate FAIL`, a missing pytest as
+    `suite FAIL — 0 passed`, and nothing connected them. The gate now asks its own interpreter first."""
+
+    def test_the_probe_runs_before_anything_that_needs_the_tools(self):
+        """Otherwise the reader sees three consequences and has to find the cause themselves, which is
+        exactly what happened on 2026-12-02."""
+        assert hg.CHECKS[0].name == "dev_tools"
+        assert "dev_tools" in hg.LOCAL_CHECKS, "it measures this interpreter, like the checks it explains"
+
+    def test_a_missing_tool_is_named_with_the_line_that_installs_it(self):
+        probe = lambda m: None if m in ("mypy", "pytest") else object()  # noqa: E731
+        r = hg.check_dev_tools(hg.Gate(hg.Options()), probe=probe)
+        assert r.status == "SKIP"
+        # The named list is the whole sentence's subject: exactly the tools this interpreter lacks.
+        assert r.detail.startswith("mypy, pytest not importable"), r.detail
+        assert "pip install -e .[dev]" in r.detail
+        assert "requirements.txt installs the runtime set only" in r.detail, \
+            "the reason a venv built from requirements.txt cannot run the static half"
+        for pin in ("2.3.1", "9.1.1", "0.16.8"):
+            assert pin in r.detail, "the versions the sweep measured with are part of the instruction"
+
+    def test_an_interpreter_that_has_them_says_so(self):
+        probe = lambda m: object()  # noqa: E731
+        r = hg.check_dev_tools(hg.Gate(hg.Options()), probe=probe)
+        assert r.status == "PASS"
+
+    def test_the_pinned_trio_it_probes_is_the_one_pyproject_declares(self):
+        """A probe that checks for the wrong names would PASS on a machine that cannot run the gate."""
+        import tomllib
+        root = pathlib.Path(__file__).resolve().parents[1]
+        with open(root / "pyproject.toml", "rb") as fh:
+            py = tomllib.load(fh)
+        declared = {s.split("==")[0] for s in py["project"]["optional-dependencies"]["dev"]}
+        assert set(hg.DEV_TOOLS) <= declared, hg.DEV_TOOLS
+        assert hg.DEV_TOOLS == ("mypy", "pytest", "ruff")
+
+
+# ─────────────────── the Studio credential (P17 §8, from the host's HTTP 401) ───────────────────
+
+class TestTheStudioCredential:
+    """`gate.json` (2026-12-02) reported `studio INFO — HTTP 401`. That single number meant two
+    different things and the gate could not tell them apart: "Studio wants a key .env does not set"
+    (a config gap) and "Studio rejects the key the bot has" (a broken /image). It now asks with the
+    header `bot_core/image_backend.py` asks with."""
+
+    def test_a_401_with_no_key_in_env_names_the_var_that_fixes_it(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (401, "", ""))
+        res = hg.check_studio(gate)
+        assert res.status == "INFO"
+        assert "INFER_API_KEY is empty in .env" in res.detail, res.detail
+        assert "also what /image would get" in res.detail, \
+            "a 401 here is not trivia: it is the answer the bot's own image call would get"
+
+    def test_a_401_WITH_the_key_sent_is_a_failure_because_the_card_refuses_the_bot(self, tmp_path):
+        gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=secret-studio-key\n")
+        calls = stub(gate, http=lambda url, method, body, headers: (401, "", ""))
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL", "reachable is not usable: the helper's switch would die here"
+        assert "IMAGE_INFER_API_KEY" in res.detail and "rejects the credential" in res.detail
+        assert "secret-studio-key" not in res.detail, "the gate reports a credential, never prints one"
+        url = gate.studio_url()
+        assert ("http", "GET", url, {"Authorization": "Bearer secret-studio-key"}) in calls, calls
+
+    def test_a_pass_says_whether_it_was_authenticated(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body, headers: (200, "[]", ""))
+        res = hg.check_studio(gate)
+        assert res.status == "PASS" and "with no key (.env sets none)" in res.detail
+        gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=k\n")
+        calls = stub(gate, http=lambda url, method, body, headers: (200, "[]", ""))
+        assert "with the key from IMAGE_INFER_API_KEY" in hg.check_studio(gate).detail
+        assert calls[0][3] == {"Authorization": "Bearer k"}
+
+    def test_the_key_lookup_is_the_one_config_settings_uses(self):
+        """IMAGE_INFER_API_KEY, else INFER_API_KEY. A gate that probes with a different credential
+        proves nothing about the bot's own calls."""
+        assert hg._studio_key({"IMAGE_INFER_API_KEY": "a", "INFER_API_KEY": "b"}) == "a"
+        assert hg._studio_key({"INFER_API_KEY": "b"}) == "b"
+        assert hg._studio_key({}) == ""
+
+    def test_an_empty_IMAGE_INFER_API_KEY_falls_back_and_names_the_right_var(self, tmp_path):
+        gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=\nINFER_API_KEY=chat-key\n")
+        stub(gate, http=lambda url, method, body, headers: (403, "", ""))
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL" and "INFER_API_KEY sent" in res.detail, res.detail
+        assert "IMAGE_INFER_API_KEY sent" not in res.detail

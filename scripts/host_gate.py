@@ -91,6 +91,11 @@ REHEARSALS = (
     "scripts/qa_p11_image_rehearsal.py",
 )
 
+#: `scripts/type_gate.py`'s NO_TOOL_EXIT (P17 §1): "there is no mypy in this interpreter", which is a
+#: different report from "there are N errors" and has to reach the console as a SKIP with a reason.
+#: The first host run (2026-12-02) printed "1 error(s)" for a bare `No module named mypy`.
+TYPE_GATE_NO_TOOL = 4
+
 #: The four log lines §B added (P14_cross_cutting §B2/§B3/§B4/§B6). On a healthy machine none of
 #: them appear; an appearance is information about THIS machine's index, which is the point.
 QUIET_LINES_B: tuple[str, ...] = (
@@ -244,12 +249,16 @@ class Gate:
 
     # ── http seam ─────────────────────────────────────────────────────────────
     def http(self, url: str, *, method: str = "GET", body: bytes | None = None,
+             headers: dict[str, str] | None = None,
              timeout: int = 12) -> tuple[int | None, str, str]:
         if method != "GET" and not self.opts.allow_helper_post:
             return None, "", f"refused: {method} {url} needs --allow-helper-post"
         req = urllib.request.Request(url, data=body, method=method)
         if body is not None:
             req.add_header("Content-Type", "application/json")
+        for k, v in (headers or {}).items():
+            if v:
+                req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return int(resp.status), resp.read().decode("utf-8", "replace"), ""
@@ -472,16 +481,49 @@ class Check:
     needs: str = ""      # what has to be unlocked for this check to be possible at all
 
 
+DEV_TOOLS = ("mypy", "pytest", "ruff")
+"""`pyproject.toml [project.optional-dependencies].dev` — the pinned trio the static half of this gate
+runs on. `requirements.txt` carries the RUNTIME set only, which is how the host's first run came to
+report three static results from an interpreter that had none of them (P17 §1/§2)."""
+
+
+def check_dev_tools(g: Gate, probe=None) -> Result:  # noqa: ANN001 - seam for the hermetic tests
+    """Say up front whether this interpreter can run the static checks at all.
+
+    Without it, a missing mypy reaches the reader as `type_gate FAIL`, a missing pytest as
+    `suite FAIL — 0 passed` and a missing ruff as a SKIP three lines apart, and nothing connects them.
+    """
+    import importlib.util
+
+    find = probe or importlib.util.find_spec
+    missing = [m for m in DEV_TOOLS if find(m) is None]
+    if missing:
+        return Result("dev_tools", "SKIP",
+                      f"{', '.join(missing)} not importable in this interpreter — the sweep's static "
+                      f"gates run on `pip install -e .[dev]` (mypy==2.3.1, pytest==9.1.1, "
+                      f"ruff==0.16.8); requirements.txt installs the runtime set only",
+                      "P17 §1/§2")
+    return Result("dev_tools", "PASS", "mypy, pytest and ruff all importable here", "P17 §1/§2")
+
+
 def check_type_gate(g: Gate) -> Result:
     rc, out, err = g.run([sys.executable, str(ROOT / "scripts" / "type_gate.py")], timeout=900)
-    if rc == 127:
-        return Result("type_gate", "SKIP", f"cannot run: {err or out}", "P14_live_checkpoint §1")
-    tail = (out or err).strip().splitlines()
-    # mypy's verdict line, not the first diagnostic: "Found 3 errors in 2 files" is the number a
-    # reader compares against the recorded 0, and it is what changes when something regresses.
-    summary = next((l for l in reversed(tail)
-                    if "no issues found" in l or re.search(r"Found \d+ error", l)),
-                   tail[-1] if tail else "")
+    text = out + err
+    # A missing mypy is a boundary, not a finding. scripts/type_gate.py used to report it as
+    # "verdict: 1 error(s)" — mypy's exit status, not a count — which is the number this gate then
+    # printed on the host on 2026-12-02 for an interpreter that had no mypy in it at all (P17 §1).
+    if rc == 127 or rc == TYPE_GATE_NO_TOOL or "No module named mypy" in text:
+        return Result("type_gate", "SKIP",
+                      "mypy is not installed in this interpreter — `pip install -e .[dev]` "
+                      "(mypy==2.3.1). A missing tool is not a type error.",
+                      "P14_live_checkpoint §1")
+    lines = [l for l in text.strip().splitlines() if l.strip()]
+    # The wrapper's verdict line is the truthful instrument (it counts mypy's own summary); mypy's
+    # summary line is the fallback for a bare invocation.
+    verdict = next((l for l in reversed(lines) if l.startswith("verdict:")), "")
+    summary = verdict or next((l for l in reversed(lines)
+                               if "no issues found" in l or re.search(r"Found \d+ error", l)),
+                              lines[-1] if lines else "")
     if rc == 0:
         return Result("type_gate", "PASS", summary, "P14_live_checkpoint §1")
     return Result("type_gate", "FAIL", summary or f"exit {rc}", "P14_live_checkpoint §1")
@@ -490,7 +532,8 @@ def check_type_gate(g: Gate) -> Result:
 def check_lint(g: Gate) -> Result:
     rc, out, err = g.run([sys.executable, "-m", "ruff", "check", "."], timeout=300)
     if rc == 127 or "No module named ruff" in (err + out):
-        return Result("lint", "SKIP", "ruff is not installed in this interpreter", "sweep gate")
+        return Result("lint", "SKIP", "ruff is not installed in this interpreter — "
+                                      "`pip install -e .[dev]` (ruff==0.16.8)", "sweep gate")
     lines = (out or err).strip().splitlines()
     detail = lines[-1] if lines else f"exit {rc}"
     return Result("lint", "PASS" if rc == 0 else "FAIL", detail, "sweep gate")
@@ -500,9 +543,19 @@ def check_suite(g: Gate) -> Result:
     rc, out, err = g.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
                          timeout=3600)
     text = out + err
+    # Same shape as type_gate: this interpreter has no pytest. Reported as "0 passed / FAIL" on the
+    # host on 2026-12-02, which reads like a broken suite and is a missing dependency (P17 §2).
+    if rc == 127 or "No module named pytest" in text:
+        return Result("suite", "SKIP", "pytest is not installed in this interpreter — "
+                                       "`pip install -e .[dev]`. A missing tool is not a failed suite.",
+                      "00_baseline.md gate block")
     counts = re.search(r"(\d+) passed", text)
     skipped = re.search(r"(\d+) skipped", text)
     failed = re.search(r"(\d+) failed", text)
+    if counts is None and failed is None:
+        # Nothing reported a count: say what it actually printed instead of inventing "0 passed".
+        return Result("suite", "FAIL", f"exit {rc}: {_tail_lines(text, 2) or 'no output'}",
+                      "00_baseline.md gate block")
     detail = f"{counts.group(1) if counts else 0} passed"
     detail += f", {skipped.group(1)} skipped" if skipped else ""
     if failed:
@@ -510,8 +563,18 @@ def check_suite(g: Gate) -> Result:
     return Result("suite", "PASS" if rc == 0 else "FAIL", detail, "00_baseline.md gate block")
 
 
+def _tail_lines(text: str, n: int = 2) -> str:
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return " | ".join(lines[-n:])
+
+
 def check_rehearsals(g: Gate) -> Result:
-    """The gate P15 §1 proved was missing: rehearsals re-run, not remembered."""
+    """The gate P15 §1 proved was missing: rehearsals re-run, not remembered.
+
+    A non-zero exit used to be the whole report ("scripts/qa_p5_session_rehearsal.py: exit 1"), which
+    is how five FAILs reached the host's reader with no cause attached. Each failure now carries the
+    reason the script gave — its `FAILED:` line, or the last thing it printed (a traceback's final
+    line is the finding)."""
     rows: list[str] = []
     bad: list[str] = []
     for rel in REHEARSALS:
@@ -520,7 +583,12 @@ def check_rehearsals(g: Gate) -> Result:
         tally = re.search(r"(\d+)/(\d+) checks passed", text)
         if rc != 0:
             failed = re.findall(r"FAILED:\s*(.+)", text)
-            bad.append(f"{rel}: exit {rc}" + (f" — {failed[0][:70]}" if failed else ""))
+            if "No module named" in text and not failed:
+                why = (f"this interpreter cannot import the project's own dependencies "
+                       f"({_tail_lines(text, 1)}) — run the gate inside the repo's .venv")
+            else:
+                why = failed[0][:70] if failed else (_tail_lines(text, 2) or "no output")
+            bad.append(f"{rel}: exit {rc} — {why}")
             rows.append(f"{rel.split('/')[-1]} exit {rc}")
         else:
             rows.append(f"{rel.split('/')[-1]} {tally.group(0) if tally else 'exit 0'}")
@@ -639,19 +707,47 @@ def check_rag_sidecars(g: Gate) -> Result:
     return Result("rag_sidecars", "PASS", "; ".join(rows), "P14_live_checkpoint §2")
 
 
+def _studio_key(env: dict[str, str]) -> str:
+    """The key the bot's own image calls send, in the order `config/settings.py` reads them:
+    `IMAGE_INFER_API_KEY`, falling back to `INFER_API_KEY`. Empty string when neither is set — which
+    is what a 401 from Studio usually means."""
+    return env.get("IMAGE_INFER_API_KEY") or env.get("INFER_API_KEY") or ""
+
+
 def check_studio(g: Gate) -> Result:
+    """Is the image card on the network AND answerable with the credentials the bot uses?
+
+    Measured on the host 2026-12-02: `GET http://host.docker.internal:8888/v1/models` answered
+    **HTTP 401**. The gate had no way to say whether that meant "Studio wants a key" (it does) or
+    "the key in .env is wrong", and reported INFO either way. It now sends the same header
+    `bot_core/image_backend.py` sends, because a card that answers 401 to the bot is a card `/image`
+    cannot paint with. The key itself is never printed.
+    """
     url = g.studio_url()
     if not url:
         return Result("studio", "SKIP", "IMAGE_INFER_URL is not in .env — the bot falls back to INFER_URL",
                       "AGENTS.md image backend")
-    status, _body, err = g.http(url)
+    key_var = "IMAGE_INFER_API_KEY" if g.env.get("IMAGE_INFER_API_KEY") else "INFER_API_KEY"
+    key = _studio_key(g.env)
+    status, _body, err = g.http(url, headers={"Authorization": f"Bearer {key}"} if key else None)
     if status is None:
         return Result("studio", "FAIL", f"{url} unreachable ({err}) — the helper REFUSES an image switch "
                       "while Studio is down, so /image cannot paint", "AGENTS.md image backend")
     if 200 <= status < 300:
-        return Result("studio", "PASS", f"{url} -> HTTP {status}", "AGENTS.md image backend")
-    # An answer that is not 2xx is a REACHABLE Studio on a path this probe guessed wrong: Studio's
-    # management API is not an OpenAI-models listing. Reporting it beats a fake PASS.
+        said = f"with the key from {key_var}" if key else "with no key (.env sets none)"
+        return Result("studio", "PASS", f"{url} -> HTTP {status} {said}", "AGENTS.md image backend")
+    if status in (401, 403):
+        if key:
+            return Result("studio", "FAIL", f"{url} -> HTTP {status} even with {key_var} sent — Studio is "
+                          "reachable but rejects the credential the bot's own image calls would use, so "
+                          "the helper's image switch and /image both fail at the first request",
+                          "AGENTS.md image backend")
+        return Result("studio", "INFO", f"{url} -> HTTP {status}: Studio is reachable and wants a key, "
+                      f"but {key_var} is empty in .env — set it to make this a real pass (a 401 here is "
+                      "also what /image would get)", "AGENTS.md image backend")
+    # An answer that is not 2xx and not an auth refusal is a REACHABLE Studio on a path this probe
+    # guessed wrong: Studio's management API is not an OpenAI-models listing. Reporting it beats a
+    # fake PASS.
     return Result("studio", "INFO", f"{url} -> HTTP {status}: reachable, but this probe's path is not "
                   "served — Studio answers its own API shape, so read this as 'the card is on the "
                   "network', not 'the image model is loaded'", "AGENTS.md image backend")
@@ -895,6 +991,7 @@ def check_restart_shutdown(g: Gate) -> Result:
 
 
 CHECKS: tuple[Check, ...] = (
+    Check("dev_tools", "P17 §1/§2", check_dev_tools),
     Check("type_gate", "P14_live_checkpoint §1", check_type_gate),
     Check("lint", "sweep gate", check_lint),
     Check("suite", "00_baseline.md gate block", check_suite),
@@ -953,7 +1050,7 @@ TARGET_PYTHON = (3, 12)
 
 #: The checks that measure this interpreter instead of a service. If all of them SKIP, the script is
 #: not running in the project venv — which is the usual reason a "run" finished instantly.
-LOCAL_CHECKS = ("type_gate", "lint", "suite", "rehearsals")
+LOCAL_CHECKS = ("dev_tools", "type_gate", "lint", "suite", "rehearsals")
 
 
 def _venv_notes(root: pathlib.Path, executable: str) -> list[str]:

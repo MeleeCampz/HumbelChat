@@ -121,3 +121,7 @@ scripts/rag_answer_eval_last.json
 
 # pytest tmp_path bases if a test ever writes one into the repo
 pytest-of-*/
+
+# Host-gate scratch: scripts/host_gate.py --json output and the redirect logs a host run leaves
+# behind (PowerShell writes them UTF-16). They are evidence for a docs entry, not repo content.
+/gate.json
