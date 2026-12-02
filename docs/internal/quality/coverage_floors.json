@@ -1,179 +1,181 @@
 {
-  "generated_from": "refactor/message-delivery @ 49b648a (sweep trunk refactor/quality-sweep cut here)",
-  "metric": "statement coverage; branch coverage is not enabled in [tool.coverage.run]",
-  "notes": [
-    "main.py is NOT in [tool.coverage.run] source; its 72.0% was measured with --cov=main. P10/P12 decision: add `main` to the source list so the floor is enforceable by the normal run.",
-    "P10 note: main.py IS reachable by --cov=main and was measured that way; the package floor now includes the three modules P10 moved code into, so the floor tracks the behaviour rather than the file it used to live in."
-  ],
-  "packages": {
-    "P10_main_lifecycle": {
-      "files": {
-        "bot_core/__init__.py": 100.0,
-        "bot_core/app_command_errors.py": 96.7,
-        "bot_core/command_sync.py": 85.7,
-        "bot_core/contextual_fill.py": 97.2,
-        "bot_core/health.py": 75.0,
-        "commands/registration.py": 77.2,
-        "main.py": 74.0
-      },
-      "floor_pct": 80.8,
-      "missing": 142,
-      "re_measured_by": "re-measured on qa/p10-main with the same command as the baseline run (`pytest --cov=main --cov=bot_core --cov=commands --cov=kb --cov=utils --cov=config --cov-report term`, whole suite green): baseline c8c3f1d package = main.py 562/158 + command_sync 56/8 + health 48/12 + __init__ 5/0 = 671 stmts / 178 missing (73.5%); after = 741 stmts / 142 missing (80.8%). main.py fell 562 -> 339 statements because 729 lines moved out; the moved code is measured in its new modules (commands/registration.py 127/29, bot_core/contextual_fill.py 106/3, bot_core/app_command_errors.py 61/2). What is left untested in main.py is startup (run_bot, _enforce_single_instance, logging setup) and the Discord event handlers \u2014 those need a gateway: docs/internal/quality/P10_live_checkpoint.md.",
-      "stmts": 741
-    },
-    "P11_image_pipeline": {
-      "files": {
-        "bot_core/image_prompt.py": 93.5,
-        "bot_core/images.py": 86.7,
-        "bot_core/prompt_profile.py": 91.2,
-        "commands/generate_image_command.py": 95.9
-      },
-      "floor_pct": 91.0,
-      "missing": 170,
-      "re_measured_by": "re-measured on qa/p9-commands: commands/generate_image_command 89.9->95.9 (P9 \u00a7E: the failure-delivery path and the dry run are now tested).",
-      "stmts": 1892
-    },
-    "P1_utils": {
-      "files": {
-        "utils/__init__.py": 100.0,
-        "utils/background_tasks.py": 100.0,
-        "utils/channel_queue.py": 100.0,
-        "utils/embed_formatter.py": 90.7,
-        "utils/kb_utils.py": 78.3,
-        "utils/response_splitter.py": 98.0,
-        "utils/timefmt.py": 100.0,
-        "utils/typing_loop.py": 95.8,
-        "utils/url_fetch.py": 85.7
-      },
-      "floor_pct": 91.4,
-      "missing": 81,
-      "re_measured_by": "re-measured on qa/p9-commands: utils/response_splitter 96.0->98.0 is this package's (commands stopped calling it with their own caps); embed_formatter, typing_loop, url_fetch were stale entries raised to what the current tree measures.",
-      "stmts": 941
-    },
-    "P2_config": {
-      "files": {
-        "config/__init__.py": 100.0,
-        "config/characters.py": 90.0,
-        "config/settings.py": 100.0
-      },
-      "floor_pct": 96.4,
-      "missing": 12,
-      "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
-      "re_measured_by": "config/characters.py HELD at 90.0: the current tree measures 89.8, unchanged since before P8, so the stored floor stays as the ratchet rather than being lowered.",
-      "stmts": 338
-    },
-    "P3_delivery": {
-      "files": {
-        "bot_core/channel_delivery.py": 95.7,
-        "bot_core/history.py": 86.3,
-        "bot_core/perms_report.py": 89.5,
-        "bot_core/reminders.py": 91.4
-      },
-      "floor_pct": 91.5,
-      "missing": 71,
-      "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 \u00a7K-\u00a7M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
-      "re_measured_by": "re-measured on qa/p9-commands: channel_delivery 95.2->95.7 (the reply surface this package added; 9 -> 11 missing lines).",
-      "stmts": 831
-    },
-    "P4_ai": {
-      "files": {
-        "bot_core/agent_loop.py": 94.6,
-        "bot_core/ai_client.py": 91.2,
-        "bot_core/ai_runs.py": 100.0,
-        "bot_core/errors.py": 95.3
-      },
-      "floor_pct": 92.8,
-      "missing": 71,
-      "raised_by": "qa/p4-ai (P4 sweep): floor 88.8 -> 92.7; per-file all four rose (86.5->91.2, 93.7->95.3, 94.3->94.5, 73.1->100.0); see docs/internal/quality/P4_ai.md",
-      "stmts": 980
-    },
-    "P5_sessions": {
-      "files": {
-        "bot_core/session_images.py": 91.5,
-        "bot_core/sessions.py": 86.3,
-        "bot_core/turn_logger.py": 100.0,
-        "bot_core/vault_sync.py": 86.9,
-        "commands/session_commands.py": 87.8
-      },
-      "floor_pct": 87.9,
-      "missing": 228,
-      "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md",
-      "re_measured_by": "re-measured on qa/p9-commands: commands/session_commands 86.8->87.8 \u2014 its replies moved onto the shared surface, plus P9's TestSessionEchoSites/TestRemindNextSessionEcho.",
-      "stmts": 1888
-    },
-    "P6_kb_index": {
-      "files": {
-        "kb/__init__.py": 100.0,
-        "kb/chunker.py": 86.9,
-        "kb/contextual_gen.py": 87.8,
-        "kb/embedder.py": 80.3,
-        "kb/index.py": 88.1,
-        "kb/lexical.py": 93.5,
-        "kb/reader.py": 83.0,
-        "kb/storage.py": 91.8,
-        "kb/vector_db.py": 75.1
-      },
-      "floor_pct": 85.5,
-      "missing": 322,
-      "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after \u00a7F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
-      "stmts": 2228
-    },
-    "P7_kb_retrieval": {
-      "files": {
-        "kb/query_rewriter.py": 89.9,
-        "kb/reranker.py": 78.0,
-        "kb/retrievers.py": 81.0,
-        "kb/tools.py": 91.6
-      },
-      "floor_pct": 85.7,
-      "missing": 166,
-      "raised_by": "qa/p7-kb-retrieval (P7 sweep): floor 84.4 -> 85.7; per-file retrievers 78.9->81.0, tools 91.2->91.6, query_rewriter 89.9 and reranker 78.0 unchanged (no defect found in either); see docs/internal/quality/P7_kb_retrieval.md",
-      "stmts": 1161
-    },
-    "P8_items_rolls": {
-      "files": {
-        "bot_core/channel_delivery.py": 95.7,
-        "bot_core/item_search.py": 96.8,
-        "bot_core/item_state.py": 94.0,
-        "bot_core/item_tables.py": 97.4,
-        "bot_core/roll_buttons.py": 90.7,
-        "commands/item_commands.py": 87.4,
-        "commands/roll_items_command.py": 90.6
-      },
-      "floor_pct": 92.9,
-      "missing": 93,
-      "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md",
-      "re_measured_by": "re-measured on qa/p9-commands: channel_delivery 95.2->95.7 (shared with P3).",
-      "stmts": 1317
-    },
-    "P9_commands": {
-      "files": {
-        "commands/__init__.py": 100.0,
-        "commands/ai_command.py": 81.9,
-        "commands/ai_stop_command.py": 100.0,
-        "commands/character_commands.py": 85.4,
-        "commands/clear_history_command.py": 100.0,
-        "commands/help_command.py": 93.3,
-        "commands/perms_command.py": 85.0,
-        "commands/sync_command.py": 97.6,
-        "commands/utility_commands.py": 93.5
-      },
-      "floor_pct": 88.9,
-      "missing": 67,
-      "raised_by": "qa/p9-commands (P9 sweep): floor 81.5 -> 88.9. Per file: ai_stop_command 0.0->100.0 (no test ever called the handler), sync_command 55.6->97.6, perms_command 65.9->85.0, utility_commands 89.2->93.5, character_commands 82.5->85.4, ai_command 81.8->81.9, help_command 93.2->93.3. Statements 622->604: the package's four private message caps and their hand-written split loops were deleted (\u00a7G). See docs/internal/quality/P9_commands.md",
-      "stmts": 604
-    }
+ "generated_from": "refactor/message-delivery @ 49b648a (sweep trunk refactor/quality-sweep cut here)",
+ "metric": "statement coverage; branch coverage is not enabled in [tool.coverage.run]",
+ "notes": [
+  "main.py is NOT in [tool.coverage.run] source; its 72.0% was measured with --cov=main. P10/P12 decision: add `main` to the source list so the floor is enforceable by the normal run.",
+  "P10 note: main.py IS reachable by --cov=main and was measured that way; the package floor now includes the three modules P10 moved code into, so the floor tracks the behaviour rather than the file it used to live in.",
+  "P11 note: the package gained a module (bot_core/image_backend.py, 253 statements moved verbatim out of images.py). Floors for this package are stated for the five-module set; the moved code is measured where it now lives."
+ ],
+ "packages": {
+  "P10_main_lifecycle": {
+   "files": {
+    "bot_core/__init__.py": 100.0,
+    "bot_core/app_command_errors.py": 96.7,
+    "bot_core/command_sync.py": 85.7,
+    "bot_core/contextual_fill.py": 97.2,
+    "bot_core/health.py": 75.0,
+    "commands/registration.py": 77.2,
+    "main.py": 74.0
+   },
+   "floor_pct": 80.8,
+   "missing": 142,
+   "re_measured_by": "re-measured on qa/p10-main with the same command as the baseline run (`pytest --cov=main --cov=bot_core --cov=commands --cov=kb --cov=utils --cov=config --cov-report term`, whole suite green): baseline c8c3f1d package = main.py 562/158 + command_sync 56/8 + health 48/12 + __init__ 5/0 = 671 stmts / 178 missing (73.5%); after = 741 stmts / 142 missing (80.8%). main.py fell 562 -> 339 statements because 729 lines moved out; the moved code is measured in its new modules (commands/registration.py 127/29, bot_core/contextual_fill.py 106/3, bot_core/app_command_errors.py 61/2). What is left untested in main.py is startup (run_bot, _enforce_single_instance, logging setup) and the Discord event handlers \u2014 those need a gateway: docs/internal/quality/P10_live_checkpoint.md.",
+   "stmts": 741
   },
-  "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
-  "swept_total": {
-    "baseline_at_c8c3f1d": {
-      "missing": 1506,
-      "pct": 88.3,
-      "stmts": 12837
-    },
-    "missing": 1438,
-    "note": "bot_core + commands + kb + utils + config + main, statement coverage, 2146 tests (qa/p10-main). Earlier entries in this file used a narrower source list; the 88.3 -> 88.9 delta is measured with the command named in P10_main_lifecycle.re_measured_by.",
-    "pct": 88.9,
-    "stmts": 12908
+  "P11_image_pipeline": {
+   "files": {
+    "bot_core/image_backend.py": 93.7,
+    "bot_core/image_prompt.py": 93.8,
+    "bot_core/images.py": 89.7,
+    "bot_core/prompt_profile.py": 91.2,
+    "commands/generate_image_command.py": 95.9
+   },
+   "floor_pct": 92.8,
+   "missing": 141,
+   "re_measured_by": "re-measured on qa/p11-image (`pytest --cov=main --cov=bot_core --cov=commands --cov=kb --cov=utils --cov=config --cov-report term`, whole suite green, 2188 tests). Baseline re-measured the same way in a clean `git archive` of refactor/quality-sweep (2146 tests): images.py 686/91 = 86.7, image_prompt.py 996/65 = 93.5, prompt_profile.py 113/13 = 88.5, generate_image_command.py 97/4 = 95.9 -> 1892 stmts / 173 missing = 90.8 (the entry before this one said 91.0, measured on qa/p9-commands with the pre-split file list). After the split and the ten fixes: 1950 stmts / 141 missing = 92.8. images.py 686 -> 467 statements because 253 moved to image_backend.py, where they are measured (93.7); the package floor tracks the behaviour, not the file it used to live in.",
+   "stmts": 1950
+  },
+  "P1_utils": {
+   "files": {
+    "utils/__init__.py": 100.0,
+    "utils/background_tasks.py": 100.0,
+    "utils/channel_queue.py": 100.0,
+    "utils/embed_formatter.py": 90.7,
+    "utils/kb_utils.py": 78.3,
+    "utils/response_splitter.py": 98.0,
+    "utils/timefmt.py": 100.0,
+    "utils/typing_loop.py": 95.8,
+    "utils/url_fetch.py": 85.7
+   },
+   "floor_pct": 91.4,
+   "missing": 81,
+   "re_measured_by": "re-measured on qa/p9-commands: utils/response_splitter 96.0->98.0 is this package's (commands stopped calling it with their own caps); embed_formatter, typing_loop, url_fetch were stale entries raised to what the current tree measures.",
+   "stmts": 941
+  },
+  "P2_config": {
+   "files": {
+    "config/__init__.py": 100.0,
+    "config/characters.py": 90.0,
+    "config/settings.py": 100.0
+   },
+   "floor_pct": 96.4,
+   "missing": 12,
+   "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
+   "re_measured_by": "config/characters.py HELD at 90.0: the current tree measures 89.8, unchanged since before P8, so the stored floor stays as the ratchet rather than being lowered.",
+   "stmts": 338
+  },
+  "P3_delivery": {
+   "files": {
+    "bot_core/channel_delivery.py": 95.7,
+    "bot_core/history.py": 86.3,
+    "bot_core/perms_report.py": 89.5,
+    "bot_core/reminders.py": 91.4
+   },
+   "floor_pct": 91.5,
+   "missing": 71,
+   "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 \u00a7K-\u00a7M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
+   "re_measured_by": "re-measured on qa/p9-commands: channel_delivery 95.2->95.7 (the reply surface this package added; 9 -> 11 missing lines).",
+   "stmts": 831
+  },
+  "P4_ai": {
+   "files": {
+    "bot_core/agent_loop.py": 94.6,
+    "bot_core/ai_client.py": 91.2,
+    "bot_core/ai_runs.py": 100.0,
+    "bot_core/errors.py": 95.3
+   },
+   "floor_pct": 92.8,
+   "missing": 71,
+   "raised_by": "qa/p4-ai (P4 sweep): floor 88.8 -> 92.7; per-file all four rose (86.5->91.2, 93.7->95.3, 94.3->94.5, 73.1->100.0); see docs/internal/quality/P4_ai.md",
+   "stmts": 980
+  },
+  "P5_sessions": {
+   "files": {
+    "bot_core/session_images.py": 91.5,
+    "bot_core/sessions.py": 86.3,
+    "bot_core/turn_logger.py": 100.0,
+    "bot_core/vault_sync.py": 86.9,
+    "commands/session_commands.py": 87.8
+   },
+   "floor_pct": 87.9,
+   "missing": 228,
+   "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md",
+   "re_measured_by": "re-measured on qa/p9-commands: commands/session_commands 86.8->87.8 \u2014 its replies moved onto the shared surface, plus P9's TestSessionEchoSites/TestRemindNextSessionEcho.",
+   "stmts": 1888
+  },
+  "P6_kb_index": {
+   "files": {
+    "kb/__init__.py": 100.0,
+    "kb/chunker.py": 86.9,
+    "kb/contextual_gen.py": 87.8,
+    "kb/embedder.py": 80.3,
+    "kb/index.py": 88.1,
+    "kb/lexical.py": 93.5,
+    "kb/reader.py": 83.0,
+    "kb/storage.py": 91.8,
+    "kb/vector_db.py": 75.1
+   },
+   "floor_pct": 85.5,
+   "missing": 322,
+   "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after \u00a7F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
+   "stmts": 2228
+  },
+  "P7_kb_retrieval": {
+   "files": {
+    "kb/query_rewriter.py": 89.9,
+    "kb/reranker.py": 78.0,
+    "kb/retrievers.py": 81.0,
+    "kb/tools.py": 91.6
+   },
+   "floor_pct": 85.7,
+   "missing": 166,
+   "raised_by": "qa/p7-kb-retrieval (P7 sweep): floor 84.4 -> 85.7; per-file retrievers 78.9->81.0, tools 91.2->91.6, query_rewriter 89.9 and reranker 78.0 unchanged (no defect found in either); see docs/internal/quality/P7_kb_retrieval.md",
+   "stmts": 1161
+  },
+  "P8_items_rolls": {
+   "files": {
+    "bot_core/channel_delivery.py": 95.7,
+    "bot_core/item_search.py": 96.8,
+    "bot_core/item_state.py": 94.0,
+    "bot_core/item_tables.py": 97.4,
+    "bot_core/roll_buttons.py": 90.7,
+    "commands/item_commands.py": 87.4,
+    "commands/roll_items_command.py": 90.6
+   },
+   "floor_pct": 92.9,
+   "missing": 93,
+   "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md",
+   "re_measured_by": "re-measured on qa/p9-commands: channel_delivery 95.2->95.7 (shared with P3).",
+   "stmts": 1317
+  },
+  "P9_commands": {
+   "files": {
+    "commands/__init__.py": 100.0,
+    "commands/ai_command.py": 81.9,
+    "commands/ai_stop_command.py": 100.0,
+    "commands/character_commands.py": 85.4,
+    "commands/clear_history_command.py": 100.0,
+    "commands/help_command.py": 93.3,
+    "commands/perms_command.py": 85.0,
+    "commands/sync_command.py": 97.6,
+    "commands/utility_commands.py": 93.5
+   },
+   "floor_pct": 88.9,
+   "missing": 67,
+   "raised_by": "qa/p9-commands (P9 sweep): floor 81.5 -> 88.9. Per file: ai_stop_command 0.0->100.0 (no test ever called the handler), sync_command 55.6->97.6, perms_command 65.9->85.0, utility_commands 89.2->93.5, character_commands 82.5->85.4, ai_command 81.8->81.9, help_command 93.2->93.3. Statements 622->604: the package's four private message caps and their hand-written split loops were deleted (\u00a7G). See docs/internal/quality/P9_commands.md",
+   "stmts": 604
   }
+ },
+ "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
+ "swept_total": {
+  "baseline_at_c8c3f1d": {
+   "missing": 1506,
+   "pct": 88.3,
+   "stmts": 12837
+  },
+  "missing": 1409,
+  "note": "bot_core + commands + kb + utils + config + main, statement coverage, 2188 tests (qa/p11-image). The base commit re-measured with the identical command in a clean git archive gave 12908 stmts / 1447 missing = 88.8 (the working-tree run recorded 1438 \u2014 a 9-statement spread between shapes, from test-order-dependent coverage of lazily imported modules; both are ~88.8-88.9).",
+  "pct": 89.1,
+  "stmts": 12966
+ }
 }
