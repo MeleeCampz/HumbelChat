@@ -913,6 +913,34 @@ def match_anchor(name: str, anchors: dict[str, Anchor],
     return None
 
 
+def request_names_this_character(name: str, request_text: str) -> bool:
+    """Did the REQUEST name this character? Word against word, case-insensitive.
+
+    The lookup pass asks this to decide which ungrounded names are worth chasing
+    ("a bystander the model invented is worth dropping, not searching"). The test
+    there compared the name's LETTERS against the whole request text, and this
+    campaign's spellings are short enough to hide inside ordinary words: "the old
+    column by the crossroads" named Colum Bidae, "a bubonic plague doctor" named
+    Bubo Krallensturm, "the embossed door" named Boss Frey. A false match is not
+    cosmetic: it buys a corrective turn at IMAGE_REASONING_EFFORT (~52 s live) and,
+    while the card paints, a wait behind the generation window — spent on a
+    character nobody asked to paint.
+
+    A trailing "s" counts, because that is how a German request inflects a name
+    ("Colums Gesicht"); a name typed in lowercase counts, because the comparison is
+    at word level, not case level; and no word is skipped for being short — the old
+    test carried a >=4-character floor that dropped short names from the lookup
+    entirely. Deliberately STRICTER than the private `_named_in_request`, which prunes
+    ENTITY ENTRIES and needs loose stem overlap to keep "seinen Banditen" matched
+    to "bandits"; there a miss costs a crowd, here a false hit costs a minute.
+    """
+    asked = {w.lower() for w in re.findall(r"[^\W_]+", request_text or "", re.UNICODE)}
+    if not asked:
+        return False
+    return any(w.lower() in asked or w.lower() + "s" in asked
+               for w in re.findall(r"[^\W_]+", name or "", re.UNICODE))
+
+
 def _as_figure(item: Any) -> Figure | None:
     """Accept a Figure or a plain dict (a hand-built plan, a future tool path)."""
     if isinstance(item, Figure):

@@ -850,10 +850,11 @@ async def _rewrite_composed(text: str, complete,
         # before being described; when the plan painted it by name anyway — with a
         # `look` it never retrieved, or none at all — the bot runs ONE lookup pass
         # and composes from what that found. Only for names the request itself
-        # named: a bystander the model invented is worth dropping, not searching.
+        # named: a bystander the model invented is worth dropping, not searching —
+        # and "named" is a word-level question, asked of the composer that owns
+        # name matching (image_prompt.request_names_this_character).
         worth = [n for n in composed.ungrounded
-                 if any(part.lower() in text.lower() for part in n.split()
-                        if len(part) >= 4)]
+                 if image_prompt.request_names_this_character(n, text)]
         # What the composer NOTICED but did not fix (analysis §17.3). The composer
         # no longer rewrites the plan's language — it hands the problems back, and
         # this is the turn that hands them back: the model that wrote the plan sees

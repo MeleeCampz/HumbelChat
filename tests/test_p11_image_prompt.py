@@ -135,3 +135,81 @@ class TestTypeSurfaceIsReal:
     ])
     def test_a_public_annotation_resolves(self, fn):
         typing.get_type_hints(fn)
+
+
+class TestWhoTheRequestNamed:
+    """`_rewrite_composed` decides which ungrounded names deserve a lookup pass
+    by asking whether the REQUEST named them ("a bystander the model invented is
+    worth dropping, not searching"). The test was whether a name's letters appear
+    ANYWHERE in the request text — and the party's own spellings are short enough
+    to hide inside ordinary words."""
+
+    @pytest.mark.parametrize("name,ask,want", [
+        ("Colum Bidae", "paint the old column by the crossroads", False),
+        ("Bubo Krallensturm", "a bubonic plague doctor looms in the alley", False),
+        ("Boss Frey", "paint the embossed door of the keep", False),
+        # A name written in lowercase still counts (the comparison is case-insensitive).
+        ("Colum Bidae", "colum und seta am brunnen", True),
+        # The genitive a German request writes on a name.
+        ("Colum Bidae", "malst du Colums Gesicht am Brunnen", True),
+        ("Marvin", "malst du Marvins Hammer", True),
+        # Named in full, in short form, by the distinctive word alone.
+        ("Seta Onix", "Seta Onix draws her bow", True),
+        ("Boss Frey", "die ganze Gruppe stellt sich Boss Frey", True),
+        ("Trixy Smoldersome", "Trixy lights the fuse", True),
+        # The length floor this used to apply (>=4 characters) dropped short names
+        # from the lookup entirely.
+        ("Bob", "paint Bob at the forge", True),
+        ("Boss Frey", "", False),
+    ])
+    def test_the_request_names_it_or_it_does_not(self, name, ask, want):
+        assert ip.request_names_this_character(name, ask) is want
+
+    @staticmethod
+    def _users(client) -> list[str]:
+        return [m["content"] if isinstance(m, dict) else m.content
+                for call in client.chat.completions.create.call_args_list
+                for m in call.kwargs["messages"] if m["role"] == "user"]
+
+    async def test_a_word_that_only_contains_the_name_is_not_a_lookup_request(
+            self, monkeypatch):
+        """The cost of a false match is not cosmetic: the lookup nudge sends the
+        model off to search the vault and runs a whole corrective turn at
+        IMAGE_REASONING_EFFORT (~52 s live), and while the card paints that turn
+        waits behind the generation window — for a character nobody asked for."""
+        from bot_core import images
+        from unittest.mock import AsyncMock, MagicMock
+
+        def resp(content: str):
+            return MagicMock(choices=[MagicMock(message=MagicMock(content=content))])
+
+        plan = ('<image_plan>\n{"scene": "An embossed door stands in the keep", '
+                '"figures": [{"name": "Boss Frey", "pose": "standing in the doorway"}], '
+                '"lighting": "cold daylight"}\n</image_plan>')
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=resp(plan))
+        monkeypatch.setattr(images, "_chat_client", lambda: client)
+        out = await images.rewrite_prompt("paint the embossed door of the keep")
+        users = self._users(client)
+        assert not any("Search the vault for each one NOW" in u for u in users), \
+            "the lookup pass was asked for a name hidden inside 'embossed'"
+        assert "Boss Frey" in out
+
+    async def test_a_request_that_really_names_him_still_gets_the_lookup_pass(
+            self, monkeypatch):
+        from bot_core import images
+        from unittest.mock import AsyncMock, MagicMock
+
+        def resp(content: str):
+            return MagicMock(choices=[MagicMock(message=MagicMock(content=content))])
+
+        plan = ('<image_plan>\n{"scene": "Boss Frey blocks the path", "figures": '
+                '[{"name": "Boss Frey", "pose": "brandishing an axe"}], '
+                '"lighting": "cold moonlight"}\n</image_plan>')
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=resp(plan))
+        monkeypatch.setattr(images, "_chat_client", lambda: client)
+        await images.rewrite_prompt("Boss Frey blocks the path")
+        users = self._users(client)
+        assert any("Search the vault for each one NOW" in u for u in users), \
+            "a named NPC with no verified appearance must still be chased"
