@@ -260,6 +260,17 @@ class TestTheExperimentShelfIsAnInventory:
             f"without updating the instruction): {offenders}")
 
 
+def _require_local_data(rel: str) -> Path:
+    """Say plainly that a private, gitignored file is absent, instead of failing the suite
+    or measuring nothing (tests/vault.py's rule for the vault files: an honest skip beats a
+    red test, and both beat a check that silently checks nothing in a fresh clone)."""
+    path = ROOT / rel
+    if not path.is_file():
+        pytest.skip(f"{rel} is gitignored — data/ is private and a fresh clone does not "
+                    f"have it, so this check can only run in a working copy")
+    return path
+
+
 class TestPrivateDataPipelineStaysPrivate:
     """data/** is gitignored, and it holds the DDB harvesting tools whose own headers
     say "PRIVATE TOOL — do not commit or distribute" (DDB ToS section V). Two things
@@ -284,6 +295,9 @@ class TestPrivateDataPipelineStaysPrivate:
     def test_every_python_under_data_is_a_documented_tool(self):
         found = sorted(p for p in (ROOT / "data").rglob("*.py")
                        if "__pycache__" not in p.parts)
+        if not found and not (ROOT / "data").is_dir():
+            pytest.skip("no data/ in this checkout — the private pipeline tools only exist "
+                        "in a working copy, so there is nothing here to audit")
         offenders: list[str] = []
         undocumented: list[str] = []
         for p in found:
@@ -316,9 +330,13 @@ class TestPrivateDataPipelineStaysPrivate:
         assert re.search(r"gitignored|not in git|local only|not tracked", m.group(0), re.I), (
             "AGENTS.md points at PIPELINE.md files under data/ without saying they are "
             "gitignored and absent from a fresh clone")
-        for rel in ("data/book_collection/PIPELINE.md", "data/item_collection/tools/PIPELINE.md"):
-            title = (ROOT / rel).read_text(encoding="utf-8").splitlines()[0]
+        for rel in _PIPELINE_DOCS:
+            title = _require_local_data(rel).read_text(encoding="utf-8").splitlines()[0]
             assert "private" in title.lower(), f"{rel} no longer says it is private: {title!r}"
+
+
+_PIPELINE_DOCS = ("data/book_collection/PIPELINE.md",
+                  "data/item_collection/tools/PIPELINE.md")
 
 
 class TestGgufHeaderCheckRefusesAFullDownload:
