@@ -23,6 +23,10 @@ SCRIPT = ROOT / "scripts" / "coverage_floors.py"
 FLOORS = ROOT / "docs" / "internal" / "quality" / "coverage_floors.json"
 #: the same list [tool.coverage.run] source declares in pyproject.toml
 SOURCE_DIRS = ("bot_core", "commands", "kb", "utils", "config")
+#: P13 §G: `scripts` is in the source set, but only this script is swept — the
+#: rest are named by an omit pattern in pyproject.toml. Kept here so a new script
+#: cannot join the surface (at 0 %) or escape the floor without a test noticing.
+SWEPT_SCRIPTS = ("scripts/gpu_switch_helper.py",)
 
 
 def _report(files: dict[str, tuple[int, int]]) -> str:
@@ -197,6 +201,7 @@ class TestTheRealFloorsFile:
         for d in SOURCE_DIRS:
             out += [str(p.relative_to(ROOT)) for p in (ROOT / d).rglob("*.py")]
         out.append("main.py")
+        out += list(SWEPT_SCRIPTS)
         return out
 
     def test_every_measured_module_belongs_to_exactly_one_package(self, floors):
@@ -228,6 +233,31 @@ class TestTheRealFloorsFile:
         block = pyproject[pyproject.index("[tool.coverage.run]"):]
         listed = re.findall(r'source\s*=\s*\[([^\]]*)\]', block)[0]
         sources = [s.strip().strip('"\'') for s in listed.split(",")]
-        assert tuple(sources) == SOURCE_DIRS + ("main",), (
+        assert tuple(sources) == SOURCE_DIRS + ("main", "scripts"), (
             f"pyproject coverage source changed to {sources}; SOURCE_DIRS in this test and "
             "the package map in coverage_floors.json must change with it")
+
+    def test_every_script_is_swept_or_explicitly_omitted(self, floors):
+        """`scripts` is in the source set, so every script under it is either a
+        swept file carrying a floor or a name on the omit list. A wildcard omit
+        would let the next script added to scripts/ vanish from the measurement
+        silently — that is how a production service ends up unwatched.
+        """
+        import fnmatch
+        import tomllib
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        omits = cfg["tool"]["coverage"]["run"]["omit"]
+        swept = {f for pkg in floors["packages"].values() for f in pkg["files"]}
+        unexplained = []
+        for path in sorted((ROOT / "scripts").glob("*.py")):
+            rel = f"scripts/{path.name}"
+            if rel in swept:
+                continue
+            if not any(fnmatch.fnmatch(rel, pat) for pat in omits):
+                unexplained.append(rel)
+        assert unexplained == [], (
+            f"scripts neither swept nor omitted (add a floor or name them in "
+            f"[tool.coverage.run] omit): {unexplained}")
+        leaked = [rel for rel in SWEPT_SCRIPTS
+                  if any(fnmatch.fnmatch(rel, pat) for pat in omits)]
+        assert leaked == [], f"SWEPT_SCRIPTS claims {leaked} is measured, omit says it is not"

@@ -14,20 +14,31 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
+import urllib.error
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
 import gpu_switch_helper as h  # noqa: E402
 
 _REAL_DOCKER = h._docker                  # the autouse fixture monkeypatches h._docker
 _REAL_DAEMON_REACHABLE = h._daemon_reachable
 # The autouse fixture stubs both model-load calls out; the load-wait tests
 # need the real one.
-_REAL_LOAD_IMAGE_MODEL = h._load_image_model  # ... and so does it
+_REAL_LOAD_IMAGE_MODEL = h._load_image_model
+_REAL_DOCKER_REQ = h._docker_req
+_REAL_DOCKER_RUNNING = h._docker_running
+_REAL_HEALTHY = h._healthy  # ... and so does it
+_REAL_REQ = h._req
+_REAL_STUDIO = h._studio
+_REAL_IMAGE_STATUS = h._image_status
+_REAL_BACKEND_REACHABLE = h._backend_reachable
+_REAL_UNLOAD_IMAGE_MODEL = h._unload_image_model
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +54,9 @@ def _fake_env(monkeypatch):
         state["docker"].append(f"{action}:{name}")
         state["reranker" if name == h.RERANKER else "embedder"] = (action == "start")
 
-    def fake_status():
+    def fake_status(strict=False):
+        # the double keeps the real signature: _load_image_model polls with
+        # strict=True and a zero-arg stand-in would hide that
         if state["status_error"]:
             raise state["status_error"]
         return state["status"]
@@ -529,3 +542,446 @@ class TestGpuIdsParsing:
         with caplog.at_level(logging.WARNING, logger="gpu-switch"):
             assert h._parse_gpu_ids("1") == [1]
         assert any("chat card" in m for m in caplog.messages), caplog.messages
+
+
+class TestDaemonTransportTcp:
+    """DAEMON is ("unix", path) in production (the mounted socket) but the helper
+    also supports ("tcp", host:port) for a remote daemon — an arm nothing ran."""
+
+    def test_a_tcp_daemon_is_read_over_a_real_socket(self, monkeypatch):
+        import http.server
+        import threading
+        from urllib.parse import urlsplit
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = b'{"State": {"Running": true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit(f"http://127.0.0.1:{port}")))
+        monkeypatch.setattr(h, "_docker_req", _REAL_DOCKER_REQ)
+        try:
+            assert h._docker_running(h.RERANKER) is True
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_tcp_daemon_error_status_is_an_api_error_not_a_silence(self, monkeypatch):
+        import http.server
+        import threading
+        from urllib.parse import urlsplit
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                body = b'{"message":"no such container"}'
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit(f"http://127.0.0.1:{port}")))
+        monkeypatch.setattr(h, "_docker_req", _REAL_DOCKER_REQ)
+        try:
+            with pytest.raises(h.DockerAPIError) as exc:
+                h._docker_req(f"/containers/{h.RERANKER}/start", "POST")
+            assert exc.value.status == 404
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        # …and the error is a DockerAPIError, which is what _docker's 404-on-start
+        # arm turns into "container not found" (covered in TestDaemonTransport).
+
+    def test_default_ports_per_scheme(self, monkeypatch):
+        from urllib.parse import urlsplit
+        seen: list[tuple[str, int]] = []
+
+        class Conn:
+            def __init__(self, host, port=None, timeout=None):
+                seen.append((host, port))
+
+            def request(self, *a):
+                raise OSError("stopped at the connection")
+
+            def close(self):
+                pass
+
+        import http.client
+        monkeypatch.setattr(http.client, "HTTPConnection", Conn)
+        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit("http://dockerhost")))
+        with pytest.raises(OSError):
+            _REAL_DOCKER_REQ("/_ping")
+        assert seen == [("dockerhost", 2375)], seen
+        seen.clear()
+        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit("https://dockerhost")))
+        with pytest.raises(OSError):
+            _REAL_DOCKER_REQ("/_ping")
+        assert seen == [("dockerhost", 443)], seen
+
+
+class TestDaemonUnreachableIsLoud:
+    def test_a_missing_socket_reports_false_and_says_the_path(self, monkeypatch, caplog, tmp_path):
+        monkeypatch.setattr(h, "DAEMON", ("unix", str(tmp_path / "absent.sock")))
+        monkeypatch.setattr(h, "_daemon_reachable", _REAL_DAEMON_REACHABLE)
+        with caplog.at_level(logging.ERROR, logger="gpu-switch"):
+            assert h._daemon_reachable() is False
+        assert any("absent.sock" in m for m in caplog.messages), caplog.messages
+
+    def test_a_failing_container_lookup_counts_as_not_running(self, monkeypatch):
+        def boom(path, method="GET", timeout=30.0):
+            raise OSError("connection refused")
+        monkeypatch.setattr(h, "_docker_req", boom)
+        monkeypatch.setattr(h, "_docker_running", _REAL_DOCKER_RUNNING)
+        assert h._docker_running(h.RERANKER) is False
+
+    def test_a_container_json_without_a_state_reads_as_not_running(self, monkeypatch):
+        monkeypatch.setattr(h, "_docker_req", lambda path, method="GET", timeout=30.0: {})
+        monkeypatch.setattr(h, "_docker_running", _REAL_DOCKER_RUNNING)
+        assert h._docker_running(h.RERANKER) is False
+
+
+class TestHealthyPoll:
+    def test_a_sidecar_that_answers_is_healthy(self, monkeypatch):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = b'{"data": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        monkeypatch.setattr(h, "_req", _REAL_REQ)
+        try:
+            assert _REAL_HEALTHY("127.0.0.1", port) is True
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_sidecar_that_never_answers_times_out(self, monkeypatch):
+        monkeypatch.setattr(h, "HEALTH_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(h, "_req", lambda *a, **k: (_ for _ in ()).throw(OSError("refused")))
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        assert _REAL_HEALTHY("reranker-llama") is False
+
+
+
+class TestLoadModelHttpCodes:
+    def test_409_means_a_load_is_already_running_so_the_poll_continues(self, monkeypatch):
+        import urllib.error
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+        monkeypatch.setattr(h, "LOAD_TIMEOUT_S", 3000.0)
+        polls: list[bool] = []
+        loaded = {"n": 0}
+
+        def studio(path, method="GET", body=None, timeout=60.0):
+            raise urllib.error.HTTPError("http://studio/load", 409, "already loading",
+                                         None, None)
+
+        def status(strict=False):
+            loaded["n"] += 1
+            polls.append(bool(strict))
+            # entry check (not strict) says "not yet"; the second poll says ready
+            return {"loaded": loaded["n"] >= 2}
+
+        monkeypatch.setattr(h, "_studio", studio)
+        monkeypatch.setattr(h, "_image_status", status)
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        h._load_image_model()                    # returns once the poll sees it ready
+        assert polls == [False, True], polls   # entry check, then the poll that sees it ready
+
+    def test_any_other_code_is_a_named_failure(self, monkeypatch):
+        import urllib.error
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+
+        def studio(path, method="GET", body=None, timeout=60.0):
+            raise urllib.error.HTTPError("http://studio/load", 503, "no card", None,
+                                         io.BytesIO(b'{"error": "gpu busy"}'))
+
+        monkeypatch.setattr(h, "_studio", studio)
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        with pytest.raises(RuntimeError, match="images/load -> HTTP 503") as exc:
+            h._load_image_model()
+        assert "gpu busy" in str(exc.value), exc.value
+
+    def test_an_error_without_a_readable_body_still_names_the_code(self, monkeypatch):
+        """The message builder used to call `e.read()` unconditionally: an HTTPError
+        whose body cannot be read raised AttributeError, which the HTTP handler
+        reported as an anonymous 500 instead of a load failure."""
+        import urllib.error
+
+        class DeadBody:
+            def read(self):
+                raise OSError("body already consumed")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        for fp, expect in ((DeadBody(), "bad gateway"), (io.BytesIO(b"gpu busy"), "gpu busy"),
+                           (None, "HTTP 502")):
+            def studio(path, method="GET", body=None, timeout=60.0, fp=fp):
+                raise urllib.error.HTTPError("http://studio/load", 502, "bad gateway", None, fp)
+
+            monkeypatch.setattr(h, "_studio", studio)
+            with pytest.raises(RuntimeError, match="images/load -> HTTP 502") as exc:
+                h._load_image_model()
+            assert expect in str(exc.value), exc.value
+
+
+class TestTheServiceItselfStarts:
+    def test_the_script_boots_and_answers_mode(self, tmp_path):
+        """`if __name__ == "__main__"` is the container's entrypoint. Nothing ran
+        it: a helper that cannot start is invisible to every floor and test above.
+        Hermetic: a real loopback listener with the docker socket and Studio pointed
+        at things that refuse instantly."""
+        import http.client
+        import subprocess
+
+        port = 8199
+        env = {**os.environ, "PORT": str(port),
+               "DOCKER_SOCKET": str(tmp_path / "absent.sock"),
+               "DOCKER_HOST": f"unix://{tmp_path}/absent.sock",
+               "STUDIO_URL": "http://127.0.0.1:1",
+               "IMAGE_MODEL": ""}
+        proc = subprocess.Popen([sys.executable, "scripts/gpu_switch_helper.py"],
+                                cwd=REPO, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        try:
+            for _ in range(60):
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    conn.request("GET", "/mode")
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode())
+                    conn.close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                pytest.fail(f"the helper never answered: {proc.stdout.read()[:400]}")
+            assert resp.status == 200
+            assert body["mode"] == "image"          # no containers: derived, not remembered
+            assert body["docker_ok"] is False       # the socket is deliberately absent
+            assert body["image_status_error"] is True
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+class TestStudioOverASocket:
+    """`_studio` / `_image_status` / `_studio_headers` / `_backend_reachable` are
+    the whole Studio side of the switch, and every test above reaches them through
+    a monkeypatch. This one runs the real call chain against a real listener,
+    which is the only way to see the auth header and the URL it actually builds."""
+
+    class _Handler:
+        pass
+
+    def _serve(self, status: int = 200, body: bytes = b'{"loaded": true, "resident_mib": 12456}',
+               seen: dict | None = None):
+        import http.server
+        import threading
+
+        outer = seen
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if outer is not None:
+                    outer["path"] = self.path
+                    outer["auth"] = self.headers.get("Authorization")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def _point_at(self, monkeypatch, srv, api_key="secret-key"):
+        monkeypatch.setattr(h, "STUDIO_URL", f"http://127.0.0.1:{srv.server_address[1]}")
+        monkeypatch.setattr(h, "STUDIO_API_KEY", api_key)
+        monkeypatch.setattr(h, "_req", _REAL_REQ)
+        monkeypatch.setattr(h, "_studio", _REAL_STUDIO)
+        monkeypatch.setattr(h, "_image_status", _REAL_IMAGE_STATUS)
+        monkeypatch.setattr(h, "_backend_reachable", _REAL_BACKEND_REACHABLE)
+
+    def test_the_status_read_is_a_real_request_with_the_api_key(self, monkeypatch):
+        seen: dict[str, str] = {}
+        srv = self._serve(seen=seen)
+        self._point_at(monkeypatch, srv)
+        try:
+            assert h._image_status() == {"loaded": True, "resident_mib": 12456}
+            assert seen["path"] == "/api/inference/images/status", seen
+            assert seen["auth"] == "Bearer secret-key", seen
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_backend_reachable_is_decided_by_that_same_read(self, monkeypatch):
+        srv = self._serve()
+        self._point_at(monkeypatch, srv)
+        try:
+            assert h._backend_reachable() is True
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_an_error_answer_is_a_refusal_not_a_maybe(self, monkeypatch, caplog):
+        srv = self._serve(status=503, body=b'{"error": "gpu busy"}')
+        self._point_at(monkeypatch, srv)
+        try:
+            with caplog.at_level(logging.WARNING, logger="gpu-switch"):
+                assert h._backend_reachable() is False
+            assert any("image backend unreachable" in m and "503" in m for m in caplog.messages), \
+                caplog.messages
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_strict_status_keeps_the_failure_an_error(self, monkeypatch):
+        srv = self._serve(status=500, body=b'{"error": "boom"}')
+        self._point_at(monkeypatch, srv)
+        try:
+            assert h._image_status() == {}                      # lenient: callers decide
+            # A 5xx on the status read reaches the waiter as an error it can COUNT
+            # (urllib raises HTTPError; _load_image_model counts any Exception).
+            with pytest.raises((RuntimeError, urllib.error.HTTPError)) as exc:
+                h._image_status(strict=True)
+            assert "500" in str(exc.value), exc.value
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_json_array_answer_is_named_as_the_wrong_shape(self, monkeypatch):
+        srv = self._serve(body=b'[{"loaded": true}]')
+        self._point_at(monkeypatch, srv)
+        try:
+            with pytest.raises(RuntimeError, match="list, expected a JSON object"):
+                h._image_status(strict=True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestGetModeFailureArm:
+    def test_a_state_that_raises_is_a_500_with_the_reason(self, _fake_env, monkeypatch):
+        def boom():
+            raise RuntimeError("image status exploded")
+        monkeypatch.setattr(h, "state", boom)
+        req, escape = _drive("GET")
+        assert escape is None, escape
+        assert req.codes == [500]
+        assert "image status exploded" in req.json["error"], req.json
+
+
+class TestRagRestoreHealthFailure:
+    def test_containers_started_but_not_answering_is_said_out_loud(self, _fake_env, monkeypatch):
+        """switch('rag') starting the containers is not the same as the card being
+        usable; the detail string is what the bot logs and what an operator reads."""
+        _fake_env["reranker"] = _fake_env["embedder"] = False
+        monkeypatch.setattr(h, "_healthy", lambda name: False)
+        detail = h.switch("rag")
+        assert "health check failed" in detail, detail
+        assert _fake_env["docker"] == [f"start:{h.RERANKER}", f"start:{h.EMBEDDER}"]
+
+
+class TestModelLoadGuards:
+    """The cheap guards the coverage ratchet named: a missing IMAGE_MODEL, a model
+    that is already resident, and the unload that runs before a rag switch."""
+
+    def test_no_image_model_configured_is_a_named_refusal(self, monkeypatch):
+        monkeypatch.setattr(h, "IMAGE_MODEL", "")
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        with pytest.raises(RuntimeError, match="IMAGE_MODEL not configured"):
+            h._load_image_model()
+
+    def test_a_resident_model_costs_no_load_post(self, monkeypatch):
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+        asked: list[str] = []
+        monkeypatch.setattr(h, "_image_status", lambda strict=False: {"loaded": True})
+        monkeypatch.setattr(h, "_studio", lambda *a, **k: asked.append(a[0]) or {})
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        h._load_image_model()
+        assert asked == [], asked
+
+    def test_unload_only_asks_when_something_is_loaded(self, monkeypatch):
+        asked: list[str] = []
+        monkeypatch.setattr(h, "_image_status", lambda strict=False: {"loaded": True})
+        monkeypatch.setattr(h, "_studio", lambda *a, **k: asked.append(a[0]) or {})
+        monkeypatch.setattr(h, "_unload_image_model", _REAL_UNLOAD_IMAGE_MODEL)
+        h._unload_image_model()
+        assert asked == ["/api/inference/images/unload"], asked
+        asked.clear()
+        monkeypatch.setattr(h, "_image_status", lambda strict=False: {"loaded": False})
+        h._unload_image_model()
+        assert asked == [], "an empty card has nothing to unload"
+
+    def test_a_failed_unload_does_not_block_the_rag_switch(self, monkeypatch, caplog):
+        monkeypatch.setattr(h, "_image_status", lambda strict=False: {"loaded": True})
+
+        def boom(*a, **k):
+            raise ConnectionRefusedError("studio is down")
+
+        monkeypatch.setattr(h, "_studio", boom)
+        monkeypatch.setattr(h, "_unload_image_model", _REAL_UNLOAD_IMAGE_MODEL)
+        with caplog.at_level(logging.WARNING, logger="gpu-switch"):
+            h._unload_image_model()                      # must not raise
+        assert any("image unload failed" in m for m in caplog.messages), caplog.messages
+
+    def test_docker_success_and_idempotency_are_both_logged(self, monkeypatch, caplog):
+        calls: list[str] = []
+
+        def req(path, method="GET", timeout=30.0):
+            calls.append(path)
+            return {}
+
+        monkeypatch.setattr(h, "_docker_req", req)
+        monkeypatch.setattr(h, "_docker", _REAL_DOCKER)
+        with caplog.at_level(logging.INFO, logger="gpu-switch"):
+            h._docker(h.RERANKER, "start")
+        assert any(f"docker start {h.RERANKER}" in m for m in caplog.messages), caplog.messages
+
+        def conflict(path, method="GET", timeout=30.0):
+            raise h.DockerAPIError(409, "already started")
+
+        monkeypatch.setattr(h, "_docker_req", conflict)
+        h._docker(h.EMBEDDER, "stop")                     # 409 is tolerated
+        assert calls == [f"/containers/{h.RERANKER}/start"], calls
+
+    def test_a_post_to_any_other_path_is_a_404(self, _fake_env):
+        req, escape = _drive("POST", path="/mode/", body=b'{"mode": "rag"}')
+        assert escape is None and req.codes == [404], (escape, req.codes)

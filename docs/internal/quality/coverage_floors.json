@@ -27,7 +27,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 80.84,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 142,
    "re_measured_by": "re-measured on qa/p10-main with the same command as the baseline run (`pytest --cov=main --cov=bot_core --cov=commands --cov=kb --cov=utils --cov=config --cov-report term`, whole suite green): baseline c8c3f1d package = main.py 562/158 + command_sync 56/8 + health 48/12 + __init__ 5/0 = 671 stmts / 178 missing (73.5%); after = 741 stmts / 142 missing (80.8%). main.py fell 562 -> 339 statements because 729 lines moved out; the moved code is measured in its new modules (commands/registration.py 127/29, bot_core/contextual_fill.py 106/3, bot_core/app_command_errors.py 61/2). What is left untested in main.py is startup (run_bot, _enforce_single_instance, logging setup) and the Discord event handlers \u2014 those need a gateway: docs/internal/quality/P10_live_checkpoint.md.",
@@ -45,12 +45,27 @@
    "last_verified": {
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
-    "coverage_pct": 93.6,
-    "rev": "5275865"
+    "coverage_pct": 93.61,
+    "rev": "9afcbb8"
    },
    "missing": 125,
    "re_measured_by": "re-measured on qa/p11-image (`pytest --cov=main --cov=bot_core --cov=commands --cov=kb --cov=utils --cov=config --cov-report term`, whole suite green, 2188 tests). Baseline re-measured the same way in a clean `git archive` of refactor/quality-sweep (2146 tests): images.py 686/91 = 86.7, image_prompt.py 996/65 = 93.5, prompt_profile.py 113/13 = 88.5, generate_image_command.py 97/4 = 95.9 -> 1892 stmts / 173 missing = 90.8 (the entry before this one said 91.0, measured on qa/p9-commands with the pre-split file list). After the split and the ten fixes: 1950 stmts / 141 missing = 92.8. images.py 686 -> 467 statements because 253 moved to image_backend.py, where they are measured (93.7); the package floor tracks the behaviour, not the file it used to live in.  P12 re-measure (qa/p12-tests @ 5275865, whole suite green, 2238 tests): 1952 stmts / 125 missing = 93.6, image_backend.py 253/0 = 100.0. The floor was RAISED, not lowered: at qa/p12-tests @ 83a252b this package measured 92.67 (image_backend 92.89) \u2014 BELOW the recorded 92.8/94.1 \u2014 because the P12 hermeticity fixes removed an incidental live-network call and left this module's error guards unvisited. Measured on e20176b's own tree with the image suite (263 tests): image_backend 93.68, images 89.72, image_prompt 93.82, generate_image_command 95.9 -> the recorded numbers were in the right region but not reproducible from the commit they named. P12 closed the gap with 11 tests over the 18 lines P11 fixed and never drove (a non-409 load failure, the poll that succeeds, the failed stuck-state clear, the re-ensure pair, the empty b64_json, the retrieval notification, the deferred restore, the unanswered GET /mode), not by editing this number.",
-   "stmts": 1952
+   "stmts": 1955
+  },
+  "P13_ops_scripts": {
+   "files": {
+    "scripts/gpu_switch_helper.py": 97.9
+   },
+   "floor_pct": 97.9,
+   "last_verified": {
+    "at": "2026-12-02",
+    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
+    "coverage_pct": 97.91,
+    "rev": "9afcbb8"
+   },
+   "missing": 6,
+   "re_measured_by": "placeholder \u2014 set by scripts/coverage_floors.py --update in P13 \u00a7G",
+   "stmts": 287
   },
   "P1_utils": {
    "files": {
@@ -69,7 +84,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 91.39,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 81,
    "re_measured_by": "re-measured on qa/p9-commands: utils/response_splitter 96.0->98.0 is this package's (commands stopped calling it with their own caps); embed_formatter, typing_loop, url_fetch were stale entries raised to what the current tree measures.",
@@ -86,7 +101,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 98.53,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 5,
    "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
@@ -105,7 +120,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 91.82,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 68,
    "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 \u00a7K-\u00a7M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
@@ -124,7 +139,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 92.76,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 71,
    "raised_by": "qa/p4-ai (P4 sweep): floor 88.8 -> 92.7; per-file all four rose (86.5->91.2, 93.7->95.3, 94.3->94.5, 73.1->100.0); see docs/internal/quality/P4_ai.md",
@@ -144,7 +159,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 88.4,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 219,
    "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md",
@@ -168,7 +183,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 86.28,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 306,
    "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after \u00a7F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
@@ -187,7 +202,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 85.7,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 166,
    "raised_by": "qa/p7-kb-retrieval (P7 sweep): floor 84.4 -> 85.7; per-file retrievers 78.9->81.0, tools 91.2->91.6, query_rewriter 89.9 and reranker 78.0 unchanged (no defect found in either); see docs/internal/quality/P7_kb_retrieval.md",
@@ -209,7 +224,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 92.27,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 82,
    "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md",
@@ -235,7 +250,7 @@
     "at": "2026-12-02",
     "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json",
     "coverage_pct": 89.01,
-    "rev": "5275865"
+    "rev": "9afcbb8"
    },
    "missing": 93,
    "raised_by": "qa/p9-commands (P9 sweep): floor 81.5 -> 88.9. Per file: ai_stop_command 0.0->100.0 (no test ever called the handler), sync_command 55.6->97.6, perms_command 65.9->85.0, utility_commands 89.2->93.5, character_commands 82.5->85.4, ai_command 81.8->81.9, help_command 93.2->93.3. Statements 622->604: the package's four private message caps and their hand-written split loops were deleted (\u00a7G). See docs/internal/quality/P9_commands.md",
@@ -245,14 +260,16 @@
  },
  "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
  "swept_total": {
+  "at": "2026-12-02",
   "baseline_at_c8c3f1d": {
    "missing": 1506,
    "pct": 88.3,
    "stmts": 12837
   },
-  "missing": 1409,
-  "note": "bot_core + commands + kb + utils + config + main, statement coverage, 2188 tests (qa/p11-image). The base commit re-measured with the identical command in a clean git archive gave 12908 stmts / 1447 missing = 88.8 (the working-tree run recorded 1438 \u2014 a 9-statement spread between shapes, from test-order-dependent coverage of lazily imported modules; both are ~88.8-88.9).",
-  "pct": 89.1,
-  "stmts": 12966
+  "missing": 1364,
+  "note": "bot_core + commands + kb + utils + config + main + scripts/gpu_switch_helper.py (P13 \u00a7G added the scripts half; the offline probes under scripts/ are named in [tool.coverage.run] omit), statement coverage, 2286 tests on qa/p13-scripts. The rise from 89.1 is the 287-statement helper joining at 97.9 %.",
+  "pct": 89.71,
+  "rev": "9afcbb8",
+  "stmts": 13262
  }
 }

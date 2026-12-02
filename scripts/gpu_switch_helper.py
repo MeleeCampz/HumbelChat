@@ -353,7 +353,15 @@ def _load_image_model() -> None:
         _studio("/api/inference/images/load", "POST", payload, timeout=120)
     except urllib.error.HTTPError as e:
         if e.code != 409:  # 409 = a load is already in progress -> just poll
-            raise RuntimeError(f"images/load -> HTTP {e.code}: {e.read().decode()[:200]}")
+            # `e.read()` only works when the error carries a readable body. An
+            # HTTPError built without one (or with the body already consumed)
+            # would turn a named load failure into an AttributeError, which the
+            # handler reports as a 500 with no useful text.
+            try:
+                detail = e.read().decode(errors="replace")[:200]
+            except Exception:  # noqa: BLE001
+                detail = str(e)
+            raise RuntimeError(f"images/load -> HTTP {e.code}: {detail}")
         log.info("image load already in progress — polling for ready")
     deadline = time.monotonic() + LOAD_TIMEOUT_S
     unreadable = 0

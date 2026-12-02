@@ -102,8 +102,38 @@ markers = [
 # behaviour into commands/registration.py, bot_core/contextual_fill.py and
 # bot_core/app_command_errors.py, and a floor that skips main.py cannot see what
 # left it.
-source = ["bot_core", "commands", "kb", "utils", "config", "main"]
-omit = ["tests/*", "temp/*"]
+source = ["bot_core", "commands", "kb", "utils", "config", "main", "scripts"]
+# P13 §G: `scripts` joins the swept surface for the script that RUNS IN
+# PRODUCTION: scripts/gpu_switch_helper.py is the compose service the bot calls
+# around every image window (AGENTS.md owns its rules), and until now no floor
+# watched it — a 545-line service whose request surface nothing measured.
+#
+# Everything else under scripts/ is omitted BY NAME, not by a wildcard that
+# swallows the next script someone adds: the rag_* measurement probes, the
+# rag_eval / rag_benchmark / rag_answer_eval harnesses, the qa_p*_rehearsal
+# rehearsals, the e2e_* spikes and the hand-run maintenance tools. They read
+# gitignored data/, talk to live sidecars, and run by hand — a 0 % entry for them
+# would drag the swept total while measuring nothing. scripts/coverage_floors.py
+# is omitted for a narrower reason: its own tests drive it in a SUBPROCESS (the
+# real CLI, hermetically), which coverage.py cannot see, so sweeping it would
+# report 0 % for a module that is tested.
+#
+# tests/test_coverage_ratchet.py asserts this list still says what it means: every
+# scripts/*.py is either swept or named by an omit pattern, so a new script cannot
+# silently join the surface at 0 % or silently escape the floor.
+omit = [
+    "tests/*",
+    "temp/*",
+    "scripts/rag_*.py",
+    "scripts/qa_p*.py",
+    "scripts/e2e_*.py",
+    "scripts/coverage_floors.py",
+    "scripts/contextual_reindex.py",
+    "scripts/regen_session_merge.py",
+    "scripts/image_rewrite_trace.py",
+    "scripts/gguf_head_check.py",
+    "scripts/_sandbox_shim.py",
+]
 
 [tool.ruff]
 line-length = 100
