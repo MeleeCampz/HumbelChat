@@ -483,9 +483,24 @@ async def ensure_image_mode(on_phase: Callable[[str], Any] | None = None) -> Non
     if _switcher_enabled():
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
-                mode = (await _helper(client, "GET", "/mode")).get("mode", "")
+                helper_state = await _helper(client, "GET", "/mode")
+                mode = helper_state.get("mode", "")
             except ImageGenError:
-                mode = ""  # helper state unknown — ask for the switch anyway
+                helper_state, mode = {}, ""  # helper state unknown — ask for the switch anyway
+        if helper_state.get("docker_ok") is False:
+            # P13 §B6. The helper could not read its own docker.sock, so its mode
+            # claim is derived from container reads that all failed and answered
+            # "stopped" (scripts/gpu_switch_helper.py::state). `docker_ok` has been
+            # in this payload since the 2026-11-05 incident and NOTHING in the bot
+            # read it — a broken mount made the bot believe a measurement it had
+            # never made. OBSERVABILITY ONLY: the flow below is deliberately
+            # unchanged, because the rag restore at the end of this window is where
+            # a broken mount has to fail loudly, and refusing the paint here would
+            # break a manual image window that still works.
+            log.warning(
+                "gpu-switch reports docker_ok=false: its %r mode claim is not a measurement "
+                "(check the docker.sock mount on the gpu-switch service). Continuing — but the "
+                "rag restore after painting may fail.", mode)
         if mode == "image":
             # A MANUAL image window (gpu_switch.sh / helper already in image
             # mode without the bot switching it): the sidecars are down just

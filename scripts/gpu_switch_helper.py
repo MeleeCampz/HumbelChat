@@ -44,6 +44,11 @@ are the single source of truth; a helper-only var can still override):
   IMAGE_GPU_IDS        space/comma separated GPU ids for the load (default "0")
   IMAGE_LOAD_TIMEOUT_S image load readiness deadline (default 300)
   HEALTH_TIMEOUT_S     rag container health deadline (default 120)
+  STATUS_FAILURE_LIMIT is a code constant (3): consecutive unreadable
+                       images/status reads abort a load wait rather than polling
+                       for the whole IMAGE_LOAD_TIMEOUT_S with the card held
+  PORT                 listen port for the HTTP API (default 8080 inside the
+                       container; compose publishes 127.0.0.1:HOST_GPU_SWITCH_PORT)
 """
 from __future__ import annotations
 
@@ -90,12 +95,46 @@ STUDIO_URL = _resolve_studio_url()
 STUDIO_API_KEY = os.getenv("IMAGE_INFER_API_KEY") or os.getenv("INFER_API_KEY", "")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
 IMAGE_GGUF_FILENAME = os.getenv("IMAGE_GGUF_FILENAME", "")
-IMAGE_GPU_IDS = [int(p) for p in
-                 os.getenv("IMAGE_GPU_IDS", "0").replace(",", " ").split()
-                 if p.lstrip("-").isdigit()] or [0]
+def _parse_gpu_ids(raw: str) -> list[int]:
+    """IMAGE_GPU_IDS, said out loud when it is not what it looks like.
+
+    The old comprehension dropped every non-numeric token in silence: a typo like
+    `IMAGE_GPU_IDS="0, x"` quietly became GPU 0. Worse, this service is defined by
+    AGENTS.md as the owner of the RAG card (GPU 0) while GPU 1 is chat-only and
+    "NEVER touched" — an id other than 0 is accepted (an operator may genuinely
+    re-map the cards) but it is the one setting in this file that could put the
+    diffusion model on the chat card, so it is named at startup instead of silently
+    obeyed.
+    """
+    ids: list[int] = []
+    junk: list[str] = []
+    for p in (raw or "").replace(",", " ").split():
+        if p.lstrip("-").isdigit():
+            ids.append(int(p))
+        else:
+            junk.append(p)
+    if junk:
+        log.warning("IMAGE_GPU_IDS=%r: ignoring non-numeric token(s) %s — loading on GPU %s",
+                    raw, junk, ids or [0])
+    ids = ids or [0]
+    if any(g != 0 for g in ids):
+        log.warning("IMAGE_GPU_IDS=%r loads the diffusion model on GPU %s. This service owns "
+                    "the RAG card (GPU 0) and GPU 1 is chat (Strata) per AGENTS.md — verify "
+                    "that this is intended, it is the one setting here that can put image gen "
+                    "on the chat card", raw, ids)
+    return ids
+
+
+IMAGE_GPU_IDS = _parse_gpu_ids(os.getenv("IMAGE_GPU_IDS", "0"))
 LOAD_TIMEOUT_S = float(os.getenv("IMAGE_LOAD_TIMEOUT_S", "300"))
 HEALTH_TIMEOUT_S = float(os.getenv("HEALTH_TIMEOUT_S", "120"))
 DOCKER_SOCK_PATH = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
+
+#: How many consecutive unreadable images/status reads abort a load wait.
+#: A Studio that cannot answer at all must fail the switch fast — every second
+#: spent polling is a second the 4070 is held out of rag mode with the reranker
+#: and embedder stopped (AGENTS.md: no half-switched card).
+_STATUS_FAILURE_LIMIT = 3
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -197,18 +236,34 @@ _lock = threading.Lock()          # switches are serialized (one at a time)
 # ── tiny HTTP helpers ─────────────────────────────────────────────────────
 
 def _req(url: str, method: str = "GET", body: dict | None = None,
-         headers: dict | None = None, timeout: float = 30.0):
+         headers: dict | None = None, timeout: float = 30.0,
+         require_json: bool = False):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = resp.status
         raw = resp.read()
     try:
-        return json.loads(raw or b"{}")
+        parsed = json.loads(raw or b"{}")
     except json.JSONDecodeError:
-        return {}
+        if not require_json:
+            return {}
+        # P13 §B3. A JSON-optional reader turned a 200-that-is-not-JSON into
+        # "no information", and the image-load poll read that as "not loaded"
+        # for the whole IMAGE_LOAD_TIMEOUT_S (default 300 s) INSIDE the switch
+        # lock — the failure the operator finally saw was "image model not
+        # ready within 300s", never "Studio answered HTML", which is what a
+        # proxy in front of Studio or a half-started container actually means.
+        # Same defect class as bot_core/image_backend._json_reply (P11 §D).
+        raise RuntimeError(
+            f"{url} -> HTTP {status} answered non-JSON: {raw[:160].decode(errors='replace')}")
+    if require_json and not isinstance(parsed, dict):
+        raise RuntimeError(
+            f"{url} -> HTTP {status} answered {type(parsed).__name__}, expected a JSON object")
+    return parsed
 
 
 # ── docker (sibling containers via the mounted socket) ────────────────────
@@ -266,16 +321,23 @@ def _studio_headers() -> dict:
 
 def _studio(path: str, method: str = "GET", body: dict | None = None,
             timeout: float = 60.0) -> dict:
-    return _req(f"{STUDIO_URL}{path}", method, body, _studio_headers(), timeout)
+    return _req(f"{STUDIO_URL}{path}", method, body, _studio_headers(), timeout,
+                require_json=True)
 
 
-def _image_status() -> dict:
+def _image_status(strict: bool = False) -> dict:
     """Studio images/status — RESILIENT: {} when the backend is unreachable
-    (callers decide; a down Studio must not crash GET /mode)."""
+    (callers decide; a down Studio must not crash GET /mode).
+
+    `strict=True` is the load-poll's view: there, "no answer" has to stay an
+    error so the waiter can count it and fail fast instead of reading silence
+    as "not loaded" for the whole load deadline."""
     try:
         return _studio("/api/inference/images/status")
     except Exception as e:  # noqa: BLE001
         log.warning("images/status failed: %s", e)
+        if strict:
+            raise
         return {}
 
 
@@ -294,9 +356,22 @@ def _load_image_model() -> None:
             raise RuntimeError(f"images/load -> HTTP {e.code}: {e.read().decode()[:200]}")
         log.info("image load already in progress — polling for ready")
     deadline = time.monotonic() + LOAD_TIMEOUT_S
+    unreadable = 0
     while time.monotonic() < deadline:
         time.sleep(10)
-        if _image_status().get("loaded"):
+        try:
+            st = _image_status(strict=True)
+        except Exception as e:  # noqa: BLE001 — counted, not swallowed
+            unreadable += 1
+            log.warning("images/status unreadable while waiting for the load "
+                        "(%d/%d): %s", unreadable, _STATUS_FAILURE_LIMIT, e)
+            if unreadable >= _STATUS_FAILURE_LIMIT:
+                raise RuntimeError(
+                    f"Studio is not answering images/status during the load "
+                    f"({unreadable} attempts): {e}")
+            continue
+        unreadable = 0
+        if st.get("loaded"):
             return
     raise RuntimeError(f"image model not ready within {LOAD_TIMEOUT_S:.0f}s")
 
@@ -311,14 +386,25 @@ def _unload_image_model() -> None:
 
 # ── mode switches ─────────────────────────────────────────────────────────
 
+def _rag_running() -> tuple[bool, bool]:
+    """(reranker_running, embedder_running), read ONCE per request.
+
+    P13 §B5: `state()` used to call `_docker_running` three times (twice through
+    `_current_mode()`) and `switch()` two more, so one `GET /mode` cost five
+    daemon round trips — serialized behind the same lock the compose healthcheck
+    probes every 30 s, and each round trip is a request that can time out during
+    a live switch. One read per request, same answers.
+    """
+    return _docker_running(RERANKER), _docker_running(EMBEDDER)
+
+
 def _current_mode() -> str:
     """Mode is DERIVED from live container state, never remembered across
     restarts: the helper restarting while the RAG containers are stopped must
     not report a stale "rag" mode (which would make the bot no-op its own
     switch and paint against a half-set card)."""
-    if _docker_running(RERANKER) or _docker_running(EMBEDDER):
-        return "rag"
-    return "image"
+    rer, emb = _rag_running()
+    return "rag" if (rer or emb) else "image"
 
 
 def _backend_reachable() -> bool:
@@ -348,8 +434,8 @@ def switch(mode: str) -> str:
         # half-switched state with BOTH services down. Containers already
         # stopped (manual gpu_switch.sh overlap) skip the precheck so a
         # recovery attempt can still proceed.
-        rag_live = _docker_running(RERANKER) or _docker_running(EMBEDDER)
-        if rag_live and not _backend_reachable():
+        rer_live, emb_live = _rag_running()
+        if (rer_live or emb_live) and not _backend_reachable():
             return ("refused: image backend unreachable — staying in rag mode "
                     f"(check Studio at {STUDIO_URL})")
         _docker(RERANKER, "stop")
@@ -368,16 +454,33 @@ def switch(mode: str) -> str:
 
 
 def state() -> dict:
+    docker_ok = _daemon_reachable()      # read FIRST: it decides whether the
+    # mode below is a measurement or a guess (see the mode_known note).
+    rer_running, emb_running = _rag_running()
     st = _image_status()
     out = {
-        "mode": _current_mode(),
-        "docker_ok": _daemon_reachable(),
-        "rag": {"reranker_running": _docker_running(RERANKER),
-                "embedder_running": _docker_running(EMBEDDER)},
+        "mode": "rag" if (rer_running or emb_running) else "image",
+        "docker_ok": docker_ok,
+        "rag": {"reranker_running": rer_running,
+                "embedder_running": emb_running},
         "image_loaded": bool(st.get("loaded")),
     }
     if not st:
         out["image_status_error"] = True  # Studio down / unreachable
+    if not docker_ok:
+        # The mode claim here is DERIVED FROM READS THAT ALL FAILED: every
+        # _docker_running swallowed its own failure and answered False, so an
+        # unreachable daemon reports mode="image" with both sidecars "stopped".
+        # switch() refuses in that state (it pre-checks the daemon), but GET /mode
+        # has no such guard, and bot_core/image_backend.ensure_image_mode used to
+        # read `mode` alone: a broken docker.sock mount made it skip its own switch
+        # and tell retrieval the card was image-side. `docker_ok` has been in this
+        # payload since the 2026-11-05 incident and NOTHING read it — the mode
+        # string stays as it was (gpu_switch.sh and the bot both parse it) and the
+        # uncertainty is now consumed instead of being silently believed.
+        log.error("GET /mode reporting mode=%s while the docker daemon is unreachable — "
+                  "this is not a measurement; check the docker.sock mount on this service",
+                  out["mode"])
     return out
 
 
@@ -402,11 +505,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if self.path != "/mode":
             return self._send(404, {"error": "unknown path"})
+        # P13 §B1/§B2. The old parser read `.get("mode")` off whatever JSON came
+        # back and caught only json.JSONDecodeError. A body that is valid JSON
+        # but not an object — `"image"`, `null`, `["rag"]` (a hand-run curl, a
+        # proxy rewriting the body, a stale client) — raised AttributeError
+        # INSIDE the handler, above every `except`: http.server printed a
+        # traceback and closed the connection with NO response, and the bot
+        # reported the helper as "unreachable at <url>" when it was up and
+        # answering. A missing or non-string mode became a 500 with a traceback
+        # for what is a bad request.
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            mode = json.loads(self.rfile.read(n) or b"{}").get("mode", "")
-        except json.JSONDecodeError:
-            return self._send(400, {"error": "invalid JSON"})
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except (json.JSONDecodeError, ValueError) as e:
+            return self._send(400, {"error": f"invalid JSON body: {e}"[:200]})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": f"body must be a JSON object "
+                                             f"({{'mode': 'rag'|'image'}}), got "
+                                             f"{type(body).__name__}"})
+        mode = body.get("mode")
+        if mode not in ("rag", "image"):
+            return self._send(400, {"error": f"mode must be 'rag' or 'image', got {mode!r}"})
         try:
             with _lock:
                 detail = switch(mode)

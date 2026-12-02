@@ -11,7 +11,11 @@ helper-function level. What is under test is the SWITCH LOGIC itself:
 """
 from __future__ import annotations
 
+import io
+import json
+import logging
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,7 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import gpu_switch_helper as h  # noqa: E402
 
 _REAL_DOCKER = h._docker                  # the autouse fixture monkeypatches h._docker
-_REAL_DAEMON_REACHABLE = h._daemon_reachable  # ... and so does it
+_REAL_DAEMON_REACHABLE = h._daemon_reachable
+# The autouse fixture stubs both model-load calls out; the load-wait tests
+# need the real one.
+_REAL_LOAD_IMAGE_MODEL = h._load_image_model  # ... and so does it
 
 
 @pytest.fixture(autouse=True)
@@ -248,3 +255,277 @@ class TestStudioUrlDerivation:
         assert h._env_url("IMAGE_INFER_URL", "INFER_URL", "http://x") == "http://chat-box:8888"
         monkeypatch.delenv("INFER_URL", raising=False)
         assert h._env_url("IMAGE_INFER_URL", "INFER_URL", "http://fallback:1") == "http://fallback:1"
+
+
+# ── P13 §B: the HTTP surface itself ────────────────────────────────────────
+
+class _FakeRequest(h.Handler):
+    """A real Handler instance driven without a socket.
+
+    Subclasses the handler so `_send`, `do_GET` and `do_POST` are the shipped
+    methods, and supplies only the request plumbing they touch (path, headers,
+    rfile, the send_* pair) plus a quiet log. Everything under test is the
+    handler's own parsing and response shaping.
+    """
+
+    def __init__(self, path: str = "/mode", body: bytes = b"", headers: dict | None = None):
+        self.path = path
+        self.headers = {"Content-Length": str(len(body))} if headers is None else dict(headers)
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.codes: list[int] = []
+
+    def send_response(self, code):  # noqa: D102
+        self.codes.append(code)
+
+    def send_header(self, key, value):  # noqa: D102
+        pass
+
+    def end_headers(self):  # noqa: D102
+        pass
+
+    def log_message(self, fmt, *args):  # noqa: D102 — no stderr noise from access log
+        pass
+
+    @property
+    def json(self) -> dict:
+        return json.loads(self.wfile.getvalue().decode() or "{}")
+
+
+def _drive(method: str, *args, **kwargs) -> tuple[_FakeRequest, str | None]:
+    """Run Handler.do_GET/do_POST, returning the request and any escape."""
+    req = _FakeRequest(*args, **kwargs)
+    try:
+        getattr(req, f"do_{method}")()
+        return req, None
+    except BaseException as e:  # noqa: BLE001 — an escape IS the finding
+        return req, f"{type(e).__name__}: {e}"
+
+
+class TestPostRequestSurface:
+    """P13 §B1/§B2 (measured against the shipped helper).
+
+    A body that is valid JSON but not an object — `"image"`, `null`, `["rag"]`,
+    what a hand-run curl or a proxy rewriting the body produces — reached
+    `.get("mode")` on a str/NoneType/list. The AttributeError was raised inside
+    do_POST, above its `except`: http.server logged a traceback and closed the
+    connection WITHOUT ANY RESPONSE, and the bot then reported
+    "gpu-switch helper unreachable at <url>" for a helper that was up and
+    answering. A missing or non-string mode became a 500 with a full traceback
+    for what is a bad request. Both are 400s now, with the expected shape named.
+    """
+
+    def test_non_object_json_body_is_a_400_not_a_crash(self, _fake_env, monkeypatch):
+        seen: list[str] = []
+        monkeypatch.setattr(h, "switch", lambda mode: seen.append(mode) or "ok")
+        for body in (b'"image"', b"null", b'["rag"]', b"3"):
+            req, escape = _drive("POST", body=body)
+            assert escape is None, f"{body!r} escaped the handler: {escape}"
+            assert req.codes == [400], f"{body!r} -> {req.codes}"
+            assert "JSON object" in req.json["error"], req.json
+        assert seen == [], "a rejected body must never reach switch()"
+
+    def test_json_object_with_a_non_string_mode_is_a_400(self, _fake_env, monkeypatch):
+        monkeypatch.setattr(h, "switch", lambda mode: "ok")
+        for body in (b'{"mode": ["rag"]}', b'{"mode": null}', b"{}", b'{"mode": "imagae"}'):
+            req, escape = _drive("POST", body=body)
+            assert escape is None, f"{body!r} escaped: {escape}"
+            assert req.codes == [400], f"{body!r} -> {req.codes}"
+            assert "rag" in req.json["error"] and "image" in req.json["error"], req.json
+
+    def test_body_without_content_length_is_a_400(self, _fake_env, monkeypatch):
+        monkeypatch.setattr(h, "switch", lambda mode: "ok")
+        req, escape = _drive("POST", body=b"", headers={})
+        assert escape is None, escape
+        assert req.codes == [400]
+        assert "mode" in req.json["error"], req.json
+
+    def test_malformed_json_still_400s(self, _fake_env):
+        req, escape = _drive("POST", body=b"{mode: rag}")
+        assert escape is None, escape
+        assert req.codes == [400]
+
+    def test_a_valid_switch_still_answers_200_with_the_contract_shape(self, _fake_env):
+        req, escape = _drive("POST", body=b'{"mode": "image"}')
+        assert escape is None, escape
+        assert req.codes == [200], req.codes
+        assert req.json["ok"] is True and req.json["mode"] == "image"
+        # P11 §C pinned the bot's reading of this payload; the shape must not drift.
+        assert "detail" in req.json
+
+    def test_a_refusal_is_a_200_with_refused_detail(self, _fake_env, monkeypatch):
+        monkeypatch.setattr(h, "_backend_reachable", lambda: False)
+        req, escape = _drive("POST", body=b'{"mode": "image"}')
+        assert escape is None, escape
+        assert req.codes == [200], req.codes
+        assert req.json["detail"].startswith("refused:"), req.json
+
+    def test_a_real_switch_failure_is_the_only_500(self, _fake_env, monkeypatch):
+        def boom(mode):
+            raise RuntimeError("docker daemon unreachable")
+        monkeypatch.setattr(h, "switch", boom)
+        req, escape = _drive("POST", body=b'{"mode": "rag"}')
+        assert escape is None, escape
+        assert req.codes == [500], req.codes
+        assert req.json["ok"] is False and "daemon unreachable" in req.json["error"]
+
+    def test_unknown_path_unchanged(self, _fake_env):
+        req, escape = _drive("GET", path="/modes")
+        assert escape is None and req.codes == [404]
+
+    def test_get_mode_answers_even_when_studio_is_down(self, _fake_env, monkeypatch):
+        monkeypatch.setattr(h, "_image_status", lambda strict=False: {})
+        req, escape = _drive("GET")
+        assert escape is None, escape
+        assert req.codes == [200]
+        assert req.json["image_status_error"] is True
+
+
+class TestStudioJsonHonesty:
+    """P13 §B3: `{"mode": ...}`-style JSON-optional reading of Studio."""
+
+    def test_non_json_answer_is_named_not_swallowed(self, monkeypatch):
+        import urllib.request as _ur
+
+        class _Resp:
+            status = 200
+
+            def read(self):
+                return b"<html>502 Bad Gateway</html>"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(_ur, "urlopen", lambda req, timeout=None: _Resp())
+        with pytest.raises(RuntimeError, match="non-JSON") as exc:
+            h._req("http://studio/api/inference/images/status", require_json=True)
+        assert "HTTP 200" in str(exc.value) and "502 Bad Gateway" in str(exc.value)
+
+    def test_lenient_mode_stays_lenient_for_health_probes(self, monkeypatch):
+        import urllib.request as _ur
+
+        class _Resp:
+            status = 200
+
+            def read(self):
+                return b"OK"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(_ur, "urlopen", lambda req, timeout=None: _Resp())
+        assert h._req("http://reranker:8080/v1/models") == {}   # sidecar health: any answer is up
+
+    def test_load_wait_fails_fast_when_status_cannot_be_read(self, monkeypatch):
+        """The old poll read silence as "not loaded" for the whole
+        IMAGE_LOAD_TIMEOUT_S (300 s by default) inside the switch lock — every
+        one of those seconds is the 4070 held out of rag mode with the reranker
+        and embedder stopped. The message the operator got was
+        'image model not ready within 300s', never 'Studio is not answering'."""
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+        monkeypatch.setattr(h, "LOAD_TIMEOUT_S", 3000.0)
+        monkeypatch.setattr(h, "_studio", lambda *a, **k: {"ok": True})
+        strict_reads: list[int] = []
+
+        def status(strict=False):
+            if not strict:
+                return {"loaded": False}          # the entry check: "not loaded yet"
+            strict_reads.append(1)
+            raise ConnectionRefusedError("connection refused")
+
+        monkeypatch.setattr(h, "_image_status", status)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        with pytest.raises(RuntimeError, match="not answering images/status"):
+            h._load_image_model()
+        assert len(strict_reads) == h._STATUS_FAILURE_LIMIT, strict_reads
+
+    def test_load_wait_still_polls_a_slow_but_answering_studio(self, monkeypatch):
+        monkeypatch.setattr(h, "IMAGE_MODEL", "unsloth/test")
+        monkeypatch.setattr(h, "LOAD_TIMEOUT_S", 3000.0)
+        monkeypatch.setattr(h, "_studio", lambda *a, **k: {"ok": True})
+        reads = {"n": 0}
+
+        def status(strict=False):
+            if not strict:
+                return {"loaded": False}
+            reads["n"] += 1
+            if reads["n"] == 1:
+                raise ConnectionRefusedError("transient")
+            return {"loaded": True}
+
+        monkeypatch.setattr(h, "_image_status", status)
+        monkeypatch.setattr(h, "_load_image_model", _REAL_LOAD_IMAGE_MODEL)
+        slept: list[float] = []
+        monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+        h._load_image_model()
+        assert reads["n"] == 2 and slept, "a transient failure must not end the wait"
+
+
+class TestOneContainerReadPerRequest:
+    def test_state_reads_each_container_once(self, _fake_env, monkeypatch):
+        calls: list[str] = []
+
+        def running(name):
+            calls.append(name)
+            return True
+
+        monkeypatch.setattr(h, "_docker_running", running)
+        st = h.state()
+        assert calls == [h.RERANKER, h.EMBEDDER], calls
+        assert st["rag"] == {"reranker_running": True, "embedder_running": True}
+
+    def test_image_switch_precheck_reuses_the_same_read(self, _fake_env, monkeypatch):
+        calls: list[str] = []
+
+        def running(name):
+            calls.append(name)
+            return True
+
+        monkeypatch.setattr(h, "_docker_running", running)
+        detail = h.switch("image")
+        assert detail.startswith("reranker+embedder stopped"), detail
+        # mode derivation + the "may not tear RAG down unless Studio can take
+        # the card" precheck: two reads each, not three-plus-two
+        assert calls == [h.RERANKER, h.EMBEDDER, h.RERANKER, h.EMBEDDER], calls
+
+
+class TestModeClaimHonesty:
+    def test_mode_from_failed_reads_is_said_out_loud(self, _fake_env, monkeypatch, caplog):
+        """An unreachable daemon makes every _docker_running answer False, so
+        mode derives as "image". switch() refuses in that state; GET /mode has
+        no such guard, and the bot used to read `mode` alone."""
+        monkeypatch.setattr(h, "_daemon_reachable", lambda: False)
+        # What a failed daemon read actually returns: _docker_running swallows
+        # its own error and answers False, which is how mode derives as "image".
+        monkeypatch.setattr(h, "_docker_running", lambda name: False)
+        with caplog.at_level(logging.ERROR, logger="gpu-switch"):
+            st = h.state()
+        assert st["docker_ok"] is False
+        assert st["mode"] == "image"
+        assert any("not a measurement" in m and "docker.sock" in m for m in caplog.messages), \
+            caplog.messages
+
+
+class TestGpuIdsParsing:
+    def test_junk_tokens_are_named_and_the_valid_ones_kept(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="gpu-switch"):
+            assert h._parse_gpu_ids("0, x") == [0]
+        assert any("non-numeric" in m for m in caplog.messages), caplog.messages
+
+    def test_empty_value_falls_back_to_the_rag_card(self):
+        assert h._parse_gpu_ids("") == [0]
+        assert h._parse_gpu_ids("0 1") == [0, 1]
+
+    def test_a_gpu_outside_the_rag_card_is_warned_about(self, caplog):
+        """AGENTS.md: GPU 1 is chat (Strata) and is NEVER touched. This is the
+        one setting in the helper that could load the diffusion model onto it."""
+        with caplog.at_level(logging.WARNING, logger="gpu-switch"):
+            assert h._parse_gpu_ids("1") == [1]
+        assert any("chat card" in m for m in caplog.messages), caplog.messages

@@ -59,6 +59,7 @@ class FakeServer:
         self.ready_after = 0                  # >0: status turns loaded at this count
         self.unload_fails = False             # the stuck-state unload answers 500
         self.mode_get_fails = False           # the helper does not answer GET /mode
+        self.docker_ok = True                 # False: the helper could not read its own docker.sock
 
     def paths(self, needle: str) -> list[str]:
         return [p for m, p in self.requests if needle in p]
@@ -90,7 +91,7 @@ class FakeServer:
         if path == "mode" and method == "GET":
             if self.mode_get_fails:
                 raise httpx.ConnectError("gpu-switch helper is not answering")
-            return Resp(200, {"mode": self.mode, "docker_ok": True})
+            return Resp(200, {"mode": self.mode, "docker_ok": self.docker_ok})
         if path == "mode":
             return Resp(self.mode_status, self.mode_reply)
         return Resp(404, {"error": f"unknown path {path}"})
@@ -507,3 +508,38 @@ class TestHelperStateUnknown:
         await B.ensure_image_mode()
         assert ("POST", "mode") in card["server"].requests, \
             f"no switch was asked for: {card['server'].requests}"
+
+
+class TestHelperStateHonesty:
+    """P13 §B6: `docker_ok` has been in the helper's GET /mode payload since the
+    2026-11-05 docker.sock incident and nothing in the bot read it. The helper
+    derives its mode from `_docker_running` reads that each swallow their own
+    failure as False, so with an unreachable daemon it answers mode="image" with
+    both sidecars "stopped" — and `ensure_image_mode` believed it: it skipped its
+    own switch and told the retrievers the card was image-side."""
+
+    async def test_a_mode_claim_built_on_failed_reads_is_said_out_loud(self, card, caplog):
+        card["server"].mode = "image"
+        card["server"].docker_ok = False
+        card["server"].loaded = True
+        await B.ensure_image_mode()
+        assert any("docker_ok=false" in m for m in caplog.messages), caplog.messages
+        assert any("not a measurement" in m for m in caplog.messages), caplog.messages
+
+    async def test_reading_it_changes_nothing_about_the_window(self, card):
+        """Observability only, deliberately: a manual image window still works with
+        a broken mount, and the rag restore at the end of the window is where a
+        broken mount has to fail. Refusing the paint here would break a window the
+        operator opened by hand."""
+        card["server"].mode = "image"
+        card["server"].docker_ok = False
+        card["server"].loaded = True
+        await B.ensure_image_mode()
+        assert ("POST", "mode") not in card["server"].requests, \
+            "already-image mode must not pay for a switch"
+
+    async def test_a_healthy_helper_is_not_warned_about(self, card, caplog):
+        card["server"].mode = "image"
+        card["server"].loaded = True
+        await B.ensure_image_mode()
+        assert not any("docker_ok" in m for m in caplog.messages), caplog.messages

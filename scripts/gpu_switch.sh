@@ -34,20 +34,48 @@ HELPER="http://127.0.0.1:${HOST_GPU_SWITCH_PORT:-8082}"
 RERANK_PORT=8090
 EMBED_PORT=8091
 
+# POST a mode change to the helper. Returns:
+#   0 = switched
+#   1 = the helper REFUSED (HTTP 200 + "refused:" — image backend unreachable;
+#       the helper left every container as it was. P11 §C pinned this contract.)
+#   2 = NO HTTP answer at all (helper down, wrong port, timeout)
+#   3 = the helper answered an HTTP ERROR status (400 bad request, 500 failed
+#       switch) — the reason from its body is printed
+#
+# P13 §B4. `curl -sf` merged 2 and 3 into one "unreachable" and -f threw the body
+# away, so a 500 whose body said "docker daemon unreachable — refusing to switch
+# (container state would be unknowable; check the docker.sock mount)" printed
+# "helper unreachable — raw fallback", and the `image` arm then ran
+# `docker compose stop reranker-llama embedder-llama` on a card the helper had
+# already half-switched — the exact state the helper's refusal exists to prevent.
+# A 400 (this box sent a bad body) was reported as a helper outage.
 helper_post() {  # $1 = rag|image
-  # returns: 0 = ok, 1 = helper unreachable, 2 = helper REFUSED the switch
-  local res
-  res=$(curl -sf --max-time 420 -X POST -H 'Content-Type: application/json' \
-        -d "{\"mode\":\"$1\"}" "$HELPER/mode" 2>/dev/null) || return 1
-  echo "  helper: $res"
-  if printf '%s' "$res" | grep -q '"refused'; then
-    return 2
-  fi
-  return 0
+  local res status
+  res=$(curl -s --max-time 420 -X POST -H 'Content-Type: application/json' \
+        -d "{\"mode\":\"$1\"}" -w $'\n%{http_code}' "$HELPER/mode" 2>/dev/null) || return 2
+  status=${res##*$'\n'}
+  res=${res%$'\n'*}
+  echo "  helper [HTTP $status]: $res"
+  case "$status" in
+    2*) if printf '%s' "$res" | grep -q '"refused'; then return 1; fi; return 0 ;;
+    4*|5*) return 3 ;;
+    *) return 2 ;;
+  esac
 }
 
+# GET the helper's state: the body on stdout, or a named reason for its absence.
+# The status arm used to treat "empty body" as the only failure, which conflated
+# a helper that is down with one that answered 500.
 helper_get() {
-  curl -sf --max-time 5 "$HELPER/mode" 2>/dev/null || true
+  local res status
+  res=$(curl -s --max-time 5 -w $'\n%{http_code}' "$HELPER/mode" 2>/dev/null) || {
+    echo "helper unreachable at $HELPER/mode (no HTTP answer)"; return 2; }
+  status=${res##*$'\n'}
+  res=${res%$'\n'*}
+  if [[ "$status" != 2* ]]; then
+    echo "helper answered HTTP $status: $res"; return 3
+  fi
+  printf '%s\n' "$res"
 }
 
 wait_healthy() {
@@ -70,11 +98,10 @@ state_of() {
 case "${1:-status}" in
   status)
     echo "GPU mode (helper): ${HELPER}"
-    s=$(helper_get)
-    if [[ -n "$s" ]]; then
+    if s=$(helper_get); then
       echo "  $s"
     else
-      echo "  helper unreachable — falling back to docker states"
+      echo "  (the helper could not be read — the docker states below are the only evidence)"
     fi
     echo "GPU-0 RAG servers (docker):"
     echo "  reranker-llama: $(state_of reranker)"
@@ -93,13 +120,20 @@ case "${1:-status}" in
     helper_post image || rc=$?
     if [[ $rc == 0 ]]; then
       echo "Done: 4070 in IMAGE mode. Restore with: ./scripts/gpu_switch.sh rag"
-    elif [[ $rc == 2 ]]; then
+    elif [[ $rc == 1 ]]; then
       # The helper refused deliberately (image backend unreachable — it
       # refuses to tear RAG down). Do NOT raw-fallback: that is exactly the
       # half-switched state the refusal exists to prevent.
       echo "REFUSED: image backend unreachable — the 4070 stays in rag mode." >&2
       echo "Fix Studio, then retry: ./scripts/gpu_switch.sh image" >&2
       exit 2
+    elif [[ $rc == 3 ]]; then
+      # The helper ANSWERED and the switch FAILED: the containers may already be
+      # stopped, so the raw docker path below would act on a state nobody has
+      # read. This arm stops here instead of guessing.
+      echo "gpu-switch FAILED (HTTP error above) — the card may be half-switched." >&2
+      echo "NOT running the raw fallback. Check: docker compose logs gpu-switch" >&2
+      exit 3
     else
       echo "helper unreachable — raw fallback: stopping RAG servers only" >&2
       echo "  (the diffusion model will NOT be loaded — trigger a generation" >&2
