@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import pathlib
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -38,6 +39,22 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'ok  ' if ok else 'FAIL'}  {name}" + (f" — {detail}" if detail else ""))
     if not ok:
         FINDINGS.append(name)
+
+
+def _capture_logs(logger_name: str = "bot"):
+    """Collect what the bot would have said during a block."""
+    collected: list[str] = []
+
+    class Cap(logging.Handler):
+        def emit(self, record):
+            collected.append(record.getMessage())
+
+    lg = logging.getLogger(logger_name)
+    handler = Cap(level=logging.INFO)
+    previous_level = lg.level
+    lg.setLevel(logging.INFO)
+    lg.addHandler(handler)
+    return collected, (lg, handler, previous_level)
 
 
 def _http_request_spy(bot):
@@ -155,13 +172,22 @@ def part_sync() -> None:
     # The gate itself, with real lock handling and a stubbed sync call.
     from bot_core import command_sync
 
-    lock.unlink(missing_ok=True)
-    main._FINGERPRINT = ""
-    main._commands_sync_ran = False
-    main._sync_lock_path = lambda: lock  # type: ignore[assignment]
+    # P13 §A: the lock path is DERIVED from the marker the gate opens. It used to
+    # be `tmp / "lock"`, with `main._sync_lock_path` and `main._FINGERPRINT`
+    # assigned here — two attributes nothing in main.py reads any more (P10 §B/§C
+    # moved the fingerprint into `_command_fingerprint()` and the lock to
+    # `SYNC_MARKER.with_name(".commands_sync.lock")`). The checks below were then
+    # watching a file the gate never opened, and the foreign-lock check passed on
+    # the previous run's `main._commands_sync_ran` flag instead of on a lock:
+    # measured in scripts/qa_p10_main_rehearsal's P13 probe — with the flag reset,
+    # production opens `.commands_sync.lock` (a different path) and DOES run.
     main.SYNC_MARKER = tmp / "marker"  # type: ignore[assignment]
+    lock = main.SYNC_MARKER.with_name(".commands_sync.lock")
+    lock.unlink(missing_ok=True)
     if main.SYNC_MARKER.exists():
         main.SYNC_MARKER.unlink()
+    main._commands_sync_ran = False
+
     calls: list[str] = []
     real_sync, real_purge = command_sync.sync_commands, command_sync.purge_guild_commands
 
@@ -173,36 +199,74 @@ def part_sync() -> None:
         calls.append("purge_guild_commands")
         return {"error": None, "guild_names": [], "global_deleted": 0}
 
+    def startup() -> None:
+        """One process start. The module flag is cleared every time: a gate run
+        inherited from the run before it is exactly what made the foreign-lock
+        check vacuous, so no check in this rehearsal may depend on it."""
+        main._commands_sync_ran = False
+        asyncio.run(main._ensure_commands_synced())
+
     command_sync.sync_commands = _fake_sync  # type: ignore[assignment]
     command_sync.purge_guild_commands = _fake_purge  # type: ignore[assignment]
+    victim = None
     try:
-        asyncio.run(main._ensure_commands_synced())
-        check("a reclaimed lock lets the sync run", calls == ["sync_commands"], str(calls))
-        check("the marker is written after a successful sync", main.SYNC_MARKER.exists())
+        startup()
+        check("a first startup syncs and writes the marker",
+              calls == ["sync_commands"] and main.SYNC_MARKER.exists(), str(calls))
         check("the lock is released afterwards", not lock.exists())
 
         # Second start with the same command set: no re-sync, just the stale purge.
         calls.clear()
-        main._commands_sync_ran = False
-        asyncio.run(main._ensure_commands_synced())
+        startup()
         check("an unchanged command set skips the re-sync",
               calls == ["purge_guild_commands"], str(calls))
 
-        # A live foreign lock is respected: nothing runs, nothing is deleted.
+        # A dead-pid lock at the path the gate really opens is reclaimed, and the
+        # reclaim names the PID: this is the check that proves the path above is
+        # the file the gate opens, not a file this rehearsal invented.
         calls.clear()
-        lock.write_text("999998", encoding="utf-8")  # a pid that does not exist here
-        lock.unlink()
-        lock.write_text(str(os.getpid() + 1), encoding="utf-8")
+        lock.write_text("999999", encoding="utf-8")
+        seen, (lg, handler, prev_level) = _capture_logs()
         try:
-            main._pid_is_alive(os.getpid() + 1)
-            asyncio.run(main._ensure_commands_synced())
-            check("a lock held by a live process is left alone",
-                  calls == [] and lock.exists(), f"{calls}, lock kept={lock.exists()}")
+            startup()
         finally:
-            lock.unlink(missing_ok=True)
+            lg.removeHandler(handler)
+            lg.setLevel(prev_level)
+        check("a dead-pid lock at the gate's own path is reclaimed", calls, str(calls))
+        check("the reclaim is said out loud, naming the PID that was read",
+              any("999999" in m and "Reclaiming" in m for m in seen), str(seen)[-160:])
+
+        # A live foreign lock: another process owns the file. The PID is a REAL
+        # child process here — os.getpid() + 1 was a guess about what the machine
+        # had running, and the check silently meant nothing when it was not alive.
+        calls.clear()
+        lock.unlink(missing_ok=True)
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        lock.write_text(str(victim.pid), encoding="utf-8")
+        seen2, (lg2, handler2, prev2) = _capture_logs()
+        try:
+            startup()
+        finally:
+            lg2.removeHandler(handler2)
+            lg2.setLevel(prev2)
+        check("a lock held by a live process stops the gate",
+              calls == [] and lock.exists(), f"{calls}, lock kept={lock.exists()}")
+        check("and the skip is said out loud", any("already in progress" in m for m in seen2),
+              str(seen2)[-160:])
+        lock.unlink(missing_ok=True)
+
+        # …and the same startup, with the lock gone, does run: proves the two
+        # checks above were not produced by the gate simply not executing.
+        calls.clear()
+        startup()
+        check("with the foreign lock gone the gate runs again", bool(calls), str(calls))
     finally:
         command_sync.sync_commands, command_sync.purge_guild_commands = real_sync, real_purge
         main.SYNC_MARKER = None  # type: ignore[assignment]
+        lock.unlink(missing_ok=True)
+        if victim is not None:
+            victim.terminate()
+            victim.wait(timeout=10)
 
 
 def part_registration() -> None:
