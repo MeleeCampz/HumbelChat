@@ -161,3 +161,31 @@ class TestB2CacheChunksDroppedOnLoad:
         assert "unreadable embedding" in " ".join(_records(caplog, logging.WARNING, "kb.index"))
 
 
+class TestB1QueryAnswersEmptyForTwoDifferentReasons:
+    async def test_a_dead_embedder_is_said_out_loud(self, tmp_path, kb_dir, caplog):
+        store = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store._embedder = FakeEmbedder()
+        idx = await build_index(store)
+        Down = embedder_class(fail=True, error=ConnectionError("embedder-llama is down"))
+        idx._embedder = Down()
+
+        with caplog.at_level(logging.WARNING, logger="kb.vector_db"):
+            results = await idx.query("old bridge", top_n=3)
+
+        assert results == []
+        msgs = _records(caplog, logging.WARNING, "kb.vector_db")
+        assert msgs, (
+            "query() returned [] for a dead embedder with the same face as 'nothing matches' — "
+            "query_with_embeddings() got this log in P7 §A, this method did not"
+        )
+
+    async def test_an_empty_query_is_still_silent(self, tmp_path, kb_dir, caplog):
+        """The other [] is normal, and must stay quiet: a blank query is not a failure."""
+        store = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store._embedder = FakeEmbedder()
+        idx = await build_index(store)
+        with caplog.at_level(logging.WARNING, logger="kb.vector_db"):
+            assert await idx.query("   ", top_n=3) == []
+        assert not _records(caplog, logging.WARNING, "kb.vector_db")
+
+

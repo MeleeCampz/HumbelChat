@@ -476,7 +476,17 @@ class KBVectorIndex:
         try:
             q_embs = await self._embedder.encode([_wrap_query_instruct(text)])
             q_emb = q_embs[0]
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — callers degrade to the lexical leg
+            # P14 §B1: `[]` is the answer to two different questions here — "the
+            # embedder is down" and "nothing in the corpus matches" — and the caller
+            # cannot tell them apart. query_with_embeddings() got this log in P7 §A for
+            # exactly that reason; this is the method the module docstring advertises
+            # (``index.query("some text", top_n=5)``), so the trap belonged to the next
+            # caller. The degradation is fine; not saying which leg failed is not.
+            logger.warning(
+                "Dense query failed (%s: %s) — query() ranks no chunks for %r",
+                type(exc).__name__, exc, text[:80],
+            )
             return []
 
         # P2 #17: numpy matmul ranking (falls back to pure Python internally).
