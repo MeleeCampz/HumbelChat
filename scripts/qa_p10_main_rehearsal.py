@@ -28,6 +28,9 @@ from unittest.mock import AsyncMock
 import discord
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _rehearsal_space import fresh_root  # noqa: E402  (P17 §3: the scratch dir used to be `/tmp`,
+                                                     # which on Windows is `C:\tmp` — drive root)
 
 FINDINGS: list[str] = []
 CHECKS = 0
@@ -151,8 +154,7 @@ def part_sync() -> None:
           sig_before != main._command_signature(bounded))
 
     # A lock written by a process that no longer exists must not block sync forever.
-    tmp = pathlib.Path(os.environ.get("TEST_TMPDIR", "/tmp")) / "qa_p10_lock"
-    tmp.mkdir(parents=True, exist_ok=True)
+    tmp = fresh_root("qa_p10_lock", "TEST_TMPDIR")
     lock = tmp / "lock"
     lock.write_text("999999", encoding="utf-8")
     alive, note = main._sync_lock_owner(lock)
@@ -253,6 +255,11 @@ def part_sync() -> None:
               calls == [] and lock.exists(), f"{calls}, lock kept={lock.exists()}")
         check("and the skip is said out loud", any("already in progress" in m for m in seen2),
               str(seen2)[-160:])
+        # The check above could pass on Windows while the guard DESTROYED the process it was asking
+        # about: `os.kill(pid, 0)` is a liveness probe on POSIX and `OpenProcess`+`TerminateProcess`
+        # on Windows. The victim still running is the part that used to be invisible (P17 §4).
+        check("and reading the lock did not touch the process it names",
+              victim.poll() is None, f"the child the guard probed has exit code {victim.poll()}")
         lock.unlink(missing_ok=True)
 
         # …and the same startup, with the lock gone, does run: proves the two

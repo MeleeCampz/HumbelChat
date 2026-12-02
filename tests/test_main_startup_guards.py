@@ -125,3 +125,136 @@ class TestLogHygiene:
         """conftest.py must set BOT_NO_LOG_FILES=1 before importing main."""
         src = (REPO / "tests" / "conftest.py").read_text(encoding="utf-8")
         assert "BOT_NO_LOG_FILES" in src
+
+
+# ── P17 §4  The liveness probe must not touch the process it is asking about ──
+
+class TestThePidLivenessProbeIsNotDestructive:
+    """`_pid_is_alive` decided, for every lock check and every P10 rehearsal, whether a PID was a
+    live process. `os.kill(pid, 0)` is a probe only on POSIX: on Windows CPython routes any signal
+    that is not CTRL_C_EVENT/CTRL_BREAK_EVENT through `OpenProcess` + **`TerminateProcess`**, so the
+    probe KILLED the process it was asking about and reported it alive. On a Windows host that meant
+    the single-instance guard terminated the other bot instance instead of declining to start."""
+
+    def test_the_probe_leaves_a_live_process_running(self):
+        import subprocess
+        import sys as s
+
+        import main
+        proc = subprocess.Popen([s.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            assert main._pid_is_alive(proc.pid) is True
+            assert proc.poll() is None, "the probe killed the process it was asking about"
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_windows_never_reaches_os_kill(self, monkeypatch):
+        import os
+
+        import main
+        touched = []
+        monkeypatch.setattr(main.os, "name", "nt")
+        monkeypatch.setattr(os, "kill", lambda pid, sig: touched.append((pid, sig)))
+        monkeypatch.setattr(main, "_win_pid_is_alive", lambda pid: True)
+        assert main._pid_is_alive(4321) is True
+        assert touched == [], "on Windows os.kill(pid, 0) is TerminateProcess, not a probe"
+
+    def test_the_windows_answer_comes_from_the_exit_code_not_from_a_signal(self):
+        import inspect
+
+        import main
+        src = inspect.getsource(main._win_pid_is_alive)
+        assert "OpenProcess" in src and "GetExitCodeProcess" in src
+        assert "TerminateProcess" not in src and "os.kill" not in src
+        # Line-shaped check, because the docstring also QUOTES `os.kill(pid, 0)` — a substring
+        # search would find the mention inside the explanation, not the call in the code.
+        lines = [l.strip() for l in inspect.getsource(main._pid_is_alive).splitlines()]
+        nt = next(i for i, l in enumerate(lines) if l.startswith('if os.name == "nt"'))
+        kill = next(i for i, l in enumerate(lines) if l.startswith("os.kill(pid, 0)"))
+        assert nt < kill, "the platform branch has to come before the POSIX probe"
+
+    def test_posix_answers_are_still_posix_answers(self, monkeypatch):
+        import main
+        assert main._pid_is_alive(0) is False
+        assert main._pid_is_alive(-1) is False
+        monkeypatch.setattr(main.os, "kill", lambda pid, sig: (_ for _ in ()).throw(
+            ProcessLookupError()))
+        assert main._pid_is_alive(4321) is False, "no such process"
+        monkeypatch.setattr(main.os, "kill", lambda pid, sig: (_ for _ in ()).throw(
+            PermissionError(1, "not ours")))
+        assert main._pid_is_alive(4321) is True, "someone else's process is alive"
+
+    def test_the_rehearsal_that_proved_the_probe_now_asks_the_same_question(self):
+        """The P10 rehearsal's third lock shape runs a real child and writes its PID into the lock.
+        Under the Windows probe that child was killed by the check that was proving it alive — the
+        rehearsal can only assert liveness through the production helper."""
+        src = (REPO / "scripts" / "qa_p10_main_rehearsal.py").read_text(encoding="utf-8")
+        assert "victim = subprocess.Popen" in src, "a REAL live process, not a guessed PID"
+        assert "reading the lock did not touch the process it names" in src, (
+            "the rehearsal must check that the guard left the process it probed running — "
+            "under the old probe this passed on Windows while the child was being killed")
+
+
+class TestTheWindowsLivenessProbe:
+    """`_win_pid_is_alive` is the half of the guard that runs on the deployment host's Windows dev
+    start, and it is unreachable from a Linux test runner. Driven through a stub of the two kernel32
+    calls it makes — which pins the API usage (limited-information query, exit-code 259 as "still
+    running", the handle always closed) without pretending to be a Windows process table.
+    """
+
+    class _Kernel:
+        def __init__(self, handle: int, code: int, ok: bool = True, raise_after: bool = False):
+            self.handle, self.code, self.ok = handle, code, ok
+            self.raise_after = raise_after
+            self.opened: list[tuple[int, bool, int]] = []
+            self.closed: list[int] = []
+
+        def OpenProcess(self, access, inherit, pid):
+            self.opened.append((access, inherit, pid))
+            return self.handle
+
+        def GetExitCodeProcess(self, handle, out):
+            if self.raise_after:
+                raise OSError(5, "Access is denied")
+            out.value = self.code
+            return 1 if self.ok else 0
+
+        def CloseHandle(self, handle):
+            self.closed.append(handle)
+
+    def _drive(self, monkeypatch, kernel):
+        import ctypes
+
+        import main
+        # `raising=False` because ctypes.windll does not exist on Linux at all — which is the whole
+        # reason this class drives the probe through a stub instead of running it.
+        monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": kernel}), raising=False)
+        # `byref` hands the API a pointer to the c_ulong. In here it hands back the c_ulong itself,
+        # so the stub can write the exit code where the probe reads it.
+        monkeypatch.setattr(ctypes, "byref", lambda obj: obj)
+        return main._win_pid_is_alive(4321)
+
+    def test_a_process_still_running_is_alive(self, monkeypatch):
+        k = self._Kernel(handle=1234, code=259)      # STILL_ACTIVE
+        assert self._drive(monkeypatch, k) is True
+        assert k.opened == [(0x1000, False, 4321)], "query-limited: the least access that can ask"
+        assert k.closed == [1234], "the handle is closed whatever the answer was"
+
+    def test_a_process_that_already_exited_is_not_alive(self, monkeypatch):
+        assert self._drive(monkeypatch, self._Kernel(handle=1234, code=0)) is False
+
+    def test_a_pid_the_os_refuses_to_open_is_not_alive(self, monkeypatch):
+        k = self._Kernel(handle=0, code=0)
+        assert self._drive(monkeypatch, k) is False
+        assert k.closed == [], "no handle to close"
+
+    def test_a_kernel_that_refuses_the_question_is_not_alive(self, monkeypatch):
+        assert self._drive(monkeypatch, self._Kernel(handle=1234, code=259, ok=False)) is False
+
+    def test_a_failure_after_opening_still_closes_the_handle(self, monkeypatch):
+        """The handle leak is the bug this test is for: a probe that leaks handles on a long-lived
+        bot is a slow leak with no symptom."""
+        k = self._Kernel(handle=1234, code=259, raise_after=True)
+        assert self._drive(monkeypatch, k) is False
+        assert k.closed == [1234]

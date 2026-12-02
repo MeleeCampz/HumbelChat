@@ -4,7 +4,8 @@ Run it from the repo root:
 
     python3 scripts/qa_p5_session_rehearsal.py
 
-Needs a `git` binary and ~10 seconds; it writes only under /tmp/p5/install. It is the
+Needs a `git` binary and ~10 seconds; it writes only in the platform temp dir (`tempfile.gettempdir()`,
+keyed by PID; `QA_REHEARSAL_ROOT` overrides the whole scratch folder). It is the
 offline half of Live Checkpoint 2 (docs/internal/quality/P5_live_checkpoint.md):
 drive the REAL public entry points (``commands.session_commands.handle_*``) on a REAL
 temp install that reproduces the production shape — ``SESSIONS_NOTES_DIR`` pointing
@@ -21,14 +22,15 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-ROOT = pathlib.Path(os.environ.get("QA_REHEARSAL_ROOT", "/tmp/p5/install"))
-if ROOT.exists():
-    shutil.rmtree(ROOT)
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from _rehearsal_space import fresh_root  # noqa: E402  (P17 §3: /tmp/p5 was `C:\tmp\p5` on the host,
+                                              # and rmtree died on git's read-only objects)
+
+ROOT = fresh_root("qa_p5", "QA_REHEARSAL_ROOT")
 KB = ROOT / "data" / "knowledge"
 VAULT = KB / "humblewood"
 NOTES = VAULT / "HumbleWood" / "SessionLogs"

@@ -647,8 +647,21 @@ async def on_message(message: discord.Message) -> None:
 PIDFILE = pathlib.Path(__file__).parent / ".bot.pid"
 
 def _pid_is_alive(pid: int) -> bool:
+    """Is this PID a running process?
+
+    `os.kill(pid, 0)` is a liveness probe only on POSIX. On Windows CPython routes every signal that
+    is not `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` through `OpenProcess` + **`TerminateProcess`**, so this
+    probe used to KILL the process it was asking about and then report it alive: on a Windows host the
+    single-instance guard would terminate the other bot instance instead of refusing to start, and the
+    P10 rehearsal's "a live foreign lock stops the gate" check killed its own child process (found by
+    running the rehearsals on the host, quality sweep P17 §4 — the evidence for the Windows behaviour is
+    CPython's own `os.kill`, documented as OpenProcess+TerminateProcess for any other signal value).
+    The Windows path asks the OS instead of touching the process.
+    """
     if pid <= 0:
         return False
+    if os.name == "nt":
+        return _win_pid_is_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -658,6 +671,32 @@ def _pid_is_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _win_pid_is_alive(pid: int) -> bool:
+    """OpenProcess + GetExitCodeProcess — the non-destructive Windows form of `kill(pid, 0)`."""
+    import ctypes
+
+    query_limited_information = 0x1000
+    still_active = 259
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    try:
+        handle = kernel32.OpenProcess(query_limited_information, False, pid)
+    except OSError:
+        return False
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+    except OSError:
+        # A probe that could not answer says "not alive", the same way the POSIX branch does on an
+        # unexpected errno. The direction matters and is stated: the lock is then treated as stale
+        # and this instance starts, rather than a refusal built on no information.
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+    return bool(ok) and code.value == still_active
 
 
 def _enforce_single_instance() -> None:
