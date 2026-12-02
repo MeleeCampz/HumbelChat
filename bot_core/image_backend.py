@@ -68,7 +68,7 @@ _STUDIO_BASE = IMAGE_INFER_URL.removesuffix("/v1").removesuffix("/")
 _STUDIO_HEADERS = {"Authorization": f"Bearer {IMAGE_INFER_API_KEY}"}
 
 
-def _json_reply(resp: httpx.Response, what: str) -> dict:
+def _json_reply(resp: httpx.Response, what: str) -> dict[str, Any]:
     """Parse a management-API body, or say why it could not be parsed.
 
     A 200 whose body is not JSON is a real operational state on this host: a
@@ -93,7 +93,8 @@ def _json_reply(resp: httpx.Response, what: str) -> dict:
     return out
 
 
-async def _studio(client: httpx.AsyncClient, method: str, path: str, **kwargs) -> dict:
+async def _studio(client: httpx.AsyncClient, method: str, path: str,
+                  **kwargs: Any) -> dict[str, Any]:
     try:
         resp = await client.request(method, f"{_STUDIO_BASE}{path}", headers=_STUDIO_HEADERS, **kwargs)
     except (httpx.HTTPError, OSError) as e:
@@ -107,7 +108,7 @@ async def _studio(client: httpx.AsyncClient, method: str, path: str, **kwargs) -
     return _json_reply(resp, f"Studio {path}")
 
 
-async def _image_status(client: httpx.AsyncClient) -> dict:
+async def _image_status(client: httpx.AsyncClient) -> dict[str, Any]:
     return await _studio(client, "GET", "/api/inference/images/status")
 
 
@@ -229,7 +230,7 @@ async def restore_rag_mode() -> None:
     await _switch_gpu_mode("rag")
 
 
-_background_tasks: set[asyncio.Task] = set()  # strong refs — the loop only
+_background_tasks: set[asyncio.Task[Any]] = set()  # strong refs — the loop only
                                               # keeps weak refs to tasks
 
 
@@ -297,7 +298,7 @@ async def ensure_image_still_needed_or_restore() -> None:
 
 
 async def _helper(client: httpx.AsyncClient, method: str, path: str,
-                  **kwargs) -> dict:
+                  **kwargs: Any) -> dict[str, Any]:
     """Call the gpu-switch helper; raise ImageGenError on any HTTP failure."""
     try:
         resp = await client.request(method, f"{GPU_SWITCH_URL}{path}", **kwargs)
@@ -418,6 +419,12 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
                 ),
                 timeout=IMAGE_GEN_TIMEOUT_S,
             )
+            # P14 §E: the SDK types `data` as `list[Image] | None`. A None here used
+            # to be `TypeError: 'NoneType' object is not subscriptable`, which is not in
+            # this function's except list — it would have escaped _generate_one as a
+            # crash instead of the ImageGenError the callers catch.
+            if not resp.data:
+                raise ImageGenError("backend returned no image data (empty response)")
             b64 = resp.data[0].b64_json
             if not b64:
                 raise ImageGenError("backend returned no image data")
@@ -456,6 +463,12 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
             # the retry does not just fail the same way. A status read is
             # cheap; a reload only happens if actually needed.
             await _reensure_before_retry()
+    # P14 §E: both attempts either return or raise today, so this is unreachable —
+    # but the function promises `bytes`, and a future edit that lets the loop end
+    # would have handed the caller None. Said as the error type the callers catch.
+    # Excluded from coverage (pyproject honours `# pragma: no cover` as of P14 §E):
+    # a line no test can reach must not sit on a floor pretending to be a gap.
+    raise ImageGenError("image generation produced no result")  # pragma: no cover
 
 
 async def _reensure_before_retry() -> None:

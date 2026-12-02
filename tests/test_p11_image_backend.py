@@ -135,6 +135,9 @@ class FakeImageClient:
         self.errors = errors
         self.calls = 0
         self.b64 = "Zm9v"                      # "foo"
+        # `data_is_none = True` models the SDK's declared `list[Image] | None` — a 200
+        # whose payload is missing entirely (P14 §E).
+        self.data_is_none = False
         outer = self
 
         class _Images:
@@ -144,6 +147,8 @@ class FakeImageClient:
                 outer.calls += 1
                 if err is not None:
                     raise err
+                if outer.data_is_none:
+                    return SimpleNamespace(data=None)
                 return SimpleNamespace(data=[SimpleNamespace(b64_json=outer.b64)])
 
         self.images = _Images()
@@ -543,3 +548,33 @@ class TestHelperStateHonesty:
         card["server"].loaded = True
         await B.ensure_image_mode()
         assert not any("docker_ok" in m for m in caplog.messages), caplog.messages
+
+class TestA200WithNoPayload:
+    """P14 §E: the SDK types `ChatCompletion.images.generate(...).data` as
+    `list[Image] | None`. The code indexed `resp.data[0]` straight away, so a 200 whose
+    payload is missing raised `TypeError: 'NoneType' object is not subscriptable` — a type
+    that is NOT in this function's except list, so it escaped `_generate_one` as a crash
+    instead of the `ImageGenError` every caller catches. A backend that answers
+    successfully-but-with-nothing is exactly the case a user sees as "the bot broke", not
+    "the paint failed".
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_payload_is_an_image_error_not_a_typeerror(self, card):
+        client = FakeImageClient([None])
+        client.data_is_none = True
+        with pytest.raises(B.ImageGenError, match="no image data \(empty response\)"):
+            await B._generate_one(client, "a lantern on the table", 1024)
+
+    @pytest.mark.asyncio
+    async def test_an_empty_list_is_the_same_answer(self, card):
+        client = FakeImageClient([None])
+        client.b64 = ""                        # data == [Image(b64_json="")]
+        with pytest.raises(B.ImageGenError, match="no image data"):
+            await B._generate_one(client, "a lantern on the table", 1024)
+
+    @pytest.mark.asyncio
+    async def test_a_normal_payload_still_comes_through(self, card):
+        client = FakeImageClient([None])
+        png = await B._generate_one(client, "a lantern on the table", 1024)
+        assert png == b"foo", png
