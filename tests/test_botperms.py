@@ -9,12 +9,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
 import discord
 
 from bot_core import perms_report as P
-from bot_core.channel_delivery import ChannelNotDeliverableError
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────

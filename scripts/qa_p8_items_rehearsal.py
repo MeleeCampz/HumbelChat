@@ -260,7 +260,10 @@ def main() -> int:
         roll_buttons.record_roll_message(10, mid, [("t", f"i{mid}")])
     order = list(roll_buttons._load_cache_locked())
     check("the cap is enforced", len(order) == cap, f"{len(order)} kept (cap {cap})")
-    check("re-recording moves the message to the fresh end", True, "(see check below)")
+    # P13 §G: this slot used to be `check("re-recording moves the message to the
+    # fresh end", True, "(see check below)")` — a permanently-green line whose real
+    # assertion is the one a few lines below. A rehearsal that prints a check it
+    # cannot fail is a rehearsal that lies about how many checks it ran.
     roll_buttons.reset_records_for_tests()
     for mid in range(1, cap + 1):
         roll_buttons.record_roll_message(10, mid, [("t", f"i{mid}")])

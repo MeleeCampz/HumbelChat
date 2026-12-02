@@ -1,7 +1,7 @@
 # P8 live checkpoint — items & rolls on the real bot
 
 Everything in `P8_items_rolls.md` was verified offline
-(`scripts/qa_p8_items_rehearsal.py`, 52 checks, plus 101 tests). These are the
+(`scripts/qa_p8_items_rehearsal.py`, 51 checks — 52 before P13 §G dropped a permanently-green placeholder — plus 101 tests). These are the
 checks that need the host: a real Discord message, the real `data/item_collection`
 tables, and the real state files on the mounted volume. Run them on a scratch
 channel; nothing here writes to the vault.

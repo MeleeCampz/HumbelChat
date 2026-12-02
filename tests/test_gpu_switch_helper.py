@@ -190,7 +190,6 @@ class TestDaemonTransport:
     def test_docker_req_over_a_real_unix_socket(self, monkeypatch, tmp_path):
         """End-to-end transport proof: real AF_UNIX listener + the helper's
         _docker_req against it (no mocks)."""
-        import json as _json
         import socket as _sock
         import threading
 

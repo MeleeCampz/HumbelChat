@@ -444,7 +444,7 @@ class TestLegacyMigration:
     def test_existing_session_folders_raise_the_counter(self):
         """A partially migrated vault continues after the highest SESSION_NN."""
         (S.notes_dir() / "SESSION_07_Kept").mkdir(parents=True)
-        folder = self._legacy_folder("2026-10-01_01_Late")
+        self._legacy_folder("2026-10-01_01_Late")   # the call is the point; the handle is not
         renames = S.migrate_legacy_session_dirs()
         assert renames == {"2026-10-01_01_Late": "SESSION_08_Late"}
 

@@ -10,7 +10,7 @@ state file, the roll-button layer, and the two commands that answer `/item_searc
 commands had no place to read them from (§K–§M).
 
 Everything below was **observed before it was fixed**: the findings come from
-`scripts/qa_p8_items_rehearsal.py` (52 checks driving the real code against a
+`scripts/qa_p8_items_rehearsal.py` (51 checks driving the real code against a
 throwaway `ITEMS_DIR` and a stubbed interaction — no Discord, no network, no GPU)
 plus a probe of the installed `discord.py`. Each finding has a regression test that
 fails on the commit before its fix.
@@ -243,7 +243,7 @@ asserting the escaped text is the original once the zero-width space is removed)
 | Full suite | 1932 passed | **2045 passed**, 5 warnings |
 | New P8 test files vs the baseline | **59 failed, 26 passed** | 88 passed |
 | `tests/test_channel_delivery.py::TestReplySurfaceBudgets` at baseline | import error (the caps were not public) | 12 passed |
-| `scripts/qa_p8_items_rehearsal.py` | reaches §6, dies at `item_state.consumed_for` (no such attribute), reports §1–§5 open | **52 / 52 checks pass** |
+| `scripts/qa_p8_items_rehearsal.py` | reaches §6, dies at `item_state.consumed_for` (no such attribute), reports §1–§5 open | **51 / 51 checks pass** (was 52: P13 §G removed a permanently-green placeholder line) |
 | Pre-existing items suite (`test_item_pool`, `test_roll_buttons`, `test_roll_items`) | 161 passed | 161 passed (1 test rewritten: see below) |
 | Package coverage (7 files, 1248 statements) | 90.3% | **92.7%** |
 | Repo-wide source coverage | 88.3% | 88.7% |

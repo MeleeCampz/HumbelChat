@@ -262,7 +262,6 @@ def eval_remote(url: str, model_name: str, chunks, local_plain_vecs: list[list[f
 def print_rows(res: dict) -> None:
     for qt, top3, ok1, ok3 in res["rows"]:
         flag = "OK " if ok1 else ("ok3" if ok3 else "MISS")
-        best = top3[0]
         print(f"  [{flag}] {qt[:58]!r}")
         targets = next((t for q, t in QUERIES if q == qt), set())
         for s, f, sec in top3:

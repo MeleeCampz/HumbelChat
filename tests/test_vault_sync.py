@@ -455,7 +455,9 @@ class TestStartAndLoop:
         import config.settings as settings
         kb = tmp_path / "kb"
         kb.mkdir()
-        v1, v2 = make_checkout(kb, "bad", head="a"), make_checkout(kb, "good", head="b")
+        # The checkouts are the fixture for the loop below; neither handle is read.
+        make_checkout(kb, "bad", head="a")
+        make_checkout(kb, "good", head="b")
         fake_git.remote_head = "z"
 
         monkeypatch.setattr(settings, "OBSIDIAN_VAULTS", "bad=https://x.git;good=https://y.git")
@@ -484,7 +486,7 @@ class TestStartAndLoop:
         import config.settings as settings
         kb = tmp_path / "kb"
         kb.mkdir()
-        v1 = make_checkout(kb, "v1", head="same", fake_git=fake_git)
+        make_checkout(kb, "v1", head="same", fake_git=fake_git)
         fake_git.remote_head = "same"
 
         monkeypatch.setattr(settings, "OBSIDIAN_VAULTS", "v1=https://x.git")
@@ -505,7 +507,7 @@ class TestStartAndLoop:
         import config.settings as settings
         kb = tmp_path / "kb"
         kb.mkdir()
-        v1 = make_checkout(kb, "v1", head="same", fake_git=fake_git)
+        make_checkout(kb, "v1", head="same", fake_git=fake_git)
         fake_git.remote_head = "same"
 
         monkeypatch.setattr(settings, "OBSIDIAN_VAULTS", "v1=https://x.git")
