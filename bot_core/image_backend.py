@@ -136,7 +136,12 @@ async def _ensure_image_loaded() -> None:
                 await _studio(client, "POST", "/api/inference/images/unload")
             except Exception as ue:  # noqa: BLE001 — best-effort state clear
                 log.warning("stuck-state unload failed (retrying anyway): %s", ue)
-        await asyncio.sleep(15)
+        # Only wait BETWEEN attempts. A 15 s tail after the second failure buys
+        # nothing — the poll has already run twice — and every second here is a
+        # second the 4070 is held out of rag mode with the reranker and embedder
+        # stopped (the whole failed load runs inside _gen_lock).
+        if attempt != 2:
+            await asyncio.sleep(15)
     raise ImageGenError(f"image model did not load ({last_err})")
 # ── GPU mode switching (rag ⇄ image on the 4070) ──────────────────────
 # rag mode (default)  = reranker-llama + embedder-llama loaded on the 4070

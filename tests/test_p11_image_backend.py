@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import openai
 import pytest
 
 import bot_core.image_backend as B
@@ -192,3 +194,22 @@ class TestStuckStateClear:
 
 
 # ── §B the retry sleep is paid after the LAST attempt too ────────────────
+class TestLoadRetryTiming:
+    async def test_the_gap_between_attempts_is_paid(self, card):
+        card["server"].loaded = False
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+        pauses = [s for s in card["sleeps"] if s == 15.0]
+        assert len(pauses) == 1, "one wait between attempt 1 and attempt 2"
+
+    async def test_nothing_is_sleeped_after_the_final_failure(self, card):
+        """The window is held for the whole failed load: the last 15 s buys
+        nothing (the poll already ran twice) and delays the rag restore."""
+        card["server"].loaded = False
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+        assert card["sleeps"][-1] != 15.0, (
+            f"the failure path ends in a 15 s sleep: {card['sleeps'][-3:]}")
+
+
+# ── §C the helper's verdict is read as a substring of its prose ──────────
