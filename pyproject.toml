@@ -174,23 +174,24 @@ select = ["E9", "F"]
 python_version = "3.12"
 ignore_missing_imports = true
 strict = true
-# P3 #28: legacy modules are intentionally *relaxed* for now (they predate
-# type-checking and still carry real type debt). The new P3 modules below are
-# held to --strict. CI enforces this with:
-#   mypy --strict --follow-imports=skip <new modules>
-
-# P14 §E: the --strict list is 41 modules, not 3 (the three overrides this
-# block replaces are inside it). Measured with
-#   mypy --strict --follow-imports=skip bot_core kb commands utils config main.py
-# 41 of the 61 production modules were already strict-clean but only 3 were enforced,
-# which means 38 modules had a type checker pointed at them and nobody running it.
-# The rest are listed with their error counts in docs/internal/quality/mypy_debt.json
-# (re-measured by scripts/mypy_debt.py); tests/test_mypy_debt.py checks that every
-# production module appears in exactly one of the two lists.
-# P14 §E: `strict = true` above now covers the WHOLE production tree — `mypy bot_core
-# commands kb utils config main.py` is clean under it, and a bare `mypy <file>` is strict
-# too, so a partial invocation cannot sneak a laxer standard past the gate. Two
-# exceptions are said out loud rather than left to chance:
+# P14 §E: strict is GLOBAL. What this block used to say, and what was wrong with it:
+#   * "legacy modules are intentionally relaxed … CI enforces this with
+#     `mypy --strict --follow-imports=skip <new modules>`" — three per-module overrides,
+#     no CI in this repo, and an invocation that manufactures errors: the same targets
+#     with `--follow-imports=skip` report ~75, ~50 of them `untyped-decorator` in
+#     commands/registration.py alone, because skipping imports makes discord.py read as
+#     untyped (scripts/type_gate.py --explain keeps the measurement in the repo).
+#   * a debt ledger (a JSON of per-module error counts, a script to re-measure it, a test
+#     to keep it complete) that this file described and this repo never had — no such path
+#     exists in its history. tests/test_repo_hygiene.py forbids a pyproject comment naming a path that is not in the repo.
+# Branch point (49b648a): 68 errors under strict on `mypy bot_core commands kb utils
+# config main.py`. The "mypy: 0 errors" recorded in docs/internal/CODE_ANALYSIS_2026-09-27.md
+# item I1 is also true — that campaign was run in DEFAULT mode and says so itself ("Kept in
+# default mode (no strict promotion)"). 41 of 61 production modules were already
+# strict-clean and NONE were enforced. Today the strict command reports no issues in 66
+# source files, and a bare `mypy <file>` is strict too, so a partial invocation cannot slip
+# a laxer standard past the gate.
+# Two exceptions are said out loud rather than left to chance:
 #   * scripts/ (except gpu_switch_helper, which runs in Docker 24/7 and IS strict):
 #     offline rehearsal/eval/probe tools that run once by hand, many of them
 #     deliberately untyped scaffolding (P13 §H shelf).

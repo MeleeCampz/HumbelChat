@@ -406,3 +406,45 @@ class TestGgufHeaderCheckRefusesAFullDownload:
         f.write_bytes(b"GGUF" + b"\x00" * 28)
         # fetch() takes an INCLUSIVE byte range: 0..8 is 9 bytes.
         assert tool.fetch(str(f), 0, 8) == b"GGUF\x00\x00\x00\x00\x00"
+
+class TestAConfigCommentPointsAtSomethingReal:
+    """pyproject.toml is the file a reader trusts about how the repo is checked, and a
+    comment in it can name machinery the repo does not have. Until P14 §E10 this one did:
+
+        "the rest are listed with their error counts in
+         docs/internal/quality/mypy_debt.json (re-measured by scripts/mypy_debt.py);
+         tests/test_mypy_debt.py checks that every production module appears in exactly
+         one of the two lists"
+
+    None of those three paths has ever existed in this repo's history (`git log --all --`
+    on them is empty), next to a sentence about CI that this repo also never had. A claim
+    about enforcement that has no enforcement behind it is worse than no claim: it is why
+    `mypy: 0 errors` could be recorded while the tree answered 68."""
+
+    def test_every_repo_path_named_in_a_pyproject_comment_exists(self):
+        """Only claims ROOTED in a repo directory are checked — a comment that mentions
+        `setup.py` is talking about packaging in general, not pointing a reader at a file."""
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        missing: list[str] = []
+        for line in text.splitlines():
+            if not line.lstrip().startswith("#"):
+                continue
+            for token in re.findall(
+                    r"\b(?:scripts|tests|docs|bot_core|commands|kb|utils|config)/[\w./-]*[\w-]",
+                    line):
+                if any(part == "*" for part in token.split("/")):
+                    continue                       # an omit pattern, not a file claim
+                if not (ROOT / token).exists():
+                    missing.append(token)
+        assert not missing, (
+            f"pyproject.toml comments point at paths that are not in the repo: {missing}. "
+            f"Either write the machinery or say what actually checks this")
+
+    def test_the_gate_this_file_describes_is_the_gate_that_exists(self):
+        """The comment block names `mypy bot_core commands kb utils config main.py` as the
+        measurement. scripts/type_gate.py must run that command, not a variation of it."""
+        gate = (ROOT / "scripts" / "type_gate.py").read_text(encoding="utf-8")
+        for target in ("bot_core", "commands", "kb", "utils", "config", "main.py"):
+            assert f'"{target}"' in gate or target in gate.split("\n")[0], (
+                f"scripts/type_gate.py no longer targets {target}, while pyproject.toml "
+                f"describes that invocation as the gate")

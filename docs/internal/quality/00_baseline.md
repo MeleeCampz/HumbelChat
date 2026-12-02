@@ -37,6 +37,11 @@ coverage json -o cov.json && <aggregate per package>
 ruff check .                                                  # project config: select = ["E9","F"]
 mypy bot_core commands kb utils config main.py               # project config (legacy modules relaxed)
 mypy --strict --follow-imports=skip bot_core/ai_runs.py commands/ai_stop_command.py utils/typing_loop.py
+# P14 §E replaced both lines: `strict = true` is global, the three per-module overrides are
+# gone, and the gate is `python3 scripts/type_gate.py`. The second invocation above is the one
+# that manufactures errors — the same targets with --follow-imports=skip report ~75, ~50 of
+# them `untyped-decorator` in commands/registration.py, because skipping imports makes
+# discord.py read as untyped (scripts/type_gate.py --explain keeps the measurement).
 ```
 
 There is **no CI runner in this repo** — `.github/workflows` does not exist. The "CI enforces
