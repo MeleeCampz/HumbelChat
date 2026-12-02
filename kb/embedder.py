@@ -162,8 +162,13 @@ async def close_client() -> None:
     if _shared_client is not None:
         try:
             await _shared_client.aclose()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — shutdown cleanup must not raise
+            # P14 §B5: this swallow made main.py's
+            # `log.warning("Embeddings client shutdown failed: %s", e)` unreachable —
+            # the callee ate the only error that line could have reported. The client
+            # is still reset (a wedged pool is not worth crashing a shutdown for), but
+            # it is said out loud.
+            logger.warning("Closing the shared embeddings client failed: %s", exc, exc_info=True)
     _shared_client = None
 
 
