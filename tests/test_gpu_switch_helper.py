@@ -174,18 +174,20 @@ class TestDaemonTransport:
 
     def test_resolve_daemon_defaults_to_mounted_socket(self, monkeypatch):
         monkeypatch.delenv("DOCKER_HOST", raising=False)
-        assert h._resolve_daemon() == ("unix", "/var/run/docker.sock")
+        d = h._resolve_daemon()
+        assert d.kind == "unix" and d.path == "/var/run/docker.sock"
 
     def test_resolve_daemon_ignores_windows_npipe(self, monkeypatch):
         monkeypatch.setenv("DOCKER_HOST", "npipe:////./pipe/docker_engine")
-        assert h._resolve_daemon() == ("unix", "/var/run/docker.sock")
+        d = h._resolve_daemon()
+        assert d.kind == "unix" and d.path == "/var/run/docker.sock"
 
     def test_resolve_daemon_honours_unix_and_http(self, monkeypatch):
         monkeypatch.setenv("DOCKER_HOST", "unix:///run/custom.sock")
-        assert h._resolve_daemon() == ("unix", "/run/custom.sock")
+        assert h._resolve_daemon() == h._Daemon("unix", path="/run/custom.sock")
         monkeypatch.setenv("DOCKER_HOST", "http://dhost:2375")
-        kind, target = h._resolve_daemon()
-        assert kind == "tcp" and (target.hostname, target.port) == ("dhost", 2375)
+        d = h._resolve_daemon()
+        assert d.kind == "tcp" and (d.host, d.port, d.scheme) == ("dhost", 2375, "http")
 
     def test_docker_req_over_a_real_unix_socket(self, monkeypatch, tmp_path):
         """End-to-end transport proof: real AF_UNIX listener + the helper's
@@ -207,7 +209,7 @@ class TestDaemonTransport:
                              b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
         t = threading.Thread(target=serve, daemon=True)
         t.start()
-        monkeypatch.setattr(h, "DAEMON", ("unix", path))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("unix", path=path))
         assert h._docker_req("/_ping") == {"APIVersion": "1.45"}
         srv.close()
 
@@ -239,7 +241,7 @@ class TestDaemonTransport:
                                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
         threading.Thread(target=serve, daemon=True).start()
-        monkeypatch.setattr(h, "DAEMON", ("unix", path))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("unix", path=path))
         monkeypatch.setattr(h, "_daemon_reachable", _REAL_DAEMON_REACHABLE)
         assert h._docker_req("/_ping") == {"raw": "OK"}
         assert h._daemon_reachable() is True
@@ -554,13 +556,12 @@ class TestGpuIdsParsing:
 
 
 class TestDaemonTransportTcp:
-    """DAEMON is ("unix", path) in production (the mounted socket) but the helper
+    """DAEMON is _Daemon(kind="unix", path=…) in production (the mounted socket) but the helper
     also supports ("tcp", host:port) for a remote daemon — an arm nothing ran."""
 
     def test_a_tcp_daemon_is_read_over_a_real_socket(self, monkeypatch):
         import http.server
         import threading
-        from urllib.parse import urlsplit
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
@@ -577,7 +578,8 @@ class TestDaemonTransportTcp:
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit(f"http://127.0.0.1:{port}")))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon(
+            "tcp", host="127.0.0.1", port=port, scheme="http"))
         monkeypatch.setattr(h, "_docker_req", _REAL_DOCKER_REQ)
         try:
             assert h._docker_running(h.RERANKER) is True
@@ -588,7 +590,6 @@ class TestDaemonTransportTcp:
     def test_a_tcp_daemon_error_status_is_an_api_error_not_a_silence(self, monkeypatch):
         import http.server
         import threading
-        from urllib.parse import urlsplit
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
@@ -604,7 +605,8 @@ class TestDaemonTransportTcp:
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit(f"http://127.0.0.1:{port}")))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon(
+            "tcp", host="127.0.0.1", port=port, scheme="http"))
         monkeypatch.setattr(h, "_docker_req", _REAL_DOCKER_REQ)
         try:
             with pytest.raises(h.DockerAPIError) as exc:
@@ -617,7 +619,6 @@ class TestDaemonTransportTcp:
         # arm turns into "container not found" (covered in TestDaemonTransport).
 
     def test_default_ports_per_scheme(self, monkeypatch):
-        from urllib.parse import urlsplit
         seen: list[tuple[str, int]] = []
 
         class Conn:
@@ -632,12 +633,12 @@ class TestDaemonTransportTcp:
 
         import http.client
         monkeypatch.setattr(http.client, "HTTPConnection", Conn)
-        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit("http://dockerhost")))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("tcp", host="dockerhost", scheme="http"))
         with pytest.raises(OSError):
             _REAL_DOCKER_REQ("/_ping")
         assert seen == [("dockerhost", 2375)], seen
         seen.clear()
-        monkeypatch.setattr(h, "DAEMON", ("tcp", urlsplit("https://dockerhost")))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("tcp", host="dockerhost", scheme="https"))
         with pytest.raises(OSError):
             _REAL_DOCKER_REQ("/_ping")
         assert seen == [("dockerhost", 443)], seen
@@ -645,7 +646,7 @@ class TestDaemonTransportTcp:
 
 class TestDaemonUnreachableIsLoud:
     def test_a_missing_socket_reports_false_and_says_the_path(self, monkeypatch, caplog, tmp_path):
-        monkeypatch.setattr(h, "DAEMON", ("unix", str(tmp_path / "absent.sock")))
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("unix", path=str(tmp_path / "absent.sock")))
         monkeypatch.setattr(h, "_daemon_reachable", _REAL_DAEMON_REACHABLE)
         with caplog.at_level(logging.ERROR, logger="gpu-switch"):
             assert h._daemon_reachable() is False
@@ -1057,3 +1058,110 @@ class TestComposeContract:
                                      self.ENV_EXAMPLE, re.M))
         assert documented.get("RERANKER_CONTAINER") == defaults["RERANKER"], documented
         assert documented.get("EMBEDDER_CONTAINER") == defaults["EMBEDDER"], documented
+
+class TestAnUnreadableAnswerStaysUnreadable:
+    """P14 §E (typing pass): every reader here used to hand back whatever JSON decoded,
+    including a bare scalar. A JSON `null` from the daemon reached
+    `containers = _docker_req(...) or []` and read as ZERO CONTAINERS RUNNING — the §B6
+    shape (a mode derived from a read that never happened) arriving from a different
+    direction. Same for a scalar from Studio, which callers index as a mapping."""
+
+    @staticmethod
+    def _body(body: bytes):
+        class _Resp:
+            status = 200
+
+            def read(self) -> bytes:
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _Resp()
+
+    def test_a_scalar_studio_answer_is_named_not_indexed(self, monkeypatch):
+        import urllib.request as _ur
+        monkeypatch.setattr(_ur, "urlopen", lambda req, timeout=None: self._body(b"null"))
+        with pytest.raises(RuntimeError, match="expected a JSON object or array"):
+            h._req("http://studio/api/inference/images/status")
+
+    def test_a_scalar_daemon_answer_is_an_api_error_not_an_empty_container_list(self, monkeypatch):
+        class _Conn:
+            def request(self, *a) -> None: pass
+
+            def getresponse(self):
+                class _R:
+                    status = 200
+                    def read(self) -> bytes: return b"null"
+                return _R()
+
+            def close(self) -> None: pass
+
+        monkeypatch.setattr(h, "_UnixHTTPConnection", lambda *a: _Conn())
+        with pytest.raises(h.DockerAPIError, match="not a JSON object or array"):
+            h._docker_req("/containers/humbel-embedder/json")
+
+    def test_a_list_answer_is_still_the_normal_containers_reply(self, monkeypatch):
+        """The Docker API answers /containers/json with an ARRAY — that is not a failure
+        and must not become one."""
+        class _Conn:
+            def request(self, *a) -> None: pass
+
+            def getresponse(self):
+                class _R:
+                    status = 200
+                    def read(self) -> bytes:
+                        return b'[{"State": {"Running": true}}]'
+                return _R()
+
+            def close(self) -> None: pass
+
+        monkeypatch.setattr(h, "_UnixHTTPConnection", lambda *a: _Conn())
+        assert h._docker_req("/containers/json") == [{"State": {"Running": True}}]
+
+    def test_docker_running_reports_false_for_a_non_object_inspect(self, monkeypatch):
+        monkeypatch.setattr(h, "_docker_req", lambda *a, **k: [])
+        # the autouse fixture stubs _docker_running itself; this test is about the real one
+        assert _REAL_DOCKER_RUNNING("humbel-reranker") is False
+
+    def test_docker_running_reports_false_when_the_state_block_is_not_an_object(self, monkeypatch):
+        monkeypatch.setattr(h, "_docker_req", lambda *a, **k: {"State": "running"})
+        assert _REAL_DOCKER_RUNNING("humbel-reranker") is False
+
+    def test_a_real_state_block_still_reads_running(self, monkeypatch):
+        monkeypatch.setattr(h, "_docker_req",
+                            lambda *a, **k: {"State": {"Running": True}})
+        assert _REAL_DOCKER_RUNNING("humbel-reranker") is True
+
+
+class TestTheDaemonClaimIsReadable:
+    """The unreachable-daemon log line used to print `DAEMON[1]` — a socket path or a
+    ParseResult depending on the branch, which reads as noise in an operator's log."""
+
+    def test_unix_transport_describes_the_socket(self):
+        d = h._Daemon("unix", path="/var/run/docker.sock")
+        assert d.describe() == "/var/run/docker.sock"
+
+    def test_tcp_transport_describes_host_and_scheme(self):
+        d = h._Daemon("tcp", host="127.0.0.1", port=2375, scheme="http")
+        assert d.describe() == "http://127.0.0.1"
+
+    def test_the_unreachable_log_says_which_transport_failed(self, monkeypatch, caplog, tmp_path):
+        path = str(tmp_path / "absent.sock")
+        monkeypatch.setattr(h, "DAEMON", h._Daemon("unix", path=path))
+        monkeypatch.setattr(h, "_daemon_reachable", _REAL_DAEMON_REACHABLE)
+        with caplog.at_level(logging.ERROR, logger="gpu-switch"):
+            h._daemon_reachable()
+        assert any("docker daemon unreachable via" in m and path in m
+                   for m in caplog.messages), caplog.messages
+
+    def test_the_http_access_log_is_a_log_line_not_stderr(self, caplog):
+        """BaseHTTPRequestHandler writes to stderr by default; this helper is a container,
+        and its request log belongs in the service log."""
+        handler = h.Handler.__new__(h.Handler)
+        with caplog.at_level(logging.DEBUG, logger="gpu-switch"):
+            handler.log_message("GET %s", "/mode")
+        assert any("http GET /mode" in r.getMessage() for r in caplog.records), caplog.text

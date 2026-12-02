@@ -70,6 +70,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from typing import Any, NamedTuple
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -172,7 +173,20 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def _resolve_daemon() -> tuple:
+class _Daemon(NamedTuple):
+    """The resolved Docker transport: exactly one shape is filled, by `kind`."""
+
+    kind: str                 # "unix" | "tcp"
+    path: str = ""            # unix socket path
+    host: str = ""            # tcp host
+    port: int = 0             # tcp port (0 = derive from scheme at connect time)
+    scheme: str = ""
+
+    def describe(self) -> str:
+        return self.path if self.kind == "unix" else f"{self.scheme}://{self.host}"
+
+
+def _resolve_daemon() -> _Daemon:
     """Docker daemon endpoint as (kind, target). The compose service mounts
     /var/run/docker.sock, so the DEFAULT is that unix socket. An inherited
     DOCKER_HOST is honoured only when usable in here: unix://... -> that
@@ -180,14 +194,16 @@ def _resolve_daemon() -> tuple:
     from inside the container — warn and keep the mounted socket."""
     raw = (os.getenv("DOCKER_HOST") or "").strip().rstrip("/")
     if raw.startswith("unix://"):
-        return ("unix", raw[len("unix://"):])
+        return _Daemon("unix", path=raw[len("unix://"):])
     if raw.startswith("http://") or raw.startswith("https://"):
-        return ("tcp", urllib.parse.urlparse(raw))
+        parsed = urllib.parse.urlparse(raw)
+        return _Daemon("tcp", host=parsed.hostname or "", port=parsed.port or 0,
+                       scheme=parsed.scheme)
     if raw:
         log.warning("DOCKER_HOST %r not usable from inside the helper "
                     "(no npipe/raw-tcp support) — using the mounted socket %s",
                     raw, DOCKER_SOCK_PATH)
-    return ("unix", DOCKER_SOCK_PATH)
+    return _Daemon("unix", path=DOCKER_SOCK_PATH)
 
 
 DAEMON = _resolve_daemon()
@@ -200,14 +216,14 @@ class DockerAPIError(RuntimeError):
         self.body = body
 
 
-def _docker_req(path: str, method: str = "GET", timeout: float = 30.0) -> dict:
+def _docker_req(path: str, method: str = "GET",
+                 timeout: float = 30.0) -> list[Any] | dict[str, Any]:
     """One Docker daemon API call over the resolved transport."""
-    kind, target = DAEMON
-    if kind == "unix":
-        conn: http.client.HTTPConnection = _UnixHTTPConnection(target, timeout)
+    if DAEMON.kind == "unix":
+        conn: http.client.HTTPConnection = _UnixHTTPConnection(DAEMON.path, timeout)
     else:
-        port = target.port or (443 if target.scheme == "https" else 2375)
-        conn = http.client.HTTPConnection(target.hostname, port, timeout=timeout)
+        port = DAEMON.port or (443 if DAEMON.scheme == "https" else 2375)
+        conn = http.client.HTTPConnection(DAEMON.host, port, timeout=timeout)
     try:
         conn.request(method, path)
         resp = conn.getresponse()
@@ -215,7 +231,7 @@ def _docker_req(path: str, method: str = "GET", timeout: float = 30.0) -> dict:
         if resp.status >= 400:
             raise DockerAPIError(resp.status, raw.decode(errors="replace")[:200])
         try:
-            return json.loads(raw or b"{}")
+            parsed = json.loads(raw or b"{}")
         except json.JSONDecodeError:
             # Docker's /_ping answers text/plain "OK", NOT JSON. A JSON-only
             # reader turned a perfectly healthy daemon into "unreachable" and
@@ -223,6 +239,14 @@ def _docker_req(path: str, method: str = "GET", timeout: float = 30.0) -> dict:
             # container lookups — which really are JSON — read fine).
             # A 2xx/3xx body is a success regardless of its content type.
             return {"raw": raw.decode(errors="replace")[:200]}
+        if isinstance(parsed, (list, dict)):
+            return parsed
+        # A 2xx body that is valid JSON but a bare scalar (null, a number, a string)
+        # used to flow straight to callers that read the result as a sequence —
+        # `containers = _docker_req(...) or []` turned a JSON `null` into "zero
+        # containers running", which is the §B6 shape (a mode derived from a read
+        # that never happened) (P14 §E).
+        raise DockerAPIError(resp.status, f"daemon answered {type(parsed).__name__}, not a JSON object or array")
     finally:
         conn.close()
 
@@ -236,7 +260,7 @@ def _daemon_reachable() -> bool:
         _docker_req("/_ping", timeout=10)
         return True
     except Exception as e:  # noqa: BLE001
-        log.error("docker daemon unreachable via %s: %s", DAEMON[1], e)
+        log.error("docker daemon unreachable via %s: %s", DAEMON.describe(), e)
         return False
 
 _lock = threading.Lock()          # switches are serialized (one at a time)
@@ -244,9 +268,9 @@ _lock = threading.Lock()          # switches are serialized (one at a time)
 
 # ── tiny HTTP helpers ─────────────────────────────────────────────────────
 
-def _req(url: str, method: str = "GET", body: dict | None = None,
-         headers: dict | None = None, timeout: float = 30.0,
-         require_json: bool = False):
+def _req(url: str, method: str = "GET", body: dict[str, Any] | None = None,
+         headers: dict[str, str] | None = None, timeout: float = 30.0,
+         require_json: bool = False) -> Any:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
@@ -272,6 +296,12 @@ def _req(url: str, method: str = "GET", body: dict | None = None,
     if require_json and not isinstance(parsed, dict):
         raise RuntimeError(
             f"{url} -> HTTP {status} answered {type(parsed).__name__}, expected a JSON object")
+    if not isinstance(parsed, (dict, list)):
+        # Same class as the paragraph above, for the JSON-optional reader: a scalar
+        # body is not "no information", it is an unreadable answer, and callers index
+        # what they get (P14 §E).
+        raise RuntimeError(
+            f"{url} -> HTTP {status} answered {type(parsed).__name__}, expected a JSON object or array")
     return parsed
 
 
@@ -304,7 +334,12 @@ def _docker(name: str, action: str) -> None:
 def _docker_running(name: str) -> bool:
     try:
         info = _docker_req(f"/containers/{name}/json", timeout=15)
-        return bool(info.get("State", {}).get("Running"))
+        if not isinstance(info, dict):
+            # /containers/{id}/json answers an object; anything else is an unreadable
+            # answer, and "not running" is the same verdict the except below gives (P14 §E).
+            return False
+        state = info.get("State") or {}
+        return bool(state.get("Running")) if isinstance(state, dict) else False
     except Exception:  # noqa: BLE001 — unreachable counts as "not running";
         # switch() pre-checks _daemon_reachable(), so a lying mode can't act.
         return False
@@ -324,17 +359,17 @@ def _healthy(name: str, port: int = 8080) -> bool:
 
 # ── Studio (image model) ──────────────────────────────────────────────────
 
-def _studio_headers() -> dict:
+def _studio_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {STUDIO_API_KEY}"} if STUDIO_API_KEY else {}
 
 
-def _studio(path: str, method: str = "GET", body: dict | None = None,
-            timeout: float = 60.0) -> dict:
+def _studio(path: str, method: str = "GET", body: dict[str, Any] | None = None,
+            timeout: float = 60.0) -> Any:
     return _req(f"{STUDIO_URL}{path}", method, body, _studio_headers(), timeout,
                 require_json=True)
 
 
-def _image_status(strict: bool = False) -> dict:
+def _image_status(strict: bool = False) -> dict[str, Any]:
     """Studio images/status — RESILIENT: {} when the backend is unreachable
     (callers decide; a down Studio must not crash GET /mode).
 
@@ -342,7 +377,13 @@ def _image_status(strict: bool = False) -> dict:
     error so the waiter can count it and fail fast instead of reading silence
     as "not loaded" for the whole load deadline."""
     try:
-        return _studio("/api/inference/images/status")
+        reply = _studio("/api/inference/images/status")
+        if not isinstance(reply, dict):
+            # Callers index this (`.get("loaded")`); a list or scalar is an unreadable
+            # answer, not a status (P14 §E).
+            raise RuntimeError(
+                f"images/status answered {type(reply).__name__}, expected a JSON object")
+        return reply
     except Exception as e:  # noqa: BLE001
         log.warning("images/status failed: %s", e)
         if strict:
@@ -470,7 +511,7 @@ def switch(mode: str) -> str:
     return "reranker+embedder healthy on GPU 0"
 
 
-def state() -> dict:
+def state() -> dict[str, Any]:
     docker_ok = _daemon_reachable()      # read FIRST: it decides whether the
     # mode below is a measurement or a guess (see the mode_known note).
     rer_running, emb_running = _rag_running()
@@ -502,7 +543,7 @@ def state() -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, obj: dict) -> None:
+    def _send(self, code: int, obj: dict[str, Any]) -> None:
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -510,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):  # noqa: N802 — http.server API
+    def do_GET(self) -> None:  # noqa: N802 — http.server API
         if self.path != "/mode":
             return self._send(404, {"error": "unknown path"})
         try:
@@ -519,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._send(500, {"error": str(e)[:200]})
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self) -> None:  # noqa: N802
         if self.path != "/mode":
             return self._send(404, {"error": "unknown path"})
         # P13 §B1/§B2. The old parser read `.get("mode")` off whatever JSON came
@@ -552,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "mode": _current_mode(),
                              "error": str(e)[:300]})
 
-    def log_message(self, fmt, *args):  # quiet the default access log
+    def log_message(self, fmt: str, *args: Any) -> None:  # quiet the default access log
         log.debug("http " + fmt, *args)
 
 
