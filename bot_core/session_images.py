@@ -32,6 +32,7 @@ import logging
 import pathlib
 import re
 import unicodedata
+from collections.abc import Coroutine
 from typing import Any
 
 import discord
@@ -54,7 +55,6 @@ from bot_core.sessions import (
 )
 from config.characters import get_character
 from config.settings import (
-    DEFAULT_MODEL,
     SESSION_IMAGES,
     SESSION_IMAGES_PROMPT,
     SESSION_IMAGE_MAX_MOMENTS,
@@ -146,8 +146,12 @@ async def _select_moments(
     selection could be made (no model, backend error, unparseable output).
     """
     char = get_character(get_active_char_key(guild_id, channel_id))
+    # `or ""` and not `or DEFAULT_MODEL`: config.settings.DEFAULT_MODEL is
+    # `str | None`, and _validate_model promises a str round-trip. An empty model name
+    # already means "no model to select with" — the `if not model:` below returns None,
+    # which is this function's documented answer for that case (P14 §E).
     model = await _validate_model(
-        _make_client(), (char.model if (char and char.model) else "").strip() or DEFAULT_MODEL
+        _make_client(), (char.model if (char and char.model) else "").strip()
     )
     if not model:
         log.warning("no model available for highlight selection — skipping")
@@ -306,16 +310,16 @@ async def _paint_batch(
         except Exception as e:  # noqa: BLE001
             log.warning("highlight progress message failed: %s", e)
 
-    def _on_phase(phase_name: str):
+    def _on_phase(phase_name: str) -> Coroutine[Any, Any, None] | None:
         if progress is None:
-            return
+            return None
         if phase_name == "loading":
             text = "📖 Loading the image model…"
         elif phase_name.startswith("painting"):
             frac = phase_name.split(maxsplit=1)[1] if " " in phase_name else ""
             text = f"🖌️ Painting {frac}…"
         else:
-            return
+            return None
 
         async def _edit() -> None:
             try:
@@ -429,6 +433,12 @@ async def generate_session_highlights(
     disk (loud log), so a delivery hiccup never wastes the paint time.
     """
     if not will_generate(session, channel_id):
+        return
+    # will_generate() refuses a falsy channel_id, so the int() below has something to
+    # prove. Said in code rather than left to mypy to infer from another function's
+    # body: if that gate ever stops refusing None, this is a TypeError inside a
+    # background task that is documented NEVER to raise (P14 §E).
+    if channel_id is None:
         return
 
     name = session.get("name") or "(untitled)"

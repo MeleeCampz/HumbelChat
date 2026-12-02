@@ -154,6 +154,24 @@ class TestGates:
         await si.generate_session_highlights(_session(tmp_path), None)
         assert calls == []
 
+    async def test_the_guard_holds_even_if_the_gate_opens(self, monkeypatch, tmp_path):
+        """P14 §E: `will_generate()` refuses a falsy channel_id today, so the
+        `channel_id is None` return inside the entry point is unreachable by construction.
+        It stays because the very next line is `int(channel_id)` inside a task whose
+        docstring promises it NEVER raises, and the only proof of that promise is another
+        function's body. Force the gate open and show the entry point still refuses to
+        turn None into an int.
+        """
+        calls = _patch_pipeline(monkeypatch)
+        monkeypatch.setattr(si, "will_generate", lambda sess, chan: True)
+
+        async def _never(*a, **k):
+            raise AssertionError("resolve_channel reached without a channel id")
+
+        monkeypatch.setattr(si, "resolve_channel", _never)
+        await si.generate_session_highlights(_session(tmp_path), None)   # must not raise
+        assert calls == []
+
     async def test_empty_session_does_nothing(self, monkeypatch, tmp_path):
         s = _session(tmp_path)
         s["notes"] = []
