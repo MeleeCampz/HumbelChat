@@ -67,6 +67,31 @@ _STUDIO_BASE = IMAGE_INFER_URL.removesuffix("/v1").removesuffix("/")
 _STUDIO_HEADERS = {"Authorization": f"Bearer {IMAGE_INFER_API_KEY}"}
 
 
+def _json_reply(resp: httpx.Response, what: str) -> dict:
+    """Parse a management-API body, or say why it could not be parsed.
+
+    A 200 whose body is not JSON is a real operational state on this host: a
+    proxy in front of Studio (or a Studio container that is up but broken)
+    answers a management endpoint with an HTML error page. `resp.json()` raised
+    json.JSONDecodeError, which is NOT an ImageGenError, so it escaped every
+    handler built to catch a backend failure: on the single-image path the
+    command's `except (ImageGenError, OpenAIError, TimeoutError)` missed it and
+    the user got the generic "That command failed"; on the batch path it escaped
+    generate_images' per-image handler, aborted the remaining moments and lost
+    every image already painted in the window.
+    """
+    try:
+        out = resp.json()
+    except ValueError as exc:
+        raise ImageGenError(
+            f"{what} answered HTTP {resp.status_code} with a body that is not "
+            f"JSON: {resp.text[:120]!r}") from exc
+    if not isinstance(out, dict):
+        raise ImageGenError(f"{what} answered HTTP {resp.status_code} with a "
+                            f"non-object JSON body: {str(out)[:120]}")
+    return out
+
+
 async def _studio(client: httpx.AsyncClient, method: str, path: str, **kwargs) -> dict:
     try:
         resp = await client.request(method, f"{_STUDIO_BASE}{path}", headers=_STUDIO_HEADERS, **kwargs)
@@ -78,7 +103,7 @@ async def _studio(client: httpx.AsyncClient, method: str, path: str, **kwargs) -
         raise ImageGenError(f"image backend unreachable at {_STUDIO_BASE}: {e}")
     if resp.status_code >= 400:
         raise ImageGenError(f"Studio {path} -> HTTP {resp.status_code}: {resp.text[:200]}")
-    return resp.json()
+    return _json_reply(resp, f"Studio {path}")
 
 
 async def _image_status(client: httpx.AsyncClient) -> dict:
@@ -283,7 +308,7 @@ async def _helper(client: httpx.AsyncClient, method: str, path: str,
     if resp.status_code >= 400:
         raise ImageGenError(f"gpu-switch {path} -> HTTP {resp.status_code}: "
                                  f"{resp.text[:200]}")
-    return resp.json()
+    return _json_reply(resp, f"gpu-switch {path}")
 
 
 def _notify_retrievers_gpu_mode(mode: str) -> None:

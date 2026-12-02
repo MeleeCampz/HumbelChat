@@ -251,3 +251,26 @@ class TestSwitchVerdictContract:
 
 
 # ── §D a proxy answering 200 with HTML escapes as a raw JSON error ───────
+class TestNonJsonResponses:
+    async def test_studio_behind_a_proxy_is_the_user_safe_error(self, card):
+        card["server"].raw_body = "<html><body>502 Bad Gateway</body></html>"
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            with pytest.raises(B.ImageGenError) as got:
+                await B._image_status(client)
+        msg = str(got.value)
+        assert "status" in msg and "502 Bad Gateway" in msg, msg
+
+    async def test_the_load_poll_survives_it_as_an_image_error(self, card):
+        card["server"].raw_body = "<html><body>502 Bad Gateway</body></html>"
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+
+    async def test_the_gpu_switch_helper_answering_html_is_the_same(self, card, modes):
+        card["server"].raw_body = "<html><body>502 Bad Gateway</body></html>"
+        with pytest.raises(B.ImageGenError) as got:
+            await B._switch_gpu_mode("rag")
+        assert "gpu-switch" in str(got.value)
+        assert modes == []
+
+
+# ── §E one bad moment must not abort the batch (the documented promise) ──
