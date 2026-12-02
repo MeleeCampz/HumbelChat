@@ -54,6 +54,11 @@ class FakeServer:
         self.mode_status = 200
         self.raw_body: str | None = None      # set => every reply is this non-JSON body
         self.helper_down = False
+        # scenario knobs added when the coverage ratchet named the guards below
+        self.status_calls = 0                 # how many status reads so far
+        self.ready_after = 0                  # >0: status turns loaded at this count
+        self.unload_fails = False             # the stuck-state unload answers 500
+        self.mode_get_fails = False           # the helper does not answer GET /mode
 
     def paths(self, needle: str) -> list[str]:
         return [p for m, p in self.requests if needle in p]
@@ -70,14 +75,21 @@ class FakeServer:
         if self.helper_down:
             raise httpx.ConnectError("connection refused")
         if path == "status":
-            return Resp(200, {"loaded": self.loaded, "resident_mib": 12456})
+            self.status_calls += 1
+            ready = self.loaded or (self.ready_after > 0
+                                    and self.status_calls >= self.ready_after)
+            return Resp(200, {"loaded": ready, "resident_mib": 12456})
         if path == "load":
             if self.load_status >= 400:
                 return Resp(self.load_status, {"error": self.load_error}, self.load_error)
             return Resp(200, {"ok": True})
         if path == "unload":
+            if self.unload_fails:
+                return Resp(500, {"error": "unload failed"}, "unload failed")
             return Resp(200, {"ok": True})
         if path == "mode" and method == "GET":
+            if self.mode_get_fails:
+                raise httpx.ConnectError("gpu-switch helper is not answering")
             return Resp(200, {"mode": self.mode, "docker_ok": True})
         if path == "mode":
             return Resp(self.mode_status, self.mode_reply)
@@ -109,6 +121,31 @@ class FakeTime:
 
     def monotonic(self) -> float:
         return self._clock[0]
+
+
+class FakeImageClient:
+    """The openai image client, answering with a chosen error per call.
+
+    `b64` is the payload a successful call returns; set it to "" to model a
+    backend that ran the job and produced nothing.
+    """
+
+    def __init__(self, errors: list[Exception | None]) -> None:
+        self.errors = errors
+        self.calls = 0
+        self.b64 = "Zm9v"                      # "foo"
+        outer = self
+
+        class _Images:
+            async def generate(self, **kw: Any):
+                err = (outer.errors[outer.calls]
+                       if outer.calls < len(outer.errors) else None)
+                outer.calls += 1
+                if err is not None:
+                    raise err
+                return SimpleNamespace(data=[SimpleNamespace(b64_json=outer.b64)])
+
+        self.images = _Images()
 
 
 @pytest.fixture()
@@ -277,25 +314,7 @@ class TestNonJsonResponses:
 
 # ── §E one bad moment must not abort the batch (the documented promise) ──
 class TestTransportFailureIsPerImage:
-    class Client:
-        """An image client whose generate() fails in a chosen way, per call."""
-
-        def __init__(self, errors: list[Exception | None]) -> None:
-            self.errors = errors
-            self.calls = 0
-            outer = self
-
-            class _Images:
-                async def generate(self, **kw: Any):
-                    err = (outer.errors[outer.calls]
-                           if outer.calls < len(outer.errors) else None)
-                    outer.calls += 1
-                    if err is not None:
-                        raise err
-                    return SimpleNamespace(
-                        data=[SimpleNamespace(b64_json="Zm9v")])  # "foo"
-
-            self.images = _Images()
+    Client = FakeImageClient  # the module-level double
 
     async def test_a_connection_failure_kills_one_image_not_the_batch(self, card,
                                                                        monkeypatch):
@@ -354,3 +373,137 @@ class TestNoSilentHalfSwitch:
             [r.getMessage() for r in logs]
 
 
+
+
+# ─── P12 §I coverage: the guards this package fixed and then never drove ─────
+# The coverage ratchet (scripts/coverage_floors.py) named these: every one of them
+# is a `except Exception` that logs and continues, or an early return, and a floor
+# recorded on a module whose error paths are unvisited is a floor that says nothing
+# about them. No new production behaviour here — each test drives a path that was
+# already written and already documented in this file's own docstrings.
+class TestTheLoggedAndContinuedPaths:
+    async def test_a_non_object_json_body_is_still_the_user_safe_error(self, card):
+        """`_json_reply`'s second guard: a management endpoint answering 200 with
+        valid JSON that is not an object (a bare string, a list)."""
+        card["server"].raw_body = '["loaded", "soon"]'
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            with pytest.raises(B.ImageGenError) as got:
+                await B._image_status(client)
+        assert "non-object JSON body" in str(got.value), str(got.value)
+
+    async def test_a_load_failure_that_is_not_409_is_not_swallowed(self, card):
+        """409 means "already loading, poll for it". A 502 from the load endpoint
+        is a different fact, and polling past it burns the whole painting window."""
+        card["server"].load_status = 502
+        card["server"].load_error = "upstream studio refused"
+        with pytest.raises(B.ImageGenError, match="upstream studio refused"):
+            await B._ensure_image_loaded()
+        assert card["server"].count("load") == 1, (
+            "a non-409 load failure must not fall through to the second attempt")
+
+    async def test_a_model_that_becomes_ready_during_the_poll_returns(self, card, logs):
+        """The 409 path's promise: the model WILL become ready; the poll is what
+        notices, and noticing must end the load rather than fall into the unload."""
+        card["server"].ready_after = 2          # first poll says no, second says yes
+        await B._ensure_image_loaded()           # must return, not raise
+        rec = [r for r in logs if "image model loaded" in r.getMessage()]
+        assert rec, [r.getMessage() for r in logs]
+        assert "12456" in rec[0].getMessage(), \
+            "the resident size is the number the operator reads off this line"
+        assert card["server"].count("unload") == 0, \
+            "a successful poll must not trigger the stuck-state clear"
+
+    async def test_a_failed_stuck_state_clear_says_so_and_still_retries(self, card, logs):
+        """The clear is best-effort BY DESIGN: its failure is a log line, not a
+        reason to abandon the retry (and not silence, which is what this reads as
+        when nothing is asserted)."""
+        card["server"].loaded = False
+        card["server"].unload_fails = True
+        with pytest.raises(B.ImageGenError):
+            await B._ensure_image_loaded()
+        rec = [r for r in logs if "stuck-state unload failed" in r.getMessage()]
+        assert rec and rec[0].levelno >= logging.WARNING, [r.getMessage() for r in logs]
+        assert card["server"].requests.count(("POST", "unload")) == 2, \
+            "both attempts tried to clear"
+        assert card["server"].requests.count(("POST", "load")) == 2, \
+            f"the retry still ran: {card['server'].requests}"
+
+    async def test_a_still_resident_model_needs_no_second_load_before_a_retry(self, card):
+        """`_reensure_before_retry` is a status read first: a 500 that came from
+        something else must not reload a 12.5 GiB model that is sitting right there."""
+        card["server"].loaded = True
+        await B._reensure_before_retry()
+        assert card["server"].requests.count(("POST", "load")) == 0, \
+            f"a resident model was reloaded: {card['server'].requests}"
+
+    async def test_a_re_ensure_that_fails_does_not_replace_the_real_error(self, card, logs):
+        """Documented promise: 'Never raises — a failure here must not mask the
+        original error'. The original error is raised by _generate_one's retry
+        loop, which is where a caller can act on it."""
+        card["server"].loaded = False
+        card["server"].load_status = 503
+        await B._reensure_before_retry()          # must NOT raise
+        rec = [r for r in logs if "re-ensure before retry failed" in r.getMessage()]
+        assert rec, [r.getMessage() for r in logs]
+
+    async def test_a_backend_that_produced_no_bytes_is_an_error_not_an_empty_image(
+            self, card):
+        """b64_json is empty: Studio ran the job and returned nothing. Delivering
+        b"" would post a corrupt attachment and report success."""
+        client = FakeImageClient([])
+        client.b64 = ""
+        with pytest.raises(B.ImageGenError, match="no image data"):
+            await B._generate_one(client, "a moment", 1024)
+
+    async def test_retrieval_is_told_even_when_the_notification_itself_breaks(
+            self, card, monkeypatch, logs):
+        """`_notify_retrievers_gpu_mode` is best-effort: kb.retrievers failing to
+        import, or refusing the mode, must not abort a GPU switch that already
+        stopped the sidecars — but it must be visible at debug level."""
+        def boom(mode: str) -> None:
+            raise RuntimeError("retrievers are mid-import")
+
+        monkeypatch.setattr(R, "set_gpu_mode", boom)
+        B._notify_retrievers_gpu_mode("image")    # must not raise
+        rec = [r for r in logs if "could not notify retrievers" in r.getMessage()]
+        assert rec, [r.getMessage() for r in logs]
+
+    async def test_a_deferred_restore_that_raises_is_logged_as_a_possible_outage(
+            self, card, monkeypatch, logs):
+        """`_spawn_restore_after_hold` is fire-and-forget, so the only thing that
+        can tell an operator the 4070 never came back is this log line."""
+        async def broken_restore() -> None:
+            raise RuntimeError("gpu-switch helper refused")
+
+        monkeypatch.setattr(B, "ensure_image_still_needed_or_restore", broken_restore)
+        monkeypatch.setattr(B, "IMAGE_MODE_HOLD_S", 0.0)
+        B._spawn_restore_after_hold()
+        tasks = list(B._background_tasks)
+        assert tasks, "the deferred restore task is not tracked"
+        await asyncio.gather(*tasks)              # must complete, not raise
+        rec = [r for r in logs if "deferred rag restore failed" in r.getMessage()]
+        assert rec and rec[0].levelno >= logging.ERROR, [r.getMessage() for r in logs]
+        assert "gpu_switch.sh rag" in rec[0].getMessage(), \
+            "the message must carry the remedy, not just the failure"
+
+    async def test_without_a_switcher_a_rag_restore_is_a_no_op(self, card, monkeypatch):
+        """Manual mode (scripts/gpu_switch.sh on the host): the card is not ours to
+        switch, so 'restore rag mode' has nothing to do and must not raise. Only
+        asking for IMAGE mode is an error in that configuration."""
+        monkeypatch.setattr(B, "GPU_SWITCH_URL", "")
+        await B._switch_gpu_mode("rag")           # silent
+        assert card["server"].requests == [], "nothing should have been asked"
+        with pytest.raises(B.ImageGenError, match="scripts/gpu_switch.sh image"):
+            await B._switch_gpu_mode("image")
+
+
+class TestHelperStateUnknown:
+    async def test_an_unanswered_mode_query_still_asks_for_the_switch(self, card):
+        """`ensure_image_mode`'s comment: 'helper state unknown — ask for the
+        switch anyway'. Treating an unreachable GET /mode as 'already in image
+        mode' would paint on a card still holding the reranker."""
+        card["server"].mode_get_fails = True
+        card["server"].loaded = True              # model resident: no load to pay
+        await B.ensure_image_mode()
+        assert ("POST", "mode") in card["server"].requests, \
+            f"no switch was asked for: {card['server'].requests}"

@@ -6,6 +6,8 @@ __pycache__/
 # Test coverage artifacts (local only — CI uploads coverage.xml, not .coverage)
 .coverage
 .coverage.*
+# the JSON report scripts/coverage_floors.py reads (local measurement artifact)
+coverage.json
 coverage.xml
 htmlcov/
 *.so
@@ -116,3 +118,6 @@ whisper-api.env
 # Remote-pi relay broker deployment (local infra for the agent mesh, not repo content)
 remote-pi-relay/
 scripts/rag_answer_eval_last.json
+
+# pytest tmp_path bases if a test ever writes one into the repo
+pytest-of-*/
