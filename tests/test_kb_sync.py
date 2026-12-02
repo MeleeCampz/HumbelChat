@@ -13,38 +13,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tests._shared import Interaction
+from tests.kb_mocks import FakeEmbedder, embedder_class
 
 
 # ──────────────────────────── Fake embedder ────────────────────────────
-
-class FakeEmbedder:
-    """Drop-in for kb.embedder.Embedder — deterministic, no network."""
-
-    def __init__(self, model_name: str = "fake", *, batch_size: int = 8,
-                 backend: str = "auto", fallback_local: bool = False) -> None:
-        self.model_name = model_name
-        self.batch_size = batch_size
-        self.backend = backend
-        self.fallback_local = fallback_local
-        self.calls: list[list[str]] = []
-
-    async def encode(self, texts: list[str]) -> list[list[float]]:
-        self.calls.append(list(texts))
-        return [[0.1, 0.2, 0.3] for _ in texts]
-
 
 def make_store(kb_path: pathlib.Path, embedder: FakeEmbedder | Exception) -> "object":
     """Build a KBIndexStore with the embedding layer stubbed out."""
     from kb.index import KBIndexStore
 
-    if isinstance(embedder, Exception):
-        class ExplodingEmbedder:
-            def __init__(self, *a, **k): pass
-            async def encode(self, texts): raise embedder
-
-        cls = ExplodingEmbedder
-    else:
-        cls = FakeEmbedder
+    cls = (embedder_class(fail=True, error=embedder)
+           if isinstance(embedder, Exception) else FakeEmbedder)
 
     with patch("kb.index.Embedder", cls):
         return KBIndexStore(kb_path, model_name="fake")
@@ -147,13 +126,13 @@ class TestSyncChanges:
         embedder = FakeEmbedder()
         store = make_store(kb, embedder)
         await store.load()
-        calls_before = len(embedder.calls)
+        calls_before = len(embedder.encodes)
 
         idx, report = await store.sync_changes()
 
         assert report["changed_count"] == 0
         assert report["ok"] is True
-        assert len(embedder.calls) == calls_before  # zero embedding calls
+        assert len(embedder.encodes) == calls_before  # zero embedding calls
         assert idx.count() == 1
 
     @pytest.mark.asyncio

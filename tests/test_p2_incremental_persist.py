@@ -18,22 +18,13 @@ import sqlite3
 
 import pytest
 
-
-class FakeEmbedder:
-    """Deterministic drop-in (no network); encode returns a fixed 4-dim vector."""
-
-    def __init__(self, *a, **k):
-        self.calls = 0
-
-    async def encode(self, texts):
-        self.calls += 1
-        return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
+from tests.kb_mocks import FakeEmbedder
 
 
 def _make_store(kb: pathlib.Path):
     from kb.index import KBIndexStore
     store = KBIndexStore(kb)
-    store._embedder = FakeEmbedder()
+    store._embedder = FakeEmbedder(vector=[0.1, 0.2, 0.3, 0.4])
     return store
 
 

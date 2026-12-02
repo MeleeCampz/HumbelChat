@@ -42,26 +42,14 @@ from kb.vector_db import KBVectorIndex
 # ─────────────────────────── hermetic fixtures ───────────────────────────
 
 
-class _FakeEmbedder:
-    """Deterministic offline embedder: every query encodes to a fixed vector."""
-
-    def __init__(self, vec: list[float]) -> None:
-        self._vec = list(vec)
-        self.calls = 0
-
-    async def encode(self, texts: list[str]) -> list[list[float]]:
-        self.calls += 1
-        return [list(self._vec) for _ in texts]
+from tests.kb_mocks import DownEmbedder, FakeEmbedder
 
 
-class _DeadEmbedder:
+def _dead_embedder():
     """The backend dies mid-request — what a stopped RAG sidecar looks like."""
+    from kb.embedder import EmbeddingError
 
-    async def encode(self, texts: list[str]) -> list[list[float]]:
-        from kb.embedder import EmbeddingError
-
-        raise EmbeddingError("embed sidecar stopped mid-request (test)")
-
+    return DownEmbedder(error=EmbeddingError("embed sidecar stopped mid-request (test)"))
 
 def _index(
     rows: list[tuple[str, str, str, list[float]]],
@@ -72,7 +60,7 @@ def _index(
     entries = [(f"{path} [{sec}]", content, path) for path, sec, content, _ in rows]
     embeddings = [list(row[3]) for row in rows]
     idx = KBVectorIndex.from_entries(entries, embeddings)
-    idx._embedder = _DeadEmbedder() if dead else _FakeEmbedder(query_vec or [1.0, 0.0])
+    idx._embedder = _dead_embedder() if dead else FakeEmbedder(vector=query_vec or [1.0, 0.0])
     return idx
 
 

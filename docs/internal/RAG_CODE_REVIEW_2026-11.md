@@ -696,7 +696,7 @@ idx = KBVectorIndex.from_entries([(r[1], r[2], r[0]) for r in rows],
 
 All on `feat/contextual-reembed`, unattended per the user's "fix what you can, leave the
 decisions" instruction. Suite: **1 424 passed** (was 1 400; +24 new regression tests in
-`tests/test_rag_review_fixes_2026_11.py`, green in both random and fixed order).
+`tests/test_rag_review_fixes_2026_11.py` (renamed `tests/test_rag_review_regressions.py` in the P12 test-infra pass), green in both random and fixed order).
 
 - **R1** — `KBVectorIndex.iter_retrieval_chunks()` (new; yields `retrieval_name()` =
   `source_file [breadcrumbs]`, the namespace `search_kb` shows the model) + `kb/tools.py`
@@ -823,7 +823,7 @@ Rules:
 The script migrates from the DB rows it already loads (no embedder needed); the store
 migrates from its live docs. Both log the moved/dropped/orphan counts.
 
-**Tests.** New `TestSidecarRekeyR5` in `tests/test_rag_review_fixes_2026_11.py`: a
+**Tests.** New `TestSidecarRekeyR5` in `tests/test_rag_review_regressions.py` (named `test_rag_review_fixes_2026_11.py` when this was written): a
 two-book fixture whose shared `## Item index` section produces a byte-identical chunk
 in both files (the live collision shape), then asserts the full migration contract —
 shared line dropped everywhere, unique line carried with its stamp, orphan dropped,

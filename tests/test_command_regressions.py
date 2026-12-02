@@ -11,7 +11,13 @@ Each test pins down a specific bug that was found, reproduced, and fixed:
 5. /summarize <url> must actually fetch (httpx was never imported).
 6. /ocr and /translate must surface backend errors instead of dying silently.
 7. rearm_pending_reminders must cancel the previous task (no double-fire).
+
+Renamed by P12 (was `test_scan_fixes.py`): "scan" says where the bug came
+from, not what it breaks. These are the command-layer regressions — history
+cleanliness, /upload_kb validation and its URL path, /list_kb_docs, /summarize
+on a URL, /ocr + /translate error surfacing, the reminder re-arm.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -118,10 +124,29 @@ class _FakeStream:
         return False
 
 
+# RFC 5737 TEST-NET-3: a documentation address that is never a real host. The
+# URL tests below need one because fetch_url resolves the host ITSELF before
+# connecting (`_checked_connect_ip` is the SSRF guard that stops a redirect
+# hopping to a link-local metadata address), so standing in for the client was
+# not enough to keep them off the network — they were doing live DNS lookups of
+# example.com and their outcome leaned on a public resolver. The conftest
+# tripwire (P12 §C4) now refuses that.
+TEST_NET_IP = "203.0.113.7"
+
+
+def _stub_resolver():
+    """Patch the one url_fetch call that touches DNS."""
+    return patch("utils.url_fetch._checked_connect_ip", return_value=TEST_NET_IP)
+
+
 def _streaming_client_factory(url, body: bytes, chunks: int = 1):
     """Build a stand-in for ``httpx.AsyncClient`` whose ``stream()`` yields
     *body* in *chunks* slices — this drives the REAL ``url_fetch.fetch_url``
-    streaming path (scheme guard + size cap) without touching the network."""
+    streaming path (scheme guard + size cap) without touching the network.
+
+    Pair it with `_stub_resolver()`: the streaming path is not the only part of
+    fetch_url that would otherwise reach out — see the note above.
+    """
     import httpx as _httpx
 
     resp = MagicMock()
@@ -161,6 +186,7 @@ class TestUploadKBUrl:
         factory = _streaming_client_factory("https://example.com/doc.txt", b"tiny remote file")
 
         with patch("utils.url_fetch.httpx.AsyncClient", factory), \
+             _stub_resolver(), \
              patch("kb.storage.KB_PATH", temp_kb_dir):
             await handle_upload_kb(ix, attachment=None, url="https://example.com/doc.txt")
 
@@ -179,6 +205,7 @@ class TestUploadKBUrl:
         factory = _streaming_client_factory("https://example.com/big.bin", b"x" * 5000, chunks=50)
 
         with patch("utils.url_fetch.httpx.AsyncClient", factory), \
+             _stub_resolver(), \
              patch("commands.kb_commands.UPLOAD_MAX_DOWNLOAD_BYTES", 1000), \
              patch("kb.storage.KB_PATH", temp_kb_dir):
             await handle_upload_kb(ix, attachment=None, url="https://example.com/big.bin")
@@ -246,6 +273,7 @@ class TestSummarizeUrl:
             return_value=FakeStream([chunk("SUMMARY_TEXT", "stop")]))
 
         with patch("utils.url_fetch.httpx.AsyncClient", factory), \
+             _stub_resolver(), \
              patch("commands.utility_commands._make_client", return_value=ai_client), \
              patch("commands.utility_commands._resolve_utility_model",
                    return_value=("test-model", None, None)):

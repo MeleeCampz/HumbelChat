@@ -83,6 +83,24 @@ _POLICY_FILE = Path(__file__).resolve().parent.parent / "prompts" \
 _CHAR_RULES_FILE = Path(KB_PATH) / "humblewood" / "HumbleWood" \
     / "Image Generation Policy.md"
 
+
+def char_rules_path() -> Path:
+    """Where the vault's *Image Generation Policy* note is read from, right now.
+
+    Public because the test suite and the offline rehearsal have to ask "is this
+    measurement against the real vault possible?" instead of reaching into a
+    private constant. Reads the module attribute, so a test that points the note
+    somewhere else is seen here too.
+
+    Open finding (reported in docs/internal/quality/P12_tests.md §J, not fixed
+    here): the PATH is this campaign's. The party sheet's path comes from the
+    Campaign Prompt Profile; this one is hardcoded, which is the one piece of
+    campaign data still living in this module. Moving it to a `policy_note:`
+    profile field is a data-contract change inside a behaviour-frozen pipeline,
+    so it needs the table owner's call rather than a silent one.
+    """
+    return _CHAR_RULES_FILE
+
 # Safety net ONLY — the vault note is the source of truth for character rules
 # (per-character facts live on the sheets themselves; only cross-cutting rules
 # belong in the note, and its googly-eyes rule is mirrored here).

@@ -25,17 +25,15 @@ os.environ["BOT_NO_LOG_FILES"] = "1"
 # keeps os.environ clean: tests that re-import config.settings
 # (importlib.reload in test_p5_streaming / test_path_resolution) must never
 # observe a relative KB_PATH.
-os.environ.setdefault(
-    "KB_PATH", str(pathlib.Path(__file__).resolve().parent.parent / "data" / "knowledge")
-)
+os.environ["KB_PATH"] = str(pathlib.Path(__file__).resolve().parent.parent / "data" / "knowledge")
 #
 # Same hazard for the reranker: the host .env sets RERANK_MODE=http +
 # RERANK_API_BASE (TEI on GPU 1). If main.py's load_dotenv() runs before a
 # config.settings re-import, tests would silently switch to HTTP mode and make
 # real network calls. Pin both so tests always observe the in-process local
 # default unless they monkeypatch them explicitly.
-os.environ.setdefault("RERANK_MODE", "local")
-os.environ.setdefault("RERANK_API_BASE", "")
+os.environ["RERANK_MODE"] = "local"
+os.environ["RERANK_API_BASE"] = ""
 #
 # AI turn logger: config.settings reads AI_TURN_LOG_DIR at import time
 # (default: logs/ai_turns relative to CWD). Without this pin, any test that
@@ -43,18 +41,16 @@ os.environ.setdefault("RERANK_API_BASE", "")
 # log directory — 69 fixture "hello" turns leaked in on 2026-10-24 exactly
 # this way. Point it at a throwaway dir for the whole session; tests that
 # assert logging behaviour (test_turn_logger.py) stub their own tmp_path.
-os.environ.setdefault(
-    "AI_TURN_LOG_DIR", tempfile.mkdtemp(prefix="ai_turns_test_")
-)
+os.environ["AI_TURN_LOG_DIR"] = tempfile.mkdtemp(prefix="ai_turns_test_")
 # The 2026-10-15 reranker swap added two more .env vars with the same hazard:
 # a reload bakes RERANK_API_FORMAT=jina / RERANK_INSTRUCT into config.settings
 # and later TEI-format tests then see jina payloads (KeyError 'texts').
-os.environ.setdefault("RERANK_API_FORMAT", "tei")
-os.environ.setdefault("RERANK_INSTRUCT", "")
+os.environ["RERANK_API_FORMAT"] = "tei"
+os.environ["RERANK_INSTRUCT"] = ""
 # Same hazard for the Qwen3-Embedding query-side instruct: .env sets it for the
 # host deployment, but tests must observe the empty (off) default unless a test
 # sets it explicitly (test_query_instruct::test_query_plain_by_default et al.).
-os.environ.setdefault("EMBED_QUERY_INSTRUCT", "")
+os.environ["EMBED_QUERY_INSTRUCT"] = ""
 #
 # Same hazard for the agent-mode gate: .env sets RAG_AGENT_MODE=always for the
 # host deployment. The autouse fixture's `import main` runs load_dotenv(), and
@@ -63,7 +59,7 @@ os.environ.setdefault("EMBED_QUERY_INSTRUCT", "")
 # (test_reasoning_effort, test_turn_logger, ...) silently took the agent loop and
 # failed. Pin the off default; per-test overrides go through monkeypatch on the
 # module attribute (test_agent_trigger), which this does not disturb.
-os.environ.setdefault("RAG_AGENT_MODE", "off")
+os.environ["RAG_AGENT_MODE"] = "off"
 # Same hazard for the per-task reasoning-effort knobs: .env sets
 # AI_REASONING_EFFORT=low / SUMMARY_REASONING_EFFORT=low for the host
 # deployment, but the call-site tests assert the UNSET defaults (thinking-off
@@ -71,7 +67,38 @@ os.environ.setdefault("RAG_AGENT_MODE", "off")
 # reload after main's load_dotenv() can't bake the host values in.
 for _var in ("AI_REASONING_EFFORT", "SUMMARY_REASONING_EFFORT",
              "RECAP_REASONING_EFFORT", "MERGE_LOG_REASONING_EFFORT"):
-    os.environ.setdefault(_var, "")
+    os.environ[_var] = ""
+#
+# The inference endpoints themselves (P12 §C1). These were not pinned at all, so
+# whichever host a test happened to point them at became the endpoint every
+# LATER test saw: measured, tests/test_kb_vector_index.py's "failsoft" test spent
+# 10.8 s of wall clock in four real HTTP attempts to a live-looking host because
+# an earlier file had repointed EMBED_URL, and 0.03 s when its own file ran
+# alone. Pin them to a port nothing listens on, so a test that reaches an
+# endpoint at all fails fast and loudly instead of paying a real round trip.
+os.environ["INFER_URL"] = "http://127.0.0.1:1/v1"
+os.environ["EMBED_URL"] = "http://127.0.0.1:1/v1"
+os.environ["IMAGE_INFER_URL"] = ""
+#
+# The sidecar retry ladder costs 1.5 + 3.0 s per endpoint for a policy the
+# failsoft/degradation tests are not measuring (P12 §C3). 0 here; the production
+# default is pinned by name in tests/test_p12_test_infrastructure.py.
+os.environ["RAG_SIDECAR_RETRY_BACKOFF_S"] = "0"
+#
+# Campaign-vault fixtures (tests/vault.py) re-exported here so any test file can
+# ask for them by name: `vault`, `vault_profile`, `vault_sheet`,
+# `vault_policy_note`. They SKIP, naming the file they wanted, when data/ is not
+# present — see that module's docstring for why an unguarded vault test is worse
+# than a skipped one. Imported AFTER every env pin above because importing the
+# vault fixtures imports bot_core.images, and config.settings bakes KB_PATH at
+# import time.
+from tests.vault import (  # noqa: E402,F401
+    vault,
+    vault_policy_note,
+    vault_profile,
+    vault_sheet,
+)
+
 #
 # NOTE: .env is intentionally NOT loaded here (a full load_dotenv() would
 # leak KB_PATH/CHUNK_SIZE/etc. into every test and break the assumptions of
@@ -249,37 +276,107 @@ def _disable_backend_health_probe(monkeypatch):
         pass
 
 
+# The one address family a test may reach without saying so: loopback. A test
+# that runs a local server binds one; a test that expects a backend to be DOWN
+# gets an instant refusal. Anything else has to be opted into.
+_LOOPBACK = ("localhost", "127.", "::1", "[::1]")
+
+
+@pytest.fixture(autouse=True)
+def _no_outside_network(request, monkeypatch):
+    """Nothing in this suite may ask for a resource outside the machine.
+
+    Found while measuring where the suite's wall-clock seconds go. Three things
+    came out of it, all caught by the same probe:
+
+    * `tests/test_command_regressions.py` fetched `http://example.com/…` for real — three
+      tests whose assertions are about OUR redirect/size limits, decided by
+      whatever a public web server answers.
+    * `tests/test_kb_vector_index.py::…::test_query_with_embeddings_failsoft`
+      spent 12.6 s in four real HTTP attempts to the configured embedding
+      endpoint: it asserted `results == [] and q_emb == []`, which the failsoft
+      branch returns whether the call hit a stub or a live backend, so the test
+      cannot tell "the stub failed as installed" from "the network was reachable".
+    * an image test whose GPU-switch calls were supposedly stubbed still opened a
+      client and resolved a host.
+
+    The guard sits on httpx's real transports, not on `socket`, so
+    `httpx.MockTransport`, `httpx.ASGITransport` and in-process ASGI apps keep
+    working untouched — they never resolve or connect. A test that genuinely
+    means to talk to a live service marks itself `allow_network`.
+    """
+    if request.node.get_closest_marker("allow_network"):
+        return
+    import httpx
+
+    def _checked(url) -> None:
+        host = (getattr(url, "host", "") or "").strip().lower()
+        if any(host == h or host.startswith(h) for h in _LOOPBACK):
+            return
+        raise AssertionError(
+            f"network tripwire: {request.node.nodeid} asked {getattr(url, 'url', url)!r} "
+            f"(host {host!r}). This suite is hermetic by promise — stub the transport, "
+            "point it at loopback, or mark the test @pytest.mark.allow_network."
+        )
+
+    real_async = httpx.AsyncHTTPTransport.handle_async_request
+    real_sync = httpx.HTTPTransport.handle_request
+
+    async def _guard_async(self, request):
+        _checked(request.url)
+        return await real_async(self, request)
+
+    def _guard_sync(self, request):
+        _checked(request.url)
+        return real_sync(self, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _guard_async)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _guard_sync)
+
+    # …and on name resolution itself. utils/url_fetch resolves the host it is
+    # about to connect to (SSRF pinning — `_checked_connect_ip`, so a redirect
+    # cannot hop to a link-local metadata address), which means a test that
+    # stubs the httpx client still performs a REAL DNS lookup: measured, three
+    # tests in tests/test_command_regressions.py resolved `example.com` while their
+    # download was fully stubbed. Their assertions were being decided by a
+    # public resolver.
+    import socket
+
+    real_lookup = socket.getaddrinfo
+
+    def _guard_lookup(host, *args, **kwargs):
+        h = (host.decode("idna", "ignore") if isinstance(host, bytes) else str(host or "")
+             ).strip().lower()
+        if any(h == x or h.startswith(x) for x in _LOOPBACK):
+            return real_lookup(host, *args, **kwargs)
+        raise AssertionError(
+            f"network tripwire: {request.node.nodeid} resolved {host!r}. "
+            "Stub the resolver (utils.url_fetch._checked_connect_ip) or mark the "
+            "test @pytest.mark.allow_network."
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", _guard_lookup)
+
+
 
 def _build_ix(**attrs) -> MagicMock:
-    """Return a mock Interaction where followup.send / response.send_message are real async."""
-    sent = []
+    """The shared interaction double (tests/doubles.py).
 
-    async def on_send(content="", ephemeral=False, **_kw):
-        # **_kw: callers may pass extras (e.g. file= for /session_file);
-        # only the content string is collected in ix._sent.
-        sent.append(str(content))
+    Kept under this name because ~15 test files ask for it. It used to be a
+    hand-rolled MagicMock here, and `ix.response.is_done()` returned a MagicMock
+    — truthy — so every test built on it was measuring the "token already used"
+    branch by accident. The double now comes from one place with Discord's
+    limits inside it; `responded` / `deferred` / `expired` / `channel_send_error`
+    / `channel` are taken out of **attrs for that purpose and everything else is
+    set as an attribute, as before.
+    """
+    from tests._shared import mock_interaction
 
-    ix = MagicMock()
-    # followup.send is used for the final reply
-    ix.followup.send.side_effect   = on_send
-    # response.send_message is used for error paths in /remind etc.
-    ix.response.send_message.side_effect = on_send
-    # response.defer is used for defer-before-followup
-    ix.response.defer = AsyncMock()
-    # interaction.channel: handlers that must post OUTSIDE the 15-minute
-    # interaction-token window (/end_session's recap) send here instead of via
-    # followup.send, so its content lands in _sent like every other reply.
-    # A test that needs a different channel (or None) still overrides this.
-    chan = MagicMock()
-    chan.id = 869602082552954973
-    chan.name = "session-log"
-    chan.send = AsyncMock(side_effect=on_send)
-    ix.channel = chan
-
-    ix._sent = sent
-    for k, v in attrs.items():
-        setattr(ix, k, v)
-    return ix
+    opts = {}
+    for key in ("responded", "deferred", "expired", "channel_send_error", "channel"):
+        if key in attrs:
+            opts[key] = attrs.pop(key)
+    return mock_interaction(**opts, **attrs)
 
 
 @pytest.fixture

@@ -14,7 +14,6 @@ Covers:
 """
 from __future__ import annotations
 
-import hashlib
 import pathlib
 import pickle
 import sqlite3
@@ -23,47 +22,10 @@ import pytest
 
 from kb.index import KBIndexStore, _content_hash, _iter_kb_files
 from kb.vector_db import KBVectorIndex
+from tests.kb_mocks import FakeEmbedder, install_fake_embedder, text_vector
 
 
 # ──────────────────────────── Fake embedder ──────────────────────────────
-
-def _fake_vector(text: str) -> list[float]:
-    """Deterministic 8-dim unit-ish vector derived from the text."""
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
-    vec = [b / 255.0 for b in digest[:8]]
-    return [round(v, 6) for v in vec]
-
-
-class FakeEmbedder:
-    """Drop-in replacement for kb.embedder.Embedder that counts API calls."""
-
-    def __init__(self, fail: bool = False):
-        self.call_count = 0
-        self.encoded_texts: list[str] = []
-        self.fail = fail
-        self.batch_calls: list[tuple[int, int]] = []
-
-    async def encode(self, texts: list[str], on_batch=None) -> list[list[float]]:
-        self.call_count += 1
-        self.encoded_texts.extend(texts)
-        if self.fail:
-            raise RuntimeError("embedding backend down (simulated)")
-        out = [_fake_vector(t) for t in texts]
-        if on_batch is not None:  # #70 progress hook — mirror the real embedder
-            import inspect as _inspect
-            result = on_batch(len(texts), len(texts))
-            if _inspect.isawaitable(result):
-                await result
-        return out
-
-
-def install_fake_embedder(store: KBIndexStore, fail: bool = False) -> FakeEmbedder:
-    """Patch the embedder on the store AND on every KBVectorIndex instance."""
-    fake = FakeEmbedder(fail=fail)
-    store._embedder = fake
-    KBVectorIndex._embedder = fake
-    return fake
-
 
 def make_store(tmp_path, kb_dir) -> KBIndexStore:
     return KBIndexStore(
@@ -72,9 +34,10 @@ def make_store(tmp_path, kb_dir) -> KBIndexStore:
     )
 
 
-def with_fake(index: KBVectorIndex, store: KBIndexStore | None = None) -> FakeEmbedder:
+def with_fake(index: KBVectorIndex, store: KBIndexStore | None = None,
+              **kwargs) -> FakeEmbedder:
     """Install a fresh fake embedder on the index (and store, if given)."""
-    fake = FakeEmbedder()
+    fake = FakeEmbedder(**kwargs)
     index._embedder = fake
     if store is not None:
         store._embedder = fake
@@ -434,7 +397,7 @@ class TestQueryWithEmbeddings:
         results, q_emb = await idx.query_with_embeddings("time system", top_n=3)
 
         assert fake.call_count == 1, "exactly one embedding call per query"
-        assert q_emb == _fake_vector("time system")
+        assert q_emb == text_vector("time system")
         assert results, "expected at least one hit"
         top_name, top_content, top_score = results[0]
         assert "time_system" in top_name
@@ -578,10 +541,8 @@ class TestBatchProgressThreading:
         store = make_store(tmp_path, multi_chunk_kb)
         fake = install_fake_embedder(store)
 
-        def on_batch(done, total):
-            fake.batch_calls.append((done, total))
-
-        idx = await store.load(force_rebuild=True, on_batch=on_batch)
+        # The double records what the hook received (tests/kb_mocks.py).
+        idx = await store.load(force_rebuild=True, on_batch=lambda done, total: None)
 
         assert not idx.is_empty()
         assert fake.batch_calls, "progress hook must reach the embedder"

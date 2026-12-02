@@ -80,16 +80,22 @@ class TestEndSessionReentrancy:
         recaps, two merges, two GPU highlight batches, two channel posts.
         """
         from commands.session_commands import handle_end_session
+        from tests._shared import make_interaction
 
         S.start_session(name="DoubleEnd")
         S.add_note("the only note", author="Alice")
         recap_calls: list[str] = []
         second_attempt: list[list[str]] = []
 
+        # The second click is a SECOND interaction: Discord gives every
+        # /end_session its own token, and the shared double now enforces that
+        # (one interaction answers once), so the concurrent attempt gets its own.
+        second_ix = make_interaction()
+
         async def slow_recap(*_a, **_kw):
             # While the FIRST run is inside its AI call, fire the second one.
             second_attempt.append(list(ix._sent))
-            await handle_end_session(ix)
+            await handle_end_session(second_ix)
             recap_calls.append("recap")
             return "What happened: once."
 
@@ -101,7 +107,8 @@ class TestEndSessionReentrancy:
             await handle_end_session(ix)
 
         assert recap_calls == ["recap"], "the recap/merge must run exactly once"
-        assert any("already" in m for m in ix._sent), "the second attempt must be refused"
+        assert any("already" in m for m in second_ix._sent), \
+            "the second attempt must be refused"
         # …and it was refused while the first run had only its status line out —
         # no recap, no merge, no post from a doubled end.
         seen_by_second_attempt = second_attempt[0]
@@ -122,6 +129,9 @@ class TestEndSessionReentrancy:
                    new=AsyncMock(return_value=None)):
             await handle_end_session(ix)
         S._state["session"] = None
+        # A second /end_session is a second interaction; re-arm the double rather
+        # than let it answer the same token twice.
+        ix._fresh_response()
         S.start_session(name="Second")
         S.add_note("note 2", author="Bob")
         with patch("commands.session_commands._generate_recap",

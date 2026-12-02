@@ -18,23 +18,12 @@ import pytest
 from unittest.mock import patch
 
 import kb.index as I
-
-
-class FakeEmbedder:
-    """Deterministic drop-in for kb.embedder.Embedder (no network)."""
-
-    def __init__(self, *a, **k):
-        self.calls = 0
-
-    async def encode(self, texts):
-        self.calls += 1
-        # One fixed 4-dim vector per input (content-agnostic; we only need shape).
-        return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
+from tests.kb_mocks import FakeEmbedder
 
 
 def _make_store(kb: pathlib.Path):
     store = I.KBIndexStore(kb)
-    store._embedder = FakeEmbedder()  # no network; encode returns fixed vectors
+    store._embedder = FakeEmbedder(vector=[0.1, 0.2, 0.3, 0.4])
     return store
 
 

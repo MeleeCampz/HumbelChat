@@ -25,6 +25,7 @@ import pytest
 
 import kb.chunker as C
 import kb.index as I
+from tests.kb_mocks import FakeEmbedder
 import config.settings as S
 from kb.vector_db import KBVectorIndex
 from kb.retrievers import select_ranked_chunks
@@ -129,17 +130,9 @@ class TestChunkerStrip:
 class TestStorePurge:
     """Pre-change cache rows are purged on load WITHOUT re-embedding."""
 
-    class FakeEmbedder:
-        def __init__(self):
-            self.calls = 0
-
-        async def encode(self, texts):
-            self.calls += 1
-            return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
-
     def _make_store(self, kb: pathlib.Path):
         store = I.KBIndexStore(kb)
-        store._embedder = self.FakeEmbedder()
+        store._embedder = FakeEmbedder(vector=[0.1, 0.2, 0.3, 0.4])
         return store
 
     @pytest.mark.asyncio

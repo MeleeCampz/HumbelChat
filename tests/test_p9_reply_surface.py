@@ -38,97 +38,42 @@ _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests._shared import mock_interaction
+
 
 # --------------------------------------------------------------------------
 # A double that behaves like the API, not like a wish
 # --------------------------------------------------------------------------
 
 
-class FakeResponse:
-    def __init__(self, done: bool) -> None:
-        self._done = done
-        self.calls: list[dict] = []
+def make_ix(*, response_done: bool = False, kill_token: bool = False,
+            channel_send_error: Exception | None = None, **attrs):
+    """The shared double (tests/_shared.py), with the names this file asserts on.
 
-    def is_done(self) -> bool:
-        return self._done
+    `response_done` used to default to True, and on the old factory that only
+    meant "is_done() is truthy" — so EVERY test in this file was running the
+    already-answered branch by accident, including the ones whose command starts
+    with `await interaction.response.defer()`, which Discord would reject as
+    "already acknowledged". The default is now a fresh interaction; the tests
+    that genuinely model a used-up token say `response_done=True` out loud.
 
-    async def defer(self, **kw):
-        self._done = True
-
-    async def send_message(self, content, **kw):
-        if self._done:
-            raise discord.NotFound(MagicMock(status=404), "Interaction has already been acknowledged")
-        self.calls.append({"content": content, **kw})
-        self._done = True
-        return MagicMock()
-
-
-class FakeFollowup:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    async def send(self, content, **kw):
-        self.calls.append({"content": content, **kw})
-        return MagicMock()
-
-
-def make_ix(*, response_done: bool = True, channel_send_error: Exception | None = None, **attrs):
-    """An interaction double that REJECTS an over-limit body, like Discord does.
-
-    Every recorded body is checked against Discord's 2000-character ceiling: a
-    command that builds a bigger one fails here instead of in production.
+    The limit check is no longer local either: `tests._shared` refuses an
+    over-limit body for every test in the suite, and it builds the HTTPException
+    the way discord.py 2.7 does — this file's own check raised
+    `discord.HTTPException(msg)` with ONE argument, a TypeError, so it had never
+    fired in a green run.
     """
-    violations: list[tuple[str, int]] = []
-
-    def _check(where: str, content) -> None:
-        if isinstance(content, str) and len(content) > cd.MESSAGE_TEXT_CHARS:
-            violations.append((where, len(content)))
-            raise discord.HTTPException(
-                f"{where}: a {len(content)}-character body exceeds Discord's "
-                f"{cd.MESSAGE_TEXT_CHARS}-character limit"
-            )
-
-    ix = MagicMock(name="interaction")
-    ix.id = 1
-    ix.command = MagicMock()
-    ix.command.name = "probe"
-    ix.user = MagicMock(id=7, display_name="Tester")
-    ix.response = FakeResponse(response_done)
-    ix.followup = FakeFollowup()
-
-    chan = MagicMock(name="channel")
-    chan.id = 55
-    chan.name = "game-talk"
-
-    async def _chan_send(content, **kw):
-        _check("channel.send", content)
-        if channel_send_error is not None:
-            raise channel_send_error
-        return MagicMock()
-
-    chan.send = AsyncMock(side_effect=_chan_send)
-    ix.channel = chan
-    ix.channel_id = 55
-
-    # Wrap the interaction sends with the same limit check.
-    real_response_send = ix.response.send_message
-    real_followup_send = ix.followup.send
-
-    async def _resp_send(content, **kw):
-        _check("interaction.response.send_message", content)
-        return await real_response_send(content, **kw)
-
-    async def _followup_send(content, **kw):
-        _check("interaction.followup.send", content)
-        return await real_followup_send(content, **kw)
-
-    ix.response.send_message = _resp_send
-    ix.followup.send = _followup_send
-    ix.violations = violations
-    ix.response_calls = ix.response.calls
-    ix.followup_calls = ix.followup.calls
-    for k, v in attrs.items():
-        setattr(ix, k, v)
+    ix = mock_interaction(channel_send_error=channel_send_error, **attrs)
+    if response_done:
+        # "the token is used up": a direct response is refused and, when the test
+        # asked for the expired case, every interaction-path send 404s.
+        ix.response.deferred = True
+        if kill_token:
+            ix._kill_token()
+    # A stand-in bot so a command's FALLBACK path has something to deliver with.
+    # Registering it writes channel_delivery's module slot, which is why this
+    # file has _delivery_globals_untouched below; the shared double only carries
+    # the object on the interaction and never registers it.
     cd.register_bot(_logged_in_bot())
     return ix
 

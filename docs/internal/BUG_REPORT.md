@@ -147,7 +147,7 @@ Both report the just-created file as `sorted(dir.iterdir())[-1]`. Concurrent upl
 
 ## Fix status
 
-All HIGH and MEDIUM findings (H1, H2, M1–M5) plus all LOW items (L1–L9; L10 documented) are fixed on branch `fix/audit-findings`, each with regression tests in `tests/test_audit_regressions.py` (+ updated delivery-semantics tests in `tests/test_channel_delivery.py`). Full suite: green.
+All HIGH and MEDIUM findings (H1, H2, M1–M5) plus all LOW items (L1–L9; L10 documented) are fixed on branch `fix/audit-findings`, each with regression tests in `tests/test_audit_regressions.py` (renamed `tests/test_cross_cutting_regressions.py` in the P12 test-infra pass) (+ updated delivery-semantics tests in `tests/test_channel_delivery.py`). Full suite: green.
 
 ## Suggested priority order
 1. **H1** (session overwrite) and **H2** (persisted-load abort) — both silently destroy user data today.

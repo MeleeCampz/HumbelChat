@@ -643,8 +643,10 @@ class TestSessionNotesDocumentUpload:
         att_dir = pathlib.Path(session["dir"]) / ".attachments"
         assert any("ship the API key fix" in f.read_text(encoding="utf-8")
                    for f in att_dir.iterdir() if f.is_file())
-        # …and shows up in /session_info with its stored name
+        # …and shows up in /session_info with its stored name. A second command
+        # is a second interaction (tests/doubles.py): re-arm before it.
         from commands.session_commands import handle_session_info
+        ix._fresh_response()
         await handle_session_info(ix)
         stored = [f.name for f in att_dir.iterdir() if f.is_file() and f.name != "notes.md"]
         info = [m for m in ix._sent if "Session info" in m]

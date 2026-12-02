@@ -95,8 +95,10 @@ class TestUploadKBCommand:
     @pytest.mark.asyncio
     async def test_upload_kb_early_return(self, temp_kb_dir):
         """Test upload_kb early return path uses response.send_message."""
+        # No placeholder: sending one first answered the interaction the command
+        # still had to answer, and the old double let the command send anyway —
+        # so this test was asserting on a reply Discord would have refused.
         ix = Interaction()
-        await ix.response.send_message("placeholder", ephemeral=True)
         sent = ix._sent
 
         with patch("config.settings.KB_PATH", temp_kb_dir):
@@ -114,9 +116,10 @@ class TestListKBDocsCommand:
         """Test listing KB files when files exist."""
         from commands.kb_commands import handle_list_kb_docs
 
-        # Use the real response.send_message path (no defer)
+        # Use the real response.send_message path (no defer). No placeholder
+        # first: a pre-sent body is the one thing this interaction cannot do
+        # afterwards, and the old double allowed it.
         ix = Interaction()
-        await ix.response.send_message("placeholder", ephemeral=True)  # init _sent via response.send
         sent = ix._sent
 
         with patch("config.settings.KB_PATH", temp_kb_dir):
@@ -133,8 +136,7 @@ class TestListKBDocsCommand:
         secret = tmp_path / "secret.txt"
         secret.write_text("do not list me")
 
-        ix = Interaction()
-        await ix.response.send_message("placeholder")
+        ix = Interaction()   # no placeholder: the command must answer it itself
         sent = ix._sent
 
         with patch("config.settings.KB_PATH", temp_kb_dir):

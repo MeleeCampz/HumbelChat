@@ -703,10 +703,15 @@ def test_budget_scales_with_the_cast():
     assert ip.prompt_budget(8, hard_cap=1200) == 1200
 
 
-def test_six_real_anchors_fit_without_a_single_cut():
+def test_six_real_anchors_fit_without_a_single_cut(vault_sheet):
     """Measured: the party's six Visual Anchors + a scene line must fit the real
     budget, so a group image loses nothing (the old policy compressed anchors to
-    'identity-critical core' at six — that guess is now a measurement)."""
+    'identity-critical core' at six — that guess is now a measurement).
+
+    `vault_sheet` — this is the party's own text, not a fixture: without
+    data/knowledge the measurement has no subject, and an empty sheet would make
+    `len(anchors) == 6` meaningless rather than impossible.
+    """
     anchors = {a.name: a for a in ip.parse_party_sheet(
         prompt_profile.party_sheet_path().read_text(encoding="utf-8"))}
     assert len(anchors) == 6
@@ -895,14 +900,14 @@ def test_the_scene_word_cap_is_enforced():
     assert "word89" not in c.prompt and "word44" in c.prompt
 
 
-def test_the_plan_contract_file_is_loaded_with_the_roster_injected():
+def test_the_plan_contract_file_is_loaded_with_the_roster_injected(vault_sheet):
     system = images._load_plan_system()
     assert "<image_plan>" in system
     assert "exactly ONE field" in system
-    if not prompt_profile.party_sheet_path().exists():
-        pytest.skip("vault party sheet not present (data/ is gitignored)")
     # The roster is the REAL vault sheet, with its field labels visible so the
     # model can aim an override — but not the full text it no longer has to copy.
+    # (The old `if not party_sheet_path().exists(): skip` guard could not run: the
+    # call raises AttributeError when the vault is absent — see tests/vault.py.)
     for name in ("Colum Bidae", "Seta Onix", "Trixy Smoldersome", "Marvin"):
         assert name in system
     assert "outfit:" in system and "signature:" in system

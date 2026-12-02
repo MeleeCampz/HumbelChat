@@ -89,9 +89,20 @@ exclude = ["tests*", "temp*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    # Opt-in escape hatch for the hermeticity tripwire in tests/conftest.py
+    # (_no_outside_network). No test in this repo uses it; it exists so the
+    # tripwire is a guard with a documented door, not a wall someone has to fight.
+    "allow_network: this test deliberately reaches a live service",
+]
 
 [tool.coverage.run]
-source = ["bot_core", "commands", "kb", "utils", "config"]
+# `main` is listed so the per-package ratchet (scripts/coverage_floors.py) can
+# measure the entry point with the same run that measures the packages — P10 put
+# behaviour into commands/registration.py, bot_core/contextual_fill.py and
+# bot_core/app_command_errors.py, and a floor that skips main.py cannot see what
+# left it.
+source = ["bot_core", "commands", "kb", "utils", "config", "main"]
 omit = ["tests/*", "temp/*"]
 
 [tool.ruff]

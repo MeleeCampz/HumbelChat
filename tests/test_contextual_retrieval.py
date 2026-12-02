@@ -15,6 +15,7 @@ import pathlib
 import pytest
 
 import kb.index as I
+from tests.kb_mocks import FakeEmbedder
 from kb.vector_db import KBVectorIndex, _DocEntry
 
 
@@ -22,20 +23,9 @@ def _h(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-class FakeEmbedder:
-    """Captures the exact texts it is asked to embed (no network)."""
-
-    def __init__(self, *a, **k):
-        self.embedded: list[str] = []
-
-    async def encode(self, texts):
-        self.embedded.extend(texts)
-        return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
-
-
 def _make_store(kb: pathlib.Path):
     store = I.KBIndexStore(kb)
-    store._embedder = FakeEmbedder()
+    store._embedder = FakeEmbedder(vector=[0.1, 0.2, 0.3, 0.4])
     return store
 
 

@@ -538,7 +538,7 @@ class TestPromptShapeGuard:
         if style:
             assert style not in policy
 
-    def test_real_prompts_pass(self):
+    def test_real_prompts_pass(self, vault_profile):
         base = images._base_style()
         assert images.looks_like_image_prompt(base)
         assert images.looks_like_image_prompt(base + ". Colum stands on a log.")
@@ -549,7 +549,7 @@ class TestPromptShapeGuard:
             "Semi-realistic fantasy illustration with soft fur texture, a raccoon "
             "artificer at a workbench.")
 
-    def test_narration_and_empty_rejected(self):
+    def test_narration_and_empty_rejected(self, vault_profile):
         assert not images.looks_like_image_prompt(
             "I need to look up the Player Characters sheet to get all party members "
             "and their Visual Anchors.")
@@ -558,7 +558,8 @@ class TestPromptShapeGuard:
         assert not images.looks_like_image_prompt("")
         assert not images.looks_like_image_prompt("   ")
 
-    async def test_narration_gets_one_corrective_retry(self, monkeypatch):
+    async def test_narration_gets_one_corrective_retry(self, monkeypatch,
+                                                        vault_profile):
         # Fallback prose path, driven directly (see TestComposedRewrite for the
         # plan path that normally runs first).
         client = MagicMock()
@@ -576,7 +577,8 @@ class TestPromptShapeGuard:
         assert sent[-1]["content"].startswith("Your previous answer was not an image prompt")
         assert "die ganze Gruppe" in sent[-1]["content"]
 
-    async def test_narration_twice_raises_not_painted(self, monkeypatch):
+    async def test_narration_twice_raises_not_painted(self, monkeypatch,
+                                                       vault_profile):
         client = MagicMock()
         client.chat.completions.create = AsyncMock(
             return_value=self._resp("Let me search the knowledge base for that."))
@@ -818,6 +820,12 @@ class TestGenerateImage:
 
         monkeypatch.setattr(backend, "_switch_gpu_mode", fake_switch)
         monkeypatch.setattr(backend, "_ensure_image_loaded", fake_load)
+        # `ensure_image_mode` asks the helper which mode the card is in BEFORE
+        # deciding to switch, and that GET was the one call this test left live:
+        # it opened a client and resolved `gpu-switch` (caught by the conftest
+        # network tripwire — P12 §C4). "rag" is the branch this order asserts.
+        monkeypatch.setattr(backend, "_helper",
+                            AsyncMock(return_value={"mode": "rag"}))
 
         client = MagicMock()
         resp = MagicMock()
@@ -1093,7 +1101,7 @@ class TestPreparePrompt:
 class TestRewriteSystemPolicy:
     """Base-prompt policy strings (regression guards for user decisions)."""
 
-    def test_gogglies_only_column_bidae(self):
+    def test_gogglies_only_column_bidae(self, vault_policy_note):
         # 2026-10-27 correction: NOBODY has googly eyes except Colum Bidae (he).
         # 2026-11-17 vault rename: "Column Bidae" → "Colum Bidae".
         s = images._load_rewrite_system()
@@ -1389,12 +1397,11 @@ class TestRewritePromptShape:
                      "find_in_kb", "list_sessions"):
             assert name in tailored          # the tools themselves are shared
 
-    def test_the_vault_note_owners_instructions_are_not_sent_to_the_model(self):
+    def test_the_vault_note_owners_instructions_are_not_sent_to_the_model(
+            self, vault_policy_note):
         for loaded in (images._load_plan_system(), images._load_rewrite_system()):
             assert "Edit freely" not in loaded
             assert "This note is loaded into" not in loaded
-        if not images._CHAR_RULES_FILE.exists():
-            pytest.skip("vault policy note not present (data/ is gitignored)")
         # The rules themselves still arrive — only the human-facing header goes.
         assert "Googly eyes" in images._load_plan_system()
 
@@ -1423,7 +1430,7 @@ class TestRewritePromptShape:
                    for u in users)
 
     async def test_a_follow_up_in_the_same_channel_sees_the_previous_plan(
-            self, monkeypatch):
+            self, monkeypatch, vault_sheet):
         self._fresh_memory(monkeypatch)
         plans = {
             "seta aiming": self._plan(
@@ -1844,7 +1851,7 @@ def test_a_search_query_is_not_vault_evidence():
     assert "search_kb" not in ev
 
 
-def test_the_party_sheet_is_never_evidence_about_everybody_else():
+def test_the_party_sheet_is_never_evidence_about_everybody_else(vault):
     """Round 12, request 4: the plan wrote the vault's own 'two rat-folk bandits'
     and was told that disagrees with the campaign — because the retrieved material
     contains the PARTY SHEET ('Birdfolk (blue tit)') and a bounty line naming a
@@ -1972,7 +1979,8 @@ class TestDeferredLookup:
         assert not backend._gen_lock.locked()
 
     async def test_a_finding_the_model_fixes_itself_never_waits(self, monkeypatch,
-                                                                caplog):
+                                                                caplog,
+                                                                vault_sheet):
         """A collective subject needs no retrieval: making it queue behind a
         painting window would only make the user wait for nothing."""
         import kb.retrievers as retrievers
@@ -2166,7 +2174,8 @@ class TestRewriteLoopCaps:
         assert all(k["budget_seconds"] == images.IMAGE_REWRITE_AGENT_BUDGET_SECONDS
                    for k in seen)
 
-    async def test_the_prose_fallback_states_it_too(self, monkeypatch):
+    async def test_the_prose_fallback_states_it_too(self, monkeypatch,
+                                                    vault_profile):
         seen = self._spy(monkeypatch, [
             "not a plan at all",                       # plan path yields nothing
             # The prose fallback's output must look like a finished prompt, which

@@ -14,7 +14,14 @@ Each test locks in one fixed bug so it can never silently return:
   M5  kb index: force-rebuild deleted the live on-disk cache up front — a
       failed rebuild left nothing; now the old cache survives until the new
       one is published via the atomic temp-file swap.
+
+Renamed by P12 (was `test_audit_regressions.py`): the name recorded WHEN the
+bugs were found, which is a date, not a subject. These lock regressions that
+cross package boundaries — sessions, history, kb storage, error taxonomy,
+reminders, dependency pins. The audit they came from (2026-07, BUG_REPORT.md)
+is still named in the docstring above.
 """
+
 from __future__ import annotations
 
 import json
@@ -25,6 +32,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.kb_mocks import FakeEmbedder
 
 from bot_core import history as H
 from bot_core import reminders as R
@@ -204,21 +213,6 @@ class TestReminderTombstonePruning:
 
 # ─────────── M5: force-rebuild keeps the old cache until success ─────────
 
-class _FakeEmbedder:
-    def __init__(self, fail: bool = False):
-        self.fail = fail
-
-    async def encode(self, texts):
-        if self.fail:
-            raise RuntimeError("embedding backend down (simulated)")
-        import hashlib
-        out = []
-        for t in texts:
-            d = hashlib.sha256(t.encode()).digest()[:8]
-            out.append([b / 255.0 for b in d])
-        return out
-
-
 class TestForceRebuildCacheSafety:
     @pytest.fixture
     def kb_dir(self, tmp_path):
@@ -234,7 +228,7 @@ class TestForceRebuildCacheSafety:
 
         persist = tmp_path / "cache"
         store = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
-        store._embedder = _FakeEmbedder()
+        store._embedder = FakeEmbedder()
         await store.load()
         db = store._db_path
         assert db.exists()
@@ -244,7 +238,7 @@ class TestForceRebuildCacheSafety:
 
         # Second store, same persist dir, embedding backend DOWN.
         store2 = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
-        store2._embedder = _FakeEmbedder(fail=True)
+        store2._embedder = FakeEmbedder(fail=True)
         idx = await store2.load(force_rebuild=True)
         assert idx.is_empty()  # nothing could be embedded
 
@@ -259,13 +253,13 @@ class TestForceRebuildCacheSafety:
 
         persist = tmp_path / "cache"
         store = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
-        store._embedder = _FakeEmbedder()
+        store._embedder = FakeEmbedder()
         await store.load()
         db = store._db_path
         assert db.exists()
 
         store2 = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
-        store2._embedder = _FakeEmbedder()
+        store2._embedder = FakeEmbedder()
         idx = await store2.load(force_rebuild=True)
         assert not idx.is_empty()
         rows = sqlite3.connect(db).execute(
@@ -307,6 +301,7 @@ class TestLowPrioPolish:
         await handle_remind_command(ix, time_value=30, time_unit="seconds", message="x")
         assert "**30 seconds**" in ix._sent[0], "plural must stay plural"
         ix._sent.clear()
+        ix._fresh_response()      # the second /remind is a second interaction
         await handle_remind_command(ix, time_value=1, time_unit="hours", message="y")
         assert "**1 hour**" in ix._sent[0], "value 1 must be singular"
 

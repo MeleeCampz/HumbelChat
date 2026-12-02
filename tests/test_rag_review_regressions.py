@@ -8,7 +8,13 @@ Hermetic: no network, no models. Covers
   R6   warm retrieval caches after index mutations
   R8   agent tool-arg telemetry in the turn record
   R1   list_sections dir= over the retrieval name-space (real index object)
+
+Renamed by P12 (was `test_rag_review_fixes_2026_11.py`): the date in the name
+aged and the subject did not. These are the RAG review regressions — sidecar
+circuit breakers, the dense-leg gate, per-scale attach floors, the write-model
+stamp, cache warming after mutation.
 """
+
 from __future__ import annotations
 
 import asyncio
