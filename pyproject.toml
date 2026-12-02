@@ -119,12 +119,20 @@ source = ["bot_core", "commands", "kb", "utils", "config", "main", "scripts"]
 # report 0 % for a module that is tested.
 #
 # tests/test_coverage_ratchet.py asserts this list still says what it means: every
-# scripts/*.py is either swept or named by an omit pattern, so a new script cannot
+# scripts/**/*.py is either swept or named by an omit pattern, so a new script cannot
 # silently join the surface at 0 % or silently escape the floor.
+#
+# scripts/experiments/* is the P13 §H triage directory: seven measurement probes whose
+# question was already answered and whose result lives in a dated analysis doc. The
+# wildcard there is honest because scripts/experiments/README.md is an INVENTORY —
+# tests/test_repo_hygiene.py fails if a file lands in that directory without a row in the
+# README (what it measured, where the result is written up, what superseded it), and fails
+# if a row names a file that no longer exists. The directory is named, not absorbable.
 omit = [
     "tests/*",
     "temp/*",
     "scripts/rag_*.py",
+    "scripts/experiments/*",
     "scripts/qa_p*.py",
     "scripts/e2e_*.py",
     "scripts/coverage_floors.py",

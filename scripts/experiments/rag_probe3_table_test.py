@@ -1,4 +1,8 @@
-"""Prototype: does converting the Armor HTML table to plain text improve retrieval?
+"""
+P13 §H (2026-12-02): a MEASUREMENT RECORD, not a tool — its question was answered
+and the result is written up elsewhere. See scripts/experiments/README.md for what
+this measured, where its result lives, and what superseded it.
+Prototype: does converting the Armor HTML table to plain text improve retrieval?
 
 Embeds (a) original Armor chunk, (b) plain-text Armor chunk, (c) Preamble chunk
 and scores them against German + English armor queries with full-precision bge-m3.

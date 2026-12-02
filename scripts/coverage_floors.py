@@ -16,7 +16,7 @@ package (and every file) that fell below its floor — with the number it fell t
 and how far. `--update` writes today's numbers back into the floors file, which
 is how a package floor is RAISED (never by editing the JSON by hand).
 
-Two failure modes this is specifically shaped to catch:
+Three failure modes this is specifically shaped to catch:
 
 * **A floor silently lowered.** `--update` refuses to lower a floor unless
   `--lower` is passed with a reason, which is recorded in the file next to the
@@ -31,6 +31,15 @@ Two failure modes this is specifically shaped to catch:
   a package is printed next to the recorded `stmts`, so a refactor that moved
   code into a new module is visible as a statement-count change rather than a
   mysterious coverage drop.
+
+One allowance, printed rather than hidden: floors are stored to ONE decimal
+(`--update` writes `round(pct, 1)`) and a measurement has two, so a package can sit a
+hair under the number it was recorded with when nothing changed. `TOLERANCE` (0.05) is
+that half-step, and a package that passes only inside it is printed as
+`ok (rounding)` with a footer naming it — a lenient check has to look lenient, or the
+next reader reads "92.76% floor 92.80% ok" as a broken gate and stops trusting the
+output. tests/test_coverage_ratchet.py keeps it a rounding allowance and not a drift
+budget: 0.04 down passes, 0.20 down fails.
 
 Exit codes: 0 all floors held · 1 something fell · 2 the floors file or the
 measurement is unusable (bad JSON, missing report, suite not green).
@@ -142,6 +151,7 @@ def main() -> int:
     files = measure(args.report)
     results: dict[str, dict[str, float]] = {}
     failures: list[str] = []
+    rounding_passes: list[str] = []
 
     for name, pkg in sorted(packages.items()):
         listed = pkg.get("files", {})
@@ -150,6 +160,14 @@ def main() -> int:
         recorded_stmts = float(pkg.get("stmts", 0) or 0)
         results[name] = {"pct": pct, "stmts": stmts, "missing": missing, "floor": floor}
         status = "ok" if pct + TOLERANCE >= floor else "BELOW"
+        # A pass that only holds because of the rounding allowance has to SAY so. The
+        # floors file stores one decimal (--update writes round(pct,1)) and a measurement
+        # has two, so "92.76% floor 92.80% ok" is a real state of the ratchet — but printed
+        # without a marker it reads like the gate is broken, which is how a lenient check
+        # gets ignored instead of read.
+        if status == "ok" and pct < floor:
+            status = "ok (rounding)"
+            rounding_passes.append(name)
         drift = ""
         if recorded_stmts and abs(stmts - recorded_stmts) > 0.5:
             drift = f"  statements {recorded_stmts:.0f} -> {stmts:.0f}"
@@ -234,7 +252,13 @@ def main() -> int:
 
     if args.json:
         print(json.dumps({"swept_pct": round(swept, 2), "packages": results,
+                          "rounding_passes": rounding_passes,
                           "failures": failures}, indent=1))
+
+    if rounding_passes:
+        print(f"\n{len(rounding_passes)} package(s) pass inside the {TOLERANCE}-point rounding "
+              f"allowance — floors are stored to one decimal, a measurement has two: "
+              f"{', '.join(rounding_passes)}")
 
     if failures:
         print(f"\nCOVERAGE RATCHET FAILED ({len(failures)}):")

@@ -1,6 +1,6 @@
 # Evaluation — EmbeddingGemma 2 as RAG embedding model (backlog #24)
 
-**Date:** 2026-10-08 · **Probe:** `scripts/rag_probe5_gemma_compare.py` · **Verdict: keep bge-m3 for now.**
+**Date:** 2026-10-08 · **Probe:** `scripts/experiments/rag_probe5_gemma_compare.py` · **Verdict: keep bge-m3 for now.**
 
 ## What was evaluated
 
@@ -76,6 +76,6 @@ Neither miss is a "wrong topic" failure — decoys are topically related and sco
 
 ## Artifacts
 
-- Probe: `scripts/rag_probe5_gemma_compare.py` (read-only; re-runnable, incl. `--remote-url` /
+- Probe: `scripts/experiments/rag_probe5_gemma_compare.py` (read-only; re-runnable, incl. `--remote-url` /
   `--remote-model` for the backend leg)
 - Raw run logs kept locally at probe-run time (`/tmp/probe_run2.log` on the eval machine)

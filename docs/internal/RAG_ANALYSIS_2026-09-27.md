@@ -11,14 +11,14 @@ before/after evidence.
 |---|---|---|
 | 1 | Read `logs/bot.log` around the failing query (17:27) | RAG *did* attach 4 files incl. `equipment.md` (~9.7K chars) — but the bot still couldn't answer. So retrieval ran; the **right chunk** was missing. |
 | 2 | Read all of `kb/` (retrievers, query_rewriter, chunker, lexical, embedder, index, vector_db) + `.env` RAG settings | Mapped the full pipeline: dense (bge-m3) + BM25 → RRF → per-file selection (`RAG_MAX_DOCS=4`, `RAG_MAX_CHUNKS_PER_FILE=3`). |
-| 3 | Built `scripts/rag_probe.py` — runs 33 German + English game queries through the **real production pipeline** (read-only) inside the live container | 26/33 attached an expected file. Armor queries ranked `[Preamble]` above `[Armor]`; BM25 leg dominated by German session notes. Report: `data/rag_probe_results.json`. |
-| 4 | `scripts/rag_probe2_embed_compare.py` — compared full-precision local bge-m3 scores vs the GGUF-built index for identical (query, chunk) pairs | Scores **identical** (0.568 vs 0.569 …). The `INDEX_EMBED_MODEL differs` startup warning is a false alarm — quantized GGUF vectors are effectively interchangeable. Index is NOT the problem. |
+| 3 | Built `scripts/experiments/rag_probe.py` — runs 33 German + English game queries through the **real production pipeline** (read-only) inside the live container | 26/33 attached an expected file. Armor queries ranked `[Preamble]` above `[Armor]`; BM25 leg dominated by German session notes. Report: `data/rag_probe_results.json`. |
+| 4 | `scripts/experiments/rag_probe2_embed_compare.py` — compared full-precision local bge-m3 scores vs the GGUF-built index for identical (query, chunk) pairs | Scores **identical** (0.568 vs 0.569 …). The `INDEX_EMBED_MODEL differs` startup warning is a false alarm — quantized GGUF vectors are effectively interchangeable. Index is NOT the problem. |
 | 5 | Inspected `equipment.md` structure | SRD files are HTML-table based: the `[Armor]` chunk is one ~3.7K-char `<table>` with 15 armor types; **all** SRD files use tables (monsters-A-Z alone: 235 tables / 705 rows). Tag markup dilutes embeddings and hides item names from BM25. |
-| 6 | `scripts/rag_probe3_table_test.py` — embedded original vs plain-text Armor chunk | Plain text helps English queries only marginally; German queries still ~0.41–0.52 with `[Preamble]` competitive. → Not the main lever. |
-| 7 | `scripts/rag_probe4_variants.py` — tested per-row chunks, plain-text table, and **simulated LLM-rewritten (English) queries** | Decisive: German raw ≈ 0.41–0.52 everywhere; English query → Armor 0.56+; **rewritten English expansion → 0.66–0.70** on armor chunks while `[Preamble]` drops to ~0.45. |
+| 6 | `scripts/experiments/rag_probe3_table_test.py` — embedded original vs plain-text Armor chunk | Plain text helps English queries only marginally; German queries still ~0.41–0.52 with `[Preamble]` competitive. → Not the main lever. |
+| 7 | `scripts/experiments/rag_probe4_variants.py` — tested per-row chunks, plain-text table, and **simulated LLM-rewritten (English) queries** | Decisive: German raw ≈ 0.41–0.52 everywhere; English query → Armor 0.56+; **rewritten English expansion → 0.66–0.70** on armor chunks while `[Preamble]` drops to ~0.45. |
 | 8 | Diagnosed why the rewriter never helped: `RAG_REWRITE_MIN_SCORE=0.35` but real top-scores sit at 0.49–0.67 (even good matches), so the trigger is dead; and the prompt never told the LLM the KB is English / to translate | Root cause #2 confirmed. |
 | 9 | Implemented fixes (below) + unit tests (`tests/test_rag_german_retrieval.py`, 17 passed) | — |
-| 10 | Deployed: image rebuild → index force-rebuild → bot restart → re-ran probe with the live rewriter enabled (`scripts/rag_probe_after2.py`, calls the real `retrieve_kb_documents()` entry point) | Rewriter now fires for every German query — but see step 11. |
+| 10 | Deployed: image rebuild → index force-rebuild → bot restart → re-ran probe with the live rewriter enabled (`scripts/experiments/rag_probe_after2.py`, calls the real `retrieve_kb_documents()` entry point) | Rewriter now fires for every German query — but see step 11. |
 | 11 | Traced rewrite results in `dev.log` + container stdout | **Second bug found:** every rewrite call failed with *"The model used its full token budget on reasoning and produced no answer"* — Qwen3.8 (hybrid thinking model) spends the entire `max_tokens=256` budget on reasoning, leaving nothing for content. The rewriter had been silently dead even when triggered. |
 | 12 | Live A/B test against the backend: `max_tokens=1024` → 5.7 s of pure thinking; `extra_body={"enable_thinking": False}` → **0.5 s** with perfect output ("Armor / Healing Potion / Fireball Spell") | Fixed in `kb/query_rewriter.py` (F5): disable thinking for this short utility call, with a plain-retry fallback for backends that reject the param. |
 | 13 | Re-ran probe: equipment.md attached again — but now **BM25 on the raw German query** flooded the fusion with monster "stat block" chunks and pushed `[Armor]` (fused rank #4) out of the attachments | Fixed in `kb/retrievers.py` (F6): the lexical leg now scores **every query variant** (original + expansions), so BM25 exact-matches translated terms like "Chain Mail" instead of only German tokens. |
@@ -115,5 +115,9 @@ restores the fast path if it ever matters.
 - **The startup warning** `INDEX_EMBED_MODEL (gpustack/bge-m3-GGUF) differs from … BAAI/bge-m3`
   is cosmetic here (vectors verified equivalent, §1 step 4). Renaming the slug to align
   would force a full reindex for no gain — left as-is.
-- Probe scripts kept in `scripts/rag_probe*.py` for future regression checks; rerun any
-  time retrieval quality feels off: `docker compose exec -T bot python - < scripts/rag_probe.py`.
+- Probe scripts kept for future regression checks. **Paths updated in the P13 §H triage
+  (2026-12-02):** the probes this document names are filed in
+  `scripts/experiments/` (see its README: what each measured, where its result is written
+  up, what superseded it), and the golden set they grew into is now the standing harness
+  `scripts/rag_eval.py` — rerun that when retrieval quality feels off:
+  `docker compose exec -T bot python scripts/rag_eval.py`.

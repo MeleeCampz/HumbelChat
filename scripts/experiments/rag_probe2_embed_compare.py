@@ -1,4 +1,8 @@
-"""Compare full-precision local bge-m3 cosine scores against the GGUF-built index.
+"""
+P13 §H (2026-12-02): a MEASUREMENT RECORD, not a tool — its question was answered
+and the result is written up elsewhere. See scripts/experiments/README.md for what
+this measured, where its result lives, and what superseded it.
+Compare full-precision local bge-m3 cosine scores against the GGUF-built index.
 
 If local-vs-local scores are much higher than index scores for the same
 (query, chunk) pairs, the quantized GGUF index vectors are degrading retrieval.

@@ -22,10 +22,17 @@ a human runs by hand says what it is and how to run it; the data pipeline's priv
 tools (DDB harvesting, whose own headers say "do not commit or distribute") stay
 out of git; and the machine-specific environment of whoever is running the agent is
 not read by repo code.
+
+Extended in P13 §H, when seven measurement probes moved from `scripts/` to
+`scripts/experiments/`: the documentation guards now walk `scripts/**` (a filed-away probe
+still has to say what it measured), and the shelf itself has an inventory — a README that
+names every script on it, says what it measured and what superseded it, and is checked in
+both directions. A shelf you cannot read is just a place to hide scripts.
 """
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib
 import re
 import subprocess
@@ -41,9 +48,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TREE_EXCLUDES = {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache",
                  ".ruff_cache", "node_modules", ".venv-old", ".pixi", "cleanup"}
 
-# Names that mean "someone was experimenting here". `*_probe.py` under scripts/ is a
-# deliberate, documented family (the rag probes) and is governed by the documentation
-# guard instead: a probe is fine as long as it says what it measured and how to run it.
+# Names that mean "someone was experimenting here". The `rag_probe*` family is the
+# deliberate exception — the 2026-09 measurement probes, filed in scripts/experiments/ in
+# P13 §H with an inventory README — and it is governed by the documentation guard instead:
+# a probe is fine as long as it says what it measured, how it was run, and where its result
+# is written up.
 SCRATCH_PATTERNS = re.compile(
     r"(^|_)(scratch|playground|oneoff|one_off|backup|bak|dump)(_|$)|_tmp[_.]|^tmp_|^debug_|scratch_",
     re.I,
@@ -118,7 +127,12 @@ class TestScratchMaterialDoesNotStay:
 class TestHandRunToolsSayHowToRunThem:
     """scripts/ is run by a person at a terminal, usually under time pressure
     ("switch the card back", "re-run the rehearsal"). A script that does not say
-    what it touches is a script someone runs against the wrong thing."""
+    what it touches is a script someone runs against the wrong thing.
+
+    This walks `scripts/**`, not just the top level: scripts/experiments/ (P13 §H) is
+    inside scripts/, and a probe that has been filed away still has to say what it
+    measured and how it was run — that is the whole reason it is worth keeping.
+    """
 
     MIN_DOCSTRING_CHARS = 120
 
@@ -128,8 +142,12 @@ class TestHandRunToolsSayHowToRunThem:
         except SyntaxError as e:  # pragma: no cover - a broken script is its own failure
             raise AssertionError(f"{path.relative_to(ROOT)} does not parse: {e}") from e
 
+    def _scripts(self) -> list[Path]:
+        return sorted(p for p in (ROOT / "scripts").rglob("*.py")
+                      if "__pycache__" not in p.parts)
+
     def test_every_script_has_a_docstring_that_says_what_it_is(self):
-        scripts = sorted((ROOT / "scripts").glob("*.py"))
+        scripts = self._scripts()
         assert scripts, "no scripts found — this check has stopped meaning anything"
         thin = {str(p.relative_to(ROOT)): len(self._docstring(p)) for p in scripts
                 if len(self._docstring(p)) < self.MIN_DOCSTRING_CHARS}
@@ -146,7 +164,7 @@ class TestHandRunToolsSayHowToRunThem:
 
     def test_every_script_says_how_it_is_run(self):
         missing = []
-        for p in sorted((ROOT / "scripts").glob("*.py")):
+        for p in self._scripts():
             if p.name in self.IMPORTED_MODULES:
                 continue
             doc = ast.get_docstring(ast.parse(p.read_text(encoding="utf-8"))) or ""
@@ -166,9 +184,80 @@ class TestHandRunToolsSayHowToRunThem:
             "the shim must say it has to be imported before the .env load")
         assert "guard_vector_cache" in src, "the cache-model guard must be named"
         # …and the importers still import it the way the header describes.
-        importers = [p.name for p in sorted((ROOT / "scripts").glob("*.py"))
+        importers = [p.name for p in self._scripts()
                      if re.search(r"^import _sandbox_shim", p.read_text(encoding="utf-8"), re.M)]
         assert importers, "no script imports the shim any more — update this check and the header"
+
+
+class TestTheExperimentShelfIsAnInventory:
+    """scripts/experiments/ (P13 §H) holds measurement probes whose question was already
+    answered. The directory is worth having only while it explains itself: a shelf you
+    cannot read is just a place to hide scripts. So the README is an INVENTORY, and these
+    checks hold it in both directions."""
+
+    SHELF = ROOT / "scripts" / "experiments"
+    README = SHELF / "README.md"
+
+    # docs a reader follows today (not the dated write-ups, which are records of what a
+    # script measured on a particular day). If one of them says "run scripts/x.py",
+    # scripts/x.py has to exist where it says. The RAG review docs are in the list because
+    # P13 §H updated their script paths: they still send a reader to a tool, so the
+    # reference has to resolve.
+    STANDING_DOCS = ("AGENTS.md", "docs/configuration.md", "docs/rag.md", "docs/e2e-testing.md",
+                     "docs/docker.md", "docs/commands.md", "docs/internal/RAG_ANALYSIS_2026-09-27.md",
+                     "docs/internal/RAG_PIPELINE_REVIEW_2026-10.md",
+                     "docs/internal/RAG_CODE_REVIEW_2026-11.md",
+                     "docs/internal/EVAL_EMBEDDINGGEMMA.md")
+
+    def test_the_shelf_exists_and_is_omitted_from_coverage(self):
+        """Filed-away probes must not join the swept surface at 0 % — and must not be able to."""
+        import tomllib
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        omits = cfg["tool"]["coverage"]["run"]["omit"]
+        assert any(fnmatch.fnmatch("scripts/experiments/rag_probe.py", p) for p in omits), omits
+        assert self.README.exists(), "scripts/experiments/ has no README — it is a hiding place"
+
+    def test_every_script_on_the_shelf_has_a_row_in_the_inventory(self):
+        readme = self.README.read_text(encoding="utf-8")
+        unlisted = [p.name for p in sorted(self.SHELF.glob("*.py"))
+                    if f"`{p.name}`" not in readme]
+        assert not unlisted, (
+            f"scripts/experiments/ scripts with no row in README.md (what did they "
+            f"measure, where is the result written up, what superseded them?): {unlisted}")
+
+    def test_no_inventory_row_names_a_script_that_is_not_on_the_shelf(self):
+        readme = self.README.read_text(encoding="utf-8")
+        rows = re.findall(r"^\| `(rag_[a-z0-9_]+\.py)`", readme, re.M)
+        assert rows, "the inventory table has no script rows — it stopped being an inventory"
+        ghosts = [n for n in rows if not (self.SHELF / n).exists()
+                  and not (ROOT / "scripts" / n).exists()]
+        assert not ghosts, f"README names scripts that exist nowhere: {ghosts}"
+
+    def test_a_superseded_probe_stays_findable_from_its_own_result(self):
+        """The point of the shelf is that a number behind a setting can be re-derived. Each
+        row must therefore name the document that holds its result."""
+        readme = self.README.read_text(encoding="utf-8")
+        for p in sorted(self.SHELF.glob("*.py")):
+            row = next((ln for ln in readme.splitlines()
+                        if ln.startswith(f"| `{p.name}`")), None)
+            assert row, f"{p.name} has no inventory row"
+            assert re.search(r"docs/[A-Za-z0-9_./-]+\.md", row), (
+                f"inventory row for {p.name} does not name the document its measurement "
+                "landed in — without it the next reader cannot tell a probe from a tool")
+
+    def test_docs_that_send_a_reader_to_a_script_are_not_left_pointing_at_a_moved_one(self):
+        offenders: list[str] = []
+        for rel in self.STANDING_DOCS:
+            doc = ROOT / rel
+            if not doc.exists():
+                continue
+            for name in set(re.findall(r"scripts/(?:experiments/)?[a-z0-9_]+\.(?:py|sh|ps1)",
+                                       doc.read_text(encoding="utf-8"))):
+                if not (ROOT / name).exists():
+                    offenders.append(f"{rel} → {name}")
+        assert not offenders, (
+            f"standing docs point at scripts that are not there (moved in the §H triage "
+            f"without updating the instruction): {offenders}")
 
 
 class TestPrivateDataPipelineStaysPrivate:

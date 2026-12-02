@@ -350,8 +350,9 @@ Many context lines open with the file path ("humblewood/DnDRules/DnD5_5/magic-it
 Roughly 1 in 5 chunks in the lexical top-96 changes versus content-only BM25. That is not
 obviously good or bad — the same lines are what the dense leg is now embedded on (#77), and
 the reranker sees them too — but the lexical leg's behaviour changed under a *vector*
-feature, and `scripts/rag_probe*.py` already exist to A/B it. Worth one probe run before
-the sidecar gets any bigger.
+feature, and the probe family that exists to A/B it is now the standing harness
+`scripts/rag_eval.py` (the originals are filed in `scripts/experiments/`). Worth one probe
+run before the sidecar gets any bigger.
 
 Secondary detail from the same code: `_lexical_ranking` materialises *every* positive-score
 chunk before truncating — measured 1 124 tuples / 1.62 MB of transient passage text for
@@ -599,7 +600,7 @@ two-minute `type(exc).__name__` in item 2 are still the first two moves.
 | 8 | R5: sidecar key = `source_file` + content hash (one-time migration) | ~1 h | medium — touches the sidecar format; do after the #77 fill lands |
 | 9 | R11/F9: alias glossary at the vault layer (`Cowurm`/`Corwurm`, `Column`/`Colum`) | data task | none for code |
 | 10 | R13: `.env` dead-var removal, `.env.example` backfill, `--prune-orphans` once | ~30 min | none |
-| 11 | R7: lexical-leg probe with/without context lines via `scripts/rag_probe*.py` | ~1 h | measurement only |
+| 11 | R7: lexical-leg probe with/without context lines via `scripts/rag_eval.py` (probes moved to `scripts/experiments/` in P13 §H; **still un-run**) | ~1 h | measurement only |
 
 R1 and R2 are the two I would do before anything else: one is a documented tool that
 provably cannot work, the other is already costing the campaign degraded image prompts and
@@ -641,7 +642,7 @@ pytest suite (1 400 passing):
 | 10 | **R5** | Sidecar key = `source_file\0content_hash` with a one-time migration (now that the fill has landed) | ~1 h | medium — sidecar format |
 | 11 | **R13** | Drop the dead `STT_*` vars from live `.env`, backfill `.env.example` (reranker family **and** the new #81 fill knobs), run `--prune-orphans` once | ~30 min | none |
 | 12 | **R11 glossary** | Alias glossary at the vault layer (`Cowurm`/`Corwurm`, `Column`/`Colum`) — data task, no code | data work | none |
-| 13 | **R7** | A/B the lexical leg with/without context lines via `scripts/rag_probe*.py` | ~1 h | measurement only |
+| 13 | **R7** | A/B the lexical leg with/without context lines via `scripts/rag_eval.py` (probes moved to `scripts/experiments/` in P13 §H; **still un-run**) | ~1 h | measurement only |
 
 **Two decisions the user owns** (do not implement blind):
 

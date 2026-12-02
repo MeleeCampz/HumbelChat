@@ -53,7 +53,7 @@ was produced by hand.
 | code | count | where |
 |---|---|---|
 | F821 undefined-name | 15 | `bot_core/image_prompt.py` (14), `bot_core/images.py` (1) |
-| F841 unused-variable | 9 | 3 in `image_prompt.py`, 1 in `scripts/rag_probe5_gemma_compare.py`, 5 in tests |
+| F841 unused-variable | 9 | 3 in `image_prompt.py`, 1 in `scripts/rag_probe5_gemma_compare.py` (in `scripts/experiments/` since P13 §H), 5 in tests |
 | F401 unused-import | 7 | `image_prompt.py`, `images.py`, 5 in tests |
 
 By area: **bot_core 20** (17 `image_prompt.py` + 2 `images.py`, both owned by **P11, which is

@@ -248,6 +248,15 @@ with the expected file/section) run through `scripts/rag_probe*` before/after ea
 change would make F1/F3/F4 decisions mechanical instead of vibes-based. Suggested as
 its own backlog item before further retrieval tuning.
 
+> **Status note (P13 §H, 2026-12-02).** The `scripts/rag_probe*` files named above are the
+> original 33-query probes; they are filed in `scripts/experiments/` now
+> (`scripts/experiments/README.md` — what each measured, where its result is written up, what
+> superseded it). Their golden set was carried into `scripts/rag_eval.py` (added 2026-10-10,
+> queries copied verbatim) with `scripts/rag_benchmark.py` for per-query detail, so the
+> "replay queries against the live stack" half of this proposal exists. What has NOT been
+> done is the other half: curating the set from **real campaign traffic** with an expected
+> file/section per question. That gap is the proposal's live part, and it is still open.
+
 ## 6. Verdict
 
 Architecture: keep. The two-stage design (recall pool → cross-encoder gate → budgeted

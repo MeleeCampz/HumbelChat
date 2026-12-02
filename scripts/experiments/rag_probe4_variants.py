@@ -1,4 +1,8 @@
-"""Test retrieval variants for cross-lingual (German query → English KB) lookups.
+"""
+P13 §H (2026-12-02): a MEASUREMENT RECORD, not a tool — its question was answered
+and the result is written up elsewhere. See scripts/experiments/README.md for what
+this measured, where its result lives, and what superseded it.
+Test retrieval variants for cross-lingual (German query → English KB) lookups.
 
 Variants:
   A) per-row chunk with section context ("## Armor\nColumns: ...\nChain Mail | 16 | ...")

@@ -1,4 +1,8 @@
-"""#24 eval — compare BAAI/bge-m3 vs EmbeddingGemma 2 (text-only 270M / full 740M).
+"""
+P13 §H (2026-12-02): a MEASUREMENT RECORD, not a tool — its question was answered
+and the result is written up elsewhere. See scripts/experiments/README.md for what
+this measured, where its result lives, and what superseded it.
+#24 eval — compare BAAI/bge-m3 vs EmbeddingGemma 2 (text-only 270M / full 740M).
 
 Read-only retrieval-quality + CPU-latency probe for the RAG embedding model.
 Chunks a fixed set of real KB files with the production chunker, ranks chunks
@@ -11,7 +15,7 @@ vectors against the local text-only ST vectors for identical texts — the
 "query/index geometry interchangeable?" verification for a future switch.
 
 Run (from anywhere):
-    python scripts/rag_probe5_gemma_compare.py [--remote-url URL --remote-model NAME]
+    python scripts/experiments/rag_probe5_gemma_compare.py [--remote-url URL --remote-model NAME]
 
 Defaults: no remote leg. For the production backend:
     --remote-url http://host.docker.internal:8888/v1 \

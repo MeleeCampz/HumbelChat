@@ -1,7 +1,11 @@
-"""RAG retrieval probe — run German + English game queries through the real pipeline.
+"""
+P13 §H (2026-12-02): a MEASUREMENT RECORD, not a tool — its question was answered
+and the result is written up elsewhere. See scripts/experiments/README.md for what
+this measured, where its result lives, and what superseded it.
+RAG retrieval probe — run German + English game queries through the real pipeline.
 
-Usage (inside the bot container):  python /app/scripts/rag_probe.py
-Or pipe via stdin:                 docker compose exec -T bot python - < scripts/rag_probe.py
+Usage (inside the bot container):  python /app/scripts/experiments/rag_probe.py
+Or pipe via stdin:                 docker compose exec -T bot python - < scripts/experiments/rag_probe.py
 
 Read-only against the vector index. Disables the LLM query rewriter so results
 are deterministic and no chat-model call is made. Writes a JSON report to

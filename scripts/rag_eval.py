@@ -1,6 +1,7 @@
 """Standing RAG evaluation harness.
 
-Runs the 33-query golden set (same queries as ``scripts/rag_probe_after2.py``)
+Runs the 33-query golden set (the set the 2026-09 retrieval probes grew into —
+``scripts/experiments/rag_probe_after2.py`` and its siblings, filed there in P13 §H)
 through the REAL production entry point (``kb.retrievers.retrieve_kb_documents``)
 and prints one comparable score you can track across changes (reranker on/off,
 attach floors, chunk sizes, embedding model switches):
@@ -10,9 +11,9 @@ attach floors, chunk sizes, embedding model switches):
     * latency         — median / p95 per query
 
 The golden set is EMBEDDED below so the script is fully self-contained and can
-be piped into the container without mounting anything. Keep it in sync with
-``scripts/rag_probe_after2.py`` when you add queries (or just extend THIS list
-— this harness is now the standing tool).
+be piped into the container without mounting anything. THIS list is the golden set
+now — add queries here. The probe files it came from are measurement records under
+``scripts/experiments/`` (see that README), not something to keep in step with.
 
 Usage (live container — read-only, does NOT touch the running bot's index):
     docker compose exec -T bot python - < scripts/rag_eval.py        # cmd/pwsh: use Get-Content ... |
@@ -34,7 +35,7 @@ from pathlib import Path
 
 # ─────────────────────────── Golden set ────────────────────────────
 # (query, acceptable file stems — a hit = ANY of them attached).
-# Mirrors scripts/rag_probe_after2.py QUERIES.
+# Carried forward from the 2026-09 probes (scripts/experiments/rag_probe_after2.py).
 QUERIES: list[tuple[str, list[str]]] = [
     # ── Torture case 0 (DE): property-specific item lookup.
     #    Canonical cross-lingual regression case — see

@@ -104,6 +104,11 @@ class TestTheRatchetDecides:
         got = _run(tmp_path, report, floors)
         assert got.returncode == 0, got.stdout + got.stderr
         assert "89.96" in got.stdout
+        # …and it says so. A pass printed as a plain "ok" under a floor it is numerically
+        # below reads like a broken gate, and a gate that reads like a broken gate gets
+        # ignored.
+        assert "ok (rounding)" in got.stdout, got.stdout
+        assert "rounding allowance" in got.stdout, got.stdout
 
     def test_a_real_drop_is_not_hidden_by_that_allowance(self, tmp_path):
         """The same package, 0.20 of a point down: an actual loss must fail even
@@ -112,6 +117,7 @@ class TestTheRatchetDecides:
         got = _run(tmp_path, report, _floors(_PKG))
         assert got.returncode == 1, got.stdout + got.stderr
         assert "BELOW" in got.stdout
+        assert "ok (rounding)" not in got.stdout, got.stdout
 
     def test_a_file_below_its_own_recorded_percentage_fails(self, tmp_path):
         """The package average must not hide one file rotting inside it."""
@@ -249,8 +255,8 @@ class TestTheRealFloorsFile:
         omits = cfg["tool"]["coverage"]["run"]["omit"]
         swept = {f for pkg in floors["packages"].values() for f in pkg["files"]}
         unexplained = []
-        for path in sorted((ROOT / "scripts").glob("*.py")):
-            rel = f"scripts/{path.name}"
+        for path in sorted((ROOT / "scripts").rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
             if rel in swept:
                 continue
             if not any(fnmatch.fnmatch(rel, pat) for pat in omits):
