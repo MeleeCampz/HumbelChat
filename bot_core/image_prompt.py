@@ -1330,8 +1330,19 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
                     "alone. Name the character you mean with the sheet's full "
                     "spelling, or give the `look` yourself"))
 
-    painted = {(anchor_for(f.name) or f).name if isinstance(f, Figure)
-               else f.name for f in plan.figures if isinstance(f, Figure)}
+    # The names this plan actually PAINTS, in both spellings: what the model
+    # wrote, and the sheet name the composer substitutes for it when a prefix
+    # matched. Comparing only the plan's own spelling reported "Seta Onix is filed
+    # under objects — give it a figure line" for a plan that ALREADY had that
+    # figure line as "Seta", and this finding asks the correction turn to add a
+    # second figure line for a character that is in the frame.
+    painted: set[str] = set()
+    for f in plan.figures:
+        if isinstance(f, Figure):
+            painted.add(f.name)
+            a = anchor_for(f.name)
+            if a is not None:
+                painted.add(a.name)
     asked = _request_names(request_text)
     for e in plan.entities:
         if not isinstance(e, str):
@@ -1341,8 +1352,7 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
         hit = next((n for n in asked if n in _norm(e)
                     and _exact_form(request_text, n) in e
                     and _entry_leads_with(e, _exact_form(request_text, n))), None)
-        if not hit or any(hit in _norm(f.name) for f in plan.figures
-                          if isinstance(f, Figure)):
+        if not hit or any(hit in _norm(n) for n in painted):
             continue
         add(Finding("entity_named_not_painted", e,
                     f"the user asked for {hit!r} and this files them under objects — "

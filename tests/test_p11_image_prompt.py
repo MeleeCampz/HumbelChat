@@ -86,3 +86,37 @@ class TestAmbiguousNameIsReported:
         got = _compose(plan, TWO_COLUMS)
         assert got.ungrounded == ["Nobody At All"]
         assert any(f.code == "figure_ungrounded" for f in got.findings)
+
+
+FOX = {"Seta Onix": ip.Anchor(name="Seta Onix", fields={
+    "species": "a fox folk", "body": "small, red-furred",
+    "face": "a black mask of fur", "outfit": "a patched travelling coat",
+    "signature": "a bone flute", "quirks": "hums when nervous"})}
+
+
+class TestEntityAlreadyPainted:
+    """`entity_named_not_painted` asks for a figure line. It must not ask when
+    the plan already wrote one — the pipeline's own rule is that a cast member
+    named twice is a character painted twice."""
+
+    def test_a_figure_written_with_a_short_name_counts_as_painted(self):
+        plan = ip.ImagePlan(scene="a market square at dusk",
+                            figures=[ip.Figure(name="Seta", pose="leaning on the fountain")],
+                            entities=["Seta Onix"])
+        got = ip.lint_plan(plan, FOX, request_text="paint Seta Onix at the fountain")
+        codes = [(f.code, f.subject) for f in got]
+        assert ("entity_named_not_painted", "Seta Onix") not in codes, codes
+
+    def test_a_character_filed_under_objects_with_no_figure_line_is_still_reported(self):
+        plan = ip.ImagePlan(scene="a market square at dusk",
+                            figures=[ip.Figure(name="Marvin", pose="holding the rope")],
+                            entities=["Seta Onix"])
+        got = ip.lint_plan(plan, FOX, request_text="paint Seta Onix at the fountain")
+        assert any(f.code == "entity_named_not_painted" for f in got), [f.code for f in got]
+
+    def test_a_name_with_no_sheet_is_still_matched_against_itself(self):
+        plan = ip.ImagePlan(scene="a road at night",
+                            figures=[ip.Figure(name="Nobody At All", pose="walking")],
+                            entities=["Nobody At All"])
+        got = ip.lint_plan(plan, FOX, request_text="paint Nobody At All on the road")
+        assert not [f for f in got if f.code == "entity_named_not_painted"], [f.code for f in got]
