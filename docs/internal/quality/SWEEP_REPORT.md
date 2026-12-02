@@ -255,3 +255,52 @@ decision:
 - The trunk tip is the only tree where all 14 packages coexist; the individual `qa/*` branches
   are cumulative snapshots, not independent patches — merging them into `main` one by one would
   be merging the same commits 15 times.
+
+---
+
+## 10. The landing decision, made unattended, and the runbook that stands in for it
+
+The step-16 question was put to you and you were away, so it was not left hanging: **`main` stays
+at `d945f18`.** The trunk and `qa/p15-closeout` are pushed; nothing else was touched.
+
+**Why "hold" rather than "fast-forward now".** A fast-forward of `main` is the cheapest kind of
+merge — `main` is an ancestor, no conflict, reverses in one command. But §6 of this report is the
+reason to wait: every number here was produced statically, in a sandbox, on Python 3.14, and the
+three live checkpoints you approved (P3, P5, P11) plus the seven prepared later have never been
+run. Landing a static sweep before its live evidence means the bot runs the sweep while the last
+tenth of its proof is missing. Holding costs nothing: the work is pushed, and the merge is a
+fast-forward whenever you want it.
+
+**No tag was created.** `origin/main` already names `d945f18` and `refactor/message-delivery`
+still names the sweep's base `49b648a`, so both ends of the sweep already have names and both are
+recoverable.
+
+### Runbook, when you want it
+
+Live evidence first (host — the sandbox cannot reach Docker):
+
+```bash
+docker compose up -d --build bot
+# walk the checkpoints in package order — each file is the exact commands and what to look for:
+#   P3_live_checkpoint.md  (7 checks: delivery, webhook-token validity, fence survival)
+#   P5_live_checkpoint.md  (10 checks: sessions, recap, vault push)
+#   P11_live_checkpoint.md (10 checks: /image, the GPU window)
+#   P6 · P8 · P9 · P10 · P12 · P13 · P14_live_checkpoint.md  (prepared, not approved as gates)
+docker compose logs --since 30m bot | grep -iE "error|traceback"
+```
+
+Then land it one of three ways, in the order I would try them:
+
+1. **Fast-forward the trunk branch onto `main`** once the checkpoints pass — 148 commits,
+   conflict-free by construction (`main` is an ancestor of the trunk).
+2. **One PR**, `refactor/quality-sweep` → `main`, reviewed as a whole. The sandbox token has no
+   `pull:write`, so open it from the host; the diff to review is
+   `git diff --stat main..refactor/quality-sweep` (175 files, +29 285 / −3 234).
+3. **Revert after the fact** if the live run turns out badly: force `main` back to `d945f18` with
+   `--force-with-lease`. No commit is reachable only from `main`, so nothing is lost either way.
+
+And the one thing not to do: land it as 15 merges of the 15 `qa/*` branches. They are cumulative
+snapshots of one trunk, not independent patches — merging them in order merges the same commits
+fifteen times. Package-by-package *review* works (review each branch's diff against its parent,
+then fast-forward `main` once); package-by-package *merging* does not.
+
