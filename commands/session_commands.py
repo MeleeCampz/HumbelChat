@@ -456,8 +456,10 @@ async def _end_session_body(
     # user gets nothing. Everything long-running is posted outside that window.
     # The name shown here is the one ALREADY stored (start_session/end_session
     # sanitize it); the raw `name` option is user input and is never echoed to
-    # the channel — the bot sets no global allowed_mentions, so an echoed
-    # "<@id>" or "@everyone" in a slash-command option would ping.
+    # the channel. The bot now declares a global mention policy (main.py passes
+    # channel_delivery.DEFAULT_ALLOWED_MENTIONS to commands.Bot, P10 §A), so an
+    # echoed "<@id>" or "@everyone" would not ping even if it reached the channel
+    # — but user input is still not echoed, which is the stronger guarantee.
     shown_name = session.get("name") or "(untitled)"
     try:
         await interaction.followup.send(

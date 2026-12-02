@@ -395,8 +395,14 @@ class TestEndSessionCommand:
     @pytest.mark.asyncio
     async def test_end_never_echoes_the_raw_name_option(self, ix):
         """The status line shows the STORED (sanitized) name, never the raw
-        slash-command option: the bot sets no global allowed_mentions, so an
-        echoed ``@everyone`` / ``<@id>`` from a command option would ping."""
+        slash-command option.
+
+        The bot HAS declared a global mention policy since P10 §A
+        (`channel_delivery.DEFAULT_ALLOWED_MENTIONS` on `commands.Bot`), so an
+        echoed ``@everyone`` / ``<@id>`` would not ping — but this test is about
+        the stronger guarantee, that user input never reaches the channel at all.
+        It passes with the policy removed, and it should: the handler sanitizes.
+        """
         from commands.session_commands import handle_end_session
         S.start_session(name="RealName")
         S.add_note("note", author="Bob")
