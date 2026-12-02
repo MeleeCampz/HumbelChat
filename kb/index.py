@@ -1757,6 +1757,17 @@ class KBIndexStore:
         # and match every row against it in a single pass.  A fully modern
         # cache (all keys already contain "/") never walks the directory.
         basename_map: dict[str, list[str]] | None = None
+        # P14 §B2: rows whose embedding cannot be unpacked are skipped — that part is
+        # correct (a corrupt BLOB must not poison the load, P6 §1) but it used to be
+        # silent, and the log line an operator then reads is whichever *other* failure
+        # happened to be nearby. Measured on a 2-chunk cache with one BLOB broken:
+        #   backend down   -> "Incremental update failed … serving 1 cached chunk(s) only"
+        #                     (the chunk was lost to the BLOB, not the backend, and it
+        #                     will not come back when the backend returns)
+        #   file deleted   -> "Cache HIT: 1 chunk(s) loaded from disk" — the cache reads
+        #                     as if it had ever held one chunk.
+        # The drop is now named, so the two cases say which one happened.
+        dropped: list[tuple[str, str]] = []
 
         def _resolve_legacy(source: str) -> str:
             if "/" in source:
@@ -1778,9 +1789,11 @@ class KBIndexStore:
         for source, display, content, content_hash, file_hash, emb_blob in rows:
             try:
                 emb = _unpack_embedding(emb_blob)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — a bad row must not lose the whole cache
+                dropped.append((display, type(exc).__name__))
                 continue
             if not emb:
+                dropped.append((display, "empty embedding"))
                 continue
             # v2 caches: source == display (both are the display name).
             # Derive the real source filename from it.
@@ -1798,6 +1811,16 @@ class KBIndexStore:
                 "embedding": emb,
                 "file_hash": file_hash,  # P2 #19 (None on legacy v3 caches)
             })
+        if dropped:
+            preview = ", ".join(f"{name} ({reason})" for name, reason in dropped[:5])
+            more = f" (+{len(dropped) - 5} more)" if len(dropped) > 5 else ""
+            logger.warning(
+                "Index cache: %d cached chunk(s) dropped — unreadable embedding blob: %s%s. "
+                "They are re-embedded only if the source file is still on disk and the "
+                "embedding backend answers; until then the served index is short this many "
+                "passage(s).",
+                len(dropped), preview, more,
+            )
         return result
 
     def _embedding_dim(self, idx: KBVectorIndex | None) -> str:

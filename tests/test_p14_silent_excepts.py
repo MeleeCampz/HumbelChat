@@ -107,3 +107,57 @@ class TestB5CloseClientFailureIsVisible:
         assert reranker_mod._http_client is None
 
 
+class TestB2CacheChunksDroppedOnLoad:
+    """A chunk whose embedding blob cannot be unpacked is skipped — silently, so the
+    served index is smaller than the cache and nothing says which passage went missing."""
+
+    async def _store_with_cache(self, tmp_path, kb_dir) -> tuple[KBIndexStore, sqlite3.Connection]:
+        store = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store._embedder = FakeEmbedder()
+        await build_index(store)
+        return store, sqlite3.connect(str(store._db_path))
+
+    async def test_a_corrupt_blob_is_named_in_the_log(self, tmp_path, kb_dir, caplog):
+        store, conn = await self._store_with_cache(tmp_path, kb_dir)
+        rows = conn.execute("SELECT id, doc_name, embedding FROM document_index ORDER BY id").fetchall()
+        assert len(rows) >= 2
+        victim_id, victim_name, good_blob = rows[0]
+        conn.execute("UPDATE document_index SET embedding = ? WHERE id = ?", (b"\x01\x02\x03", victim_id))
+        conn.commit()
+        conn.close()
+
+        store2 = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        # The backend is DOWN, which is the case the log currently gets wrong: the
+        # line that appears says "incremental update failed … serving 1 cached chunk
+        # only", and the operator goes to fix the sidecar. The chunk that actually
+        # vanished did so because its BLOB could not be read, and it will not come back.
+        store2._embedder = embedder_class(fail=True, error=ConnectionError("embedder-llama is down"))()
+        with caplog.at_level(logging.WARNING, logger="kb.index"):
+            idx = await store2._load_inner()
+
+        assert idx is not None, "a single unreadable blob must not poison the whole cache load (P6 §1)"
+        assert idx.count() == 1, [n for n, _ in idx.iter_chunks()]
+        msgs = " ".join(_records(caplog, logging.WARNING, "kb.index"))
+        assert "unreadable embedding" in msgs, msgs
+
+    async def test_a_live_backend_repairs_the_row_and_keeps_the_other_chunk(self, tmp_path, kb_dir, caplog):
+        """Today's good half, pinned: while the file is still on disk and the backend
+        answers, the unreadable row is re-embedded and the cache heals itself."""
+        store, conn = await self._store_with_cache(tmp_path, kb_dir)
+        rows = conn.execute("SELECT id, doc_name FROM document_index ORDER BY id").fetchall()
+        conn.execute("UPDATE document_index SET embedding = ? WHERE id = ?", (b"junk", rows[0][0]))
+        conn.commit()
+        conn.close()
+
+        store2 = KBIndexStore(kb_dir, persist_dir=tmp_path / "cache", model_name="test-model")
+        store2._embedder = FakeEmbedder()
+        with caplog.at_level(logging.WARNING, logger="kb.index"):
+            idx = await store2._load_inner()
+        kept = {name for name, _content in idx.iter_chunks()}
+        assert rows[1][1] in kept, kept
+        assert idx.count() == 2, kept
+        # and the drop is still reported, because between the drop and the repair the
+        # served index was short one passage
+        assert "unreadable embedding" in " ".join(_records(caplog, logging.WARNING, "kb.index"))
+
+
