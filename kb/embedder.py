@@ -105,7 +105,21 @@ def _local_available() -> bool:
     return importlib.util.find_spec("sentence_transformers") is not None
 _BATCH_SIZE = 8  # documents per batch (conservative for shared inference backends)
 _RETRY_ATTEMPTS = 3          # per endpoint — transient 5xx / connection errors are common
-_RETRY_BACKOFF_SECONDS = 1.5 # base delay; multiplied by the attempt number
+_RETRY_BACKOFF_SECONDS = 1.5 # production default; the settings knob below can move it
+
+
+def _retry_backoff_seconds() -> float:
+    """Base delay for the retry ladder (attempt N waits N × this).
+
+    Read at call time, like the circuit cooldown next to it: a deployment may
+    want a different ladder, and a test that is only asserting "the backend is
+    down, retrieval degraded to lexical" must not pay 1.5 + 3.0 wall-clock
+    seconds for a policy it is not measuring (P12 §C3). Negative means the
+    documented default.
+    """
+    from config.settings import RAG_SIDECAR_RETRY_BACKOFF_S
+    return (RAG_SIDECAR_RETRY_BACKOFF_S if RAG_SIDECAR_RETRY_BACKOFF_S >= 0
+            else _RETRY_BACKOFF_SECONDS)
 
 
 # ── P2 #21: shared HTTP client ─────────────────────────────────────────────
@@ -525,7 +539,7 @@ class Embedder:
                     )
 
                 if attempt < _RETRY_ATTEMPTS:
-                    await asyncio.sleep(_RETRY_BACKOFF_SECONDS * attempt)
+                    await asyncio.sleep(_retry_backoff_seconds() * attempt)
 
         # All endpoints failed
         raise EmbeddingError(

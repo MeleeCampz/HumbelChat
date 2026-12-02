@@ -238,3 +238,124 @@ class TestImageSizeBounds:
     def test_a_garbage_size_falls_back_to_the_default(self):
         with _settings_with(IMAGE_DEFAULT_SIZE="1024x1024", IMAGE_MAX_SIZE=None):
             assert settings.IMAGE_DEFAULT_SIZE == 1024
+
+
+# ───────────────── P12 §E: the sidecar retry ladder is a setting ──────────────────
+# The ladder used to be a module constant in kb/embedder.py, so a test that only
+# asserts "backend down -> lexical fallback" paid its sleeps for a policy it was not
+# measuring. It is RAG_SIDECAR_RETRY_BACKOFF_S now, read at call time; conftest pins
+# it to 0 for the suite, and this file is where the PRODUCTION default is asserted.
+
+# ─────────── P12 §C3: the retry ladder is a knob, not a wall-clock tax ───────────
+# Conftest now pins RAG_SIDECAR_RETRY_BACKOFF_S to 0 so a test that only asserts
+# "the sidecar is down, retrieval degraded to lexical" does not sit in 1.5 + 3.0 s
+# of real sleep for a policy it is not measuring. That pin is only honest if the
+# SHAPE of the ladder is asserted somewhere — here, where it is the thing under
+# test — and not simply deleted from the suite's reach.
+class TestRetryLadderIsAKnob:
+    @staticmethod
+    def _failing_client(monkeypatch, errors: list[Exception], sleeps: list[float]):
+        """A client whose every POST raises, plus the sleep recorder.
+
+        EMBED_URL is pinned to a /v1-shaped URL so the attempt count is the
+        ladder's own (3 attempts, 2 gaps) and not a property of whatever URL the
+        environment happens to carry.
+        """
+        import config.settings as settings
+        from kb import embedder as E
+
+        monkeypatch.setattr(settings, "EMBED_URL", "http://embed.test/v1")
+
+        class _Client:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def post(self, url, **kw):
+                self.calls.append(url)
+                raise errors[len(self.calls) - 1]
+
+        client = _Client()
+
+        async def _get_client():
+            return client
+
+        async def _sleep(n: float) -> None:
+            sleeps.append(n)
+
+        monkeypatch.setattr(E, "_get_client", _get_client)
+        monkeypatch.setattr(E.asyncio, "sleep", _sleep)
+        # A fresh breaker: this test is about the ladder, not about the breaker.
+        monkeypatch.setattr(E, "_breaker_open", lambda base: False)
+        monkeypatch.setattr(E, "_breaker_close", lambda base: None)
+        monkeypatch.setattr(E, "_breaker_trip", lambda base, exc: None)
+        return client
+
+    def _http500(self) -> Exception:
+        import httpx
+        req = httpx.Request("POST", "http://embed.test/v1/embeddings")
+        return httpx.HTTPStatusError("boom", request=req,
+                                     response=httpx.Response(500, request=req))
+
+    async def test_the_ladder_waits_between_attempts_and_only_between_them(
+            self, monkeypatch):
+        """3 attempts → 2 gaps, N × base (6.0 s total at the production default).
+
+        P6 §7 fixed the tail sleep; this pins the arithmetic the knob feeds.
+        """
+        from kb.embedder import Embedder, EmbeddingError
+        import config.settings as settings
+        import kb.embedder as E
+
+        sleeps: list[float] = []
+        self._failing_client(monkeypatch, [self._http500()] * 3, sleeps)
+        monkeypatch.setattr(settings, "RAG_SIDECAR_RETRY_BACKOFF_S", 1.5)
+
+        with pytest.raises(EmbeddingError):
+            await Embedder(model_name="m", backend="remote").encode(["one text"])
+
+        assert E._RETRY_ATTEMPTS == 3
+        assert sleeps == [1.5, 3.0], sleeps
+        assert len(sleeps) == E._RETRY_ATTEMPTS - 1, "no sleep after the last attempt"
+
+    async def test_the_base_delay_comes_from_settings_at_call_time(self, monkeypatch):
+        """A deployment that sets RAG_SIDECAR_RETRY_BACKOFF_S=0.2 waits 0.2 + 0.4."""
+        from kb.embedder import Embedder, EmbeddingError
+        import config.settings as settings
+
+        sleeps: list[float] = []
+        self._failing_client(monkeypatch, [self._http500()] * 3, sleeps)
+        monkeypatch.setattr(settings, "RAG_SIDECAR_RETRY_BACKOFF_S", 0.2)
+
+        with pytest.raises(EmbeddingError):
+            await Embedder(model_name="m", backend="remote").encode(["one text"])
+
+        assert sleeps == [0.2, 0.4], sleeps
+
+    async def test_an_unset_or_negative_knob_falls_back_to_the_documented_default(
+            self, monkeypatch):
+        """Negative means "use the module default" rather than "never wait"."""
+        from kb.embedder import Embedder, EmbeddingError
+        import config.settings as settings
+        import kb.embedder as E
+
+        sleeps: list[float] = []
+        self._failing_client(monkeypatch, [self._http500()] * 3, sleeps)
+        monkeypatch.setattr(settings, "RAG_SIDECAR_RETRY_BACKOFF_S", -1.0)
+
+        with pytest.raises(EmbeddingError):
+            await Embedder(model_name="m", backend="remote").encode(["one text"])
+
+        assert sleeps == [E._RETRY_BACKOFF_SECONDS, 2 * E._RETRY_BACKOFF_SECONDS], sleeps
+
+    def test_the_knob_is_declared_and_pinned_for_tests(self):
+        """Settings declares it; conftest pins it to 0 for the suite."""
+        import config.settings as settings
+        import tests.conftest as conftest
+        import pathlib
+
+        assert settings.RAG_SIDECAR_RETRY_BACKOFF_S >= 0
+        src = pathlib.Path(conftest.__file__).read_text(encoding="utf-8")
+        assert 'os.environ["RAG_SIDECAR_RETRY_BACKOFF_S"]' in src, \
+            "the pin must be an assignment, not a setdefault (P12 §B)"
+
+

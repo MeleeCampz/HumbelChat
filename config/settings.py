@@ -1127,6 +1127,16 @@ RAG_ATTACH_FLOOR_DENSE: float | None = (
 # kb.reranker). 0 disables the breakers (old always-retry behavior).
 RAG_SIDECAR_CIRCUIT_COOLDOWN_S: float = _safe_float(
     os.getenv("RAG_SIDECAR_CIRCUIT_COOLDOWN_S"), 10.0)
+# Retry ladder inside ONE endpoint attempt-cycle (kb.embedder): attempt N waits
+# N × this. The circuit breaker above decides "the sidecar is down"; this decides
+# how long a transient 5xx ladder costs before that verdict is reached. It is a
+# setting rather than a module constant because the tests that only need "the
+# backend is down" were paying 4.5 wall-clock seconds for a policy they were not
+# measuring (P12 §C3) — they set this to 0, and
+# tests/test_p12_test_infrastructure.py pins the production default at 1.5 so the
+# policy itself stays asserted.
+RAG_SIDECAR_RETRY_BACKOFF_S: float = _safe_float(
+    os.getenv("RAG_SIDECAR_RETRY_BACKOFF_S"), 1.5)
 # While the gpu-switch helper reports the 4070 in "image" mode the RAG
 # sidecars are provably down — skip the dense leg BEFORE the first failed
 # attempt and answer from lexical-only retrieval (with the leg recorded in

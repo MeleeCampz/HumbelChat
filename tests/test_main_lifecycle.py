@@ -218,10 +218,17 @@ class TestOnAppCommandError:
 class TestOnShutdown:
 
     @pytest.mark.asyncio
-    async def test_on_shutdown_flushes_vector_store(self):
+    async def test_on_shutdown_flushes_vector_store(self, monkeypatch):
         """The TODO's case: on_shutdown awaits the vector store shutdown
-        (which was previously dead code, never called)."""
+        (which was previously dead code, never called).
+
+        The drain bound is lowered because on_shutdown also waits for background
+        tasks an earlier test left in the registry, which at the production 5 s
+        default made this test 5 s of waiting for a flush it is not measuring
+        (P12 §C5). "The bound is a named setting" is asserted in
+        tests/test_p10_main_lifecycle.py."""
         import main
+        monkeypatch.setattr(main, "BOT_SHUTDOWN_DRAIN_S", 0.3)
         with patch("kb.retrievers.shutdown_vector_store", new=AsyncMock()) as shut:
             await main.on_shutdown()
         shut.assert_awaited_once()

@@ -340,7 +340,8 @@ class TestCommandNotFound:
 class TestShutdownWaitsForItsTasks:
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_background_task_has_finished_when_shutdown_returns(self):
+    async def test_a_cancelled_background_task_has_finished_when_shutdown_returns(
+            self, monkeypatch):
         """Measured on the shipped tree: right after `await main.on_shutdown()`
         the task was `done()=False cancelled=False` and still in the registry —
         it only reached `cancelled` one loop iteration later, which is after
@@ -348,6 +349,13 @@ class TestShutdownWaitsForItsTasks:
         import main
         from utils.background_tasks import spawn_tracked_task
 
+        # The drain bound, not the drain's meaning: these tests assert that the
+        # wait is BOUNDED and that a straggler is named. At the production default
+        # (5 s) each of them spent its whole runtime waiting — and they also drain
+        # any task an earlier test left in the registry, so 3 × 5 s of the suite's
+        # wall clock was this number (P12 §C5). The default itself is asserted by
+        # test_the_drain_bound_is_a_named_setting_not_a_magic_number below.
+        monkeypatch.setattr(main, "BOT_SHUTDOWN_DRAIN_S", 0.3)
         main.bot.typing_tasks = []
         async def writer():
             await asyncio.sleep(0.4)
@@ -362,12 +370,20 @@ class TestShutdownWaitsForItsTasks:
         assert task.cancelled()
 
     @pytest.mark.asyncio
-    async def test_a_task_that_refuses_to_stop_does_not_hang_shutdown(self):
+    async def test_a_task_that_refuses_to_stop_does_not_hang_shutdown(
+            self, monkeypatch):
         """The wait is bounded, and a straggler is REPORTED — the alternative is
         a shutdown that either hangs or silently drops the evidence."""
         import main
         from utils.background_tasks import spawn_tracked_task
 
+        # The drain bound, not the drain's meaning: these tests assert that the
+        # wait is BOUNDED and that a straggler is named. At the production default
+        # (5 s) each of them spent its whole runtime waiting — and they also drain
+        # any task an earlier test left in the registry, so 3 × 5 s of the suite's
+        # wall clock was this number (P12 §C5). The default itself is asserted by
+        # test_the_drain_bound_is_a_named_setting_not_a_magic_number below.
+        monkeypatch.setattr(main, "BOT_SHUTDOWN_DRAIN_S", 0.3)
         main.bot.typing_tasks = []
         warnings: list[str] = []
         stop = {"v": False}
@@ -404,12 +420,20 @@ class TestShutdownWaitsForItsTasks:
             await asyncio.wait_for(task, timeout=5)
 
     @pytest.mark.asyncio
-    async def test_shutdown_still_flushes_the_store_when_a_task_is_stranded(self):
+    async def test_shutdown_still_flushes_the_store_when_a_task_is_stranded(
+            self, monkeypatch):
         """Ordering promise: closing the clients is not skipped because a task
         would not stop."""
         import main
         from utils.background_tasks import spawn_tracked_task
 
+        # The drain bound, not the drain's meaning: these tests assert that the
+        # wait is BOUNDED and that a straggler is named. At the production default
+        # (5 s) each of them spent its whole runtime waiting — and they also drain
+        # any task an earlier test left in the registry, so 3 × 5 s of the suite's
+        # wall clock was this number (P12 §C5). The default itself is asserted by
+        # test_the_drain_bound_is_a_named_setting_not_a_magic_number below.
+        monkeypatch.setattr(main, "BOT_SHUTDOWN_DRAIN_S", 0.3)
         main.bot.typing_tasks = []
         stop = {"v": False}
 
