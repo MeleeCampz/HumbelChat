@@ -1,6 +1,6 @@
 # P13 live checkpoint — the host-side checks (2026-12-02, **not run yet**)
 
-Everything in `P13_scripts.md` was verified offline: 2301 tests, 178 rehearsal checks, the
+Everything in `P13_scripts.md` was verified offline: 2306 tests, 178 rehearsal checks, the
 coverage ratchet green, `ruff` green. What follows needs the real machine — the docker socket,
 the 4070, Studio, Discord, or a real second process. Run them in order; 1–2 gate the rest.
 
@@ -157,6 +157,18 @@ Expect **all 12 package floors held**, `P13_ops_scripts` ≥ **97.9 %**, swept s
 
 ---
 
+### 12. The standing harness still runs, and the shelf does not break it (§H)
+
+```bash
+docker compose exec -T bot python - < scripts/rag_eval.py
+docker compose exec -T bot python /app/scripts/experiments/rag_probe3_table_test.py
+```
+
+Expect the eval harness to print its hit-rate / recall / latency block against the live index,
+and the filed-away probe to run (it is a record, not a tool — but a record that no longer runs
+is a lie). Both read-only: neither may write to the running index. If the second one 404s on
+the path, the image predates §H — `docker cp` it in or rebuild, per check 9.
+
 ## What is already proven offline
 
 * 68 tests for the helper (real loopback docker TCP, real socket Studio read with its Bearer
@@ -164,5 +176,5 @@ Expect **all 12 package floors held**, `P13_ops_scripts` ≥ **97.9 %**, swept s
 * 3 compose/CLI/env contract tests, proven to bite on a mutated copy of `docker-compose.yml`.
 * 51 `qa_p8` checks, 51 `qa_p10` checks (with §A's real-child-process lock arm), 35 `qa_p11`,
   17 `qa_p6`, 24 `qa_p5`.
-* 12 hygiene guards, proven to bite on a planted `scripts/scratch_env_check.py`.
+* 17 hygiene guards, proven to bite on a planted `scripts/scratch_env_check.py` (§F) and on two planted scripts in the §H shelf run (five guards at once).
 * `ruff check .` clean; suite 2301 passed.

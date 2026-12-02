@@ -7,10 +7,10 @@ rest are offline rehearsals, RAG eval harnesses and one-shot repair tools that a
 runs at a terminal. Plus the two files that decide how those run: `docker-compose.yml`
 and `.env.example`.
 
-Branch `qa/p13-scripts`, 7 commits + docs off `refactor/quality-sweep` (`7a3f639`):
+Branch `qa/p13-scripts`, 8 commits + docs off `refactor/quality-sweep` (`7a3f639`):
 `75893ba` §A · `9afcbb8` §B · `ea8a45a` §C · `a171158` §D · `e89ed96` §E ·
-`8572230` §F · `ca72a68` §G · docs. Host-side checks: `docs/internal/quality/P13_live_checkpoint.md`
-(**not run yet** — they need the real docker socket, the real 4070 and Studio).
+`8572230` §F · `ca72a68` §G · `8342399` §H · docs. Host-side checks: `docs/internal/quality/P13_live_checkpoint.md`
+(12 checks, **not run yet** — they need the real docker socket, the real 4070 and Studio).
 
 **The rule this package kept asking**: *what would the tree look like if the behaviour
 were wrong?* Three of the seven findings are checks — a rehearsal check, a shell exit
@@ -136,7 +136,7 @@ four did not say how they are run.
 
 ## §F — tests for what may sit in the tree, including what git cannot see
 
-`tests/test_repo_hygiene.py` (12 tests). The audit found two undeclared probe scripts
+`tests/test_repo_hygiene.py` (12 tests at §F; 17 after §H). The audit found two undeclared probe scripts
 (`scripts/env_probe.py`, `scripts/imports_probe.py`) reading the agent harness's own `PI_*`
 variables — a live config checker, useless to anyone else. They are gone from the tree; these
 are the checks that keep them gone: scratch-named scripts rejected in the index **and** in the
@@ -167,13 +167,79 @@ locals in `tests/test_sessions.py`, `tests/test_vault_sync.py` and
 
 ---
 
+---
+
+## §H — the triage: seven measurement probes get a shelf that explains itself
+
+The plan for this package said *document the reusable ones, move the superseded probes to
+`scripts/experiments/` with a README, delete the truly dead*. The classification turned out
+to be a question the tree can answer, not a judgment call:
+
+> **Is there a live instruction elsewhere in the repo that sends a reader to this file?**
+
+Six scripts pass it. `docs/configuration.md` says *"do not shrink `RERANK_TOP_K` / `RERANK_MAX_CHARS` or the server's `-c` context
+without re-running `scripts/rag_floor_probe.py`"*
+— that sentence makes it a tool, so it stayed, alongside `rag_eval.py`, `rag_benchmark.py`,
+`rag_answer_eval.py`, `rag_agent_probe.py`, `rag_mode_compare.py`, plus `contextual_reindex.py`
+and the two `e2e_*` harnesses named by `docs/rag.md` / `docs/e2e-testing.md`. Seven did not:
+the 2026-09/2026-10 probes whose measurement is already written up in a dated analysis doc.
+
+Moved (`git mv`, history intact): `rag_probe`, `rag_probe_after`, `rag_probe_after2`,
+`rag_probe2_embed_compare`, `rag_probe3_table_test`, `rag_probe4_variants`,
+`rag_probe5_gemma_compare` → **`scripts/experiments/`**, each header now opening with "a
+MEASUREMENT RECORD, not a tool" and its in-container path corrected
+(`/app/scripts/experiments/…`).
+
+**`scripts/experiments/README.md` is an inventory, and it is enforced in both directions**:
+every file on the shelf has a row (question asked · what it answered · the doc the result
+landed in · what superseded it), every row names a file that exists, and every row names a
+**document** — because without that link the next reader cannot tell a probe from a tool.
+The supersessions are real code, not guesses: the armor-table prototype became
+`kb/chunker.py::_table_to_plain_text`; the probe's "simulated rewriter" arm became
+`kb/query_rewriter.py` behind `RAG_QUERY_REWRITER`; the three 33-query probes became the
+golden set embedded verbatim in `scripts/rag_eval.py` (added 2026-10-10, which is why
+`rag_eval.py`'s "keep it in sync with `rag_probe_after2.py`" instruction was deleted — the
+shelf is a record, not something to keep in step with).
+
+**Nothing was deleted.** A probe is the only way to re-derive a number that a setting is
+sitting on; `git rm` would have made those settings unfalsifiable. Moving is reversible and
+keeps `git log --follow` working.
+
+**The guards** (in `tests/test_repo_hygiene.py`): the documentation guards now walk
+`scripts/**`, not the top level — a filed-away probe still has to say what it measured and
+how it was run; the shelf's README is checked from both sides; and the docs that send a
+reader to a script are checked to still point at a file that exists. Proof they bite: a
+planted `scripts/experiments/zz_unlisted_probe.py` + `scripts/zz_planted.py` failed **five**
+guards at once, and `git mv scripts/rag_floor_probe.py scripts/experiments/` failed with
+`docs/configuration.md → scripts/rag_floor_probe.py` — the very sentence that keeps it in
+`scripts/`.
+
+**Docs annotated, not rewritten.** `RAG_ANALYSIS_2026-09-27`, `RAG_PIPELINE_REVIEW_2026-10`
+and `RAG_CODE_REVIEW_2026-11` (R7, **still un-run**) now name current paths; the pipeline
+review got a status note saying its "replay queries against the live stack" half exists as
+`rag_eval`/`rag_benchmark` while the **campaign-traffic curation half of that proposal is
+still open**. `00_baseline.md`'s historical ruff count keeps its wording with a
+parenthetical — it records a measurement at the cut, it is not an instruction.
+
+**One side effect, said out loud:** `rag_probe_after2.py` was the only tracked `.py` stored
+with CRLF, so its header edit reads as a 214-line diff while the change is four lines. It is
+LF now, like the rest of the tree; the remaining CRLF outlier is `tests/test_rag_cpu_pipeline.py`,
+left as an open hygiene item rather than smuggled into a scripts commit.
+
+Also in `8342399`: `scripts/coverage_floors.py` prints **`ok (rounding)`** for a package that
+passes only inside the ratchet's 0.05-point allowance, with a footer naming them — because
+`92.76% floor 92.80%  ok` otherwise reads like a broken gate, and a gate that reads like a
+broken gate gets ignored instead of read. Two tests pin the leash (0.04 down passes and says
+so; 0.20 down fails and does not claim rounding).
+
 ## Numbers
 
 | | before P13 (`7a3f639`) | after |
 |---|---|---|
-| suite | 2286 passed | **2301 passed** (35 s) |
+| suite | 2286 passed | **2306 passed** (32 s) |
 | `tests/test_gpu_switch_helper.py` | 21 tests | **68** |
-| `tests/test_repo_hygiene.py` | — | **12** |
+| `tests/test_repo_hygiene.py` | — | **17** |
+| scripts in `scripts/` | 28 Python | **21 Python + 7 in `scripts/experiments/`** (0 deleted) |
 | `scripts/gpu_switch_helper.py` coverage | 77.7 % (measured, no floor) | **97.9 %**, floor `P13_ops_scripts` |
 | swept source | 89.10 % | **89.71 %** (13 262 stmts, 1364 uncovered) |
 | offline rehearsal checks | 17+52+35+51+24 | **17+51+35+51+24 = 178**, all green |
@@ -198,6 +264,16 @@ Every rehearsal re-run on this branch: `qa_p5` 24/24 · `qa_p6` 17/17 · `qa_p8`
    script; a live checkpoint item.
 4. **`gpu_switch_helper.py`'s 6 uncovered lines** are the `__main__` serve-forever block
    (exercised in a subprocess coverage.py cannot see) and two docker error-raise tails.
+5. **`tests/test_rag_cpu_pipeline.py` is the last tracked file stored with CRLF.** Cosmetic;
+   it belongs in the cross-cutting pass with a guard that says "no CRLF in tracked text", not
+   in a scripts commit.
+6. **R7 is still un-run** (`RAG_CODE_REVIEW_2026-11`): the lexical leg has never been A/B'd
+   with and without contextual lines. The instrument exists (`scripts/rag_eval.py`); the
+   measurement does not. ~1 h, measurement only.
+7. **The golden set was never curated from real campaign traffic.** `RAG_PIPELINE_REVIEW_2026-10`
+   asked for ~30 questions *from campaign traffic with an expected file/section each*; what
+   exists is the 33 torture/regression queries the 2026-09 probes carried into `rag_eval.py`.
+   Named in that doc's status note as the open half of its own proposal.
 
 ## Decisions made while unattended
 
@@ -222,3 +298,11 @@ Every rehearsal re-run on this branch: `qa_p5` 24/24 · `qa_p6` 17/17 · `qa_p8`
    docs and backlog records with a note saying why it moved.
 7. **Ruff errors were fixed in-package** rather than left for a later step: 9 of 10 are one-line
    deletions, and a sweep that reports "all green" must be able to say so about the gate it ran.
+8. **The triage boundary is a question the tree answers** ("does a live instruction send a
+   reader to this file?"), not a feel for which scripts look old — and the boundary is then
+   *held* by a test that fails when someone moves a tool across it without updating the
+   instruction. `rag_floor_probe.py` is the case that proved the test works.
+9. **Nothing was deleted in the triage.** The plan allowed deleting "the truly dead"; every
+   candidate turned out to be the only way to re-derive a number a setting rests on, so all
+   seven were moved. A shelf with an enforced inventory is reversible and keeps `git log
+   --follow`; an `rm` is neither.
