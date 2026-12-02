@@ -277,11 +277,12 @@ recoverable.
 
 ### Runbook, when you want it
 
-Live evidence first (host — the sandbox cannot reach Docker):
+Live evidence first (host — the sandbox cannot reach Docker). Since P16 this starts with one
+command instead of eleven:
 
 ```bash
-docker compose up -d --build bot
-# walk the checkpoints in package order — each file is the exact commands and what to look for:
+.venv\Scripts\python.exe scripts\host_gate.py --json > gate.json   # every machine-checkable check
+# then the docs, for the half a terminal cannot judge:
 #   P3_live_checkpoint.md  (7 checks: delivery, webhook-token validity, fence survival)
 #   P5_live_checkpoint.md  (10 checks: sessions, recap, vault push)
 #   P11_live_checkpoint.md (10 checks: /image, the GPU window)
@@ -303,4 +304,58 @@ And the one thing not to do: land it as 15 merges of the 15 `qa/*` branches. The
 snapshots of one trunk, not independent patches — merging them in order merges the same commits
 fifteen times. Package-by-package *review* works (review each branch's diff against its parent,
 then fast-forward `main` once); package-by-package *merging* does not.
+
+---
+
+## 11. P16 — the host kit, so the runbook is a command and not a favour
+
+The runbook above was written for a person at a keyboard. The gap it left: eleven checkpoint docs
+that a human has to read and type, and a `main` that waits on them.
+
+`qa/p16-host-kit` closes it with two files:
+
+- **`scripts/host_gate.py`** — 20 checks, one table, `--json`. It runs the type gate on the
+  interpreter the bot ships on (3.12, not the sandbox's 3.14 — the sweep has been typing-checked on
+  an interpreter the deployment does not use), lint, the full suite, all five rehearsals, the
+  compose services and their health, the helper's live mode, the four malformed bodies at
+  `POST /mode` (P14 §3), the RAG sidecars on the ports compose actually publishes, Studio
+  reachability, the four log lines P14 §B added, the import shape P6 §1 fixed, the empty-payload
+  shape P11 §E6 fixed, tracebacks, the shutdown client-close, the contextual-fill counters (§E4's
+  two-window judge), the Visual Anchor sheet shape and `CHECKS` read back inside the container.
+  Every row names the doc section it answers; a FAIL prints the line that failed. One seam —
+  `Gate.compose_rows()`, `docker compose ps` parsed once per run — decides whether a quiet service is
+  a boundary SKIP or a real outage: the first draft of this gate printed **FAIL** for `helper_mode`
+  in the sandbox, and a red that trains people to ignore reds is worth less than no check. It refuses
+  `docker compose up/down/build/stop/rm/restart` in one place, and POSTs nothing at the GPU
+  endpoint without `--allow-helper-post`.
+- **`.agents/skills/live-checkpoints`** — the same procedure as an agent skill, with the
+  sandbox-vs-host boundary stated first, the gated flags and what each one unlocks, the pointer to
+  `scripts/e2e_emulate.py` (real dispatch and retrieval, inside the container) and
+  `scripts/e2e_discord_spike.py` (real Discord traffic, from anywhere), and the list of what an
+  unattended agent must not reach for.
+
+What the kit does **not** buy: the nine things in its `NEEDS A PERSON` list — a duplicate
+"session ended", the shape of a fenced embed, an OCR reply, an ephemeral `/perms`, a reminder that
+arrives, a typing indicator, an anchor rendered without invention, a cast painted whole. A green
+table is the machine half of §10, and the kit says so at the end of every human-readable run.
+
+Measured here, in the sandbox, where the host half cannot exist:
+
+| | result |
+|---|---|
+| `type_gate`, `lint`, `rehearsals` (5) | **PASS** — the kit's own half works |
+| `compose_services`, `helper_mode`, `rag_sidecars`, `studio`, all log checks, both container probes | **SKIP**, each with the boundary named (no host Docker daemon; the helper is not listening; no shutdown in the window) |
+| `helper_malformed` | **SKIP** — refuses to POST at an endpoint that owns a card without `--allow-helper-post` |
+| `emulated_commands` | **SKIP** — opt-in, `--emulate` |
+| suite on this trunk | **PASS** (2 498 tests, +110 from `tests/test_host_gate.py` and the skill guards) |
+
+`tests/test_host_gate.py` is what keeps the kit honest offline: 102 tests that drive every check
+through fixtures — the log shapes, the helper JSON shapes, the rehearsal tallies — plus the
+refusal itself (each mutating docker verb refused by name; a POST at `/mode` returning `None` with
+a reason), and three registry guards: every check names a doc that exists, the four `QUIET_LINES_B`
+still appear in the production files that produce them, and the `NEEDS A PERSON` list still covers
+the nine things a terminal cannot see. `scripts/host_gate.py` is omitted from the coverage surface
+by name (`pyproject.toml`), next to `coverage_floors.py` and `type_gate.py`, for the reason those
+two are omitted: its tests drive it in-process and a real run is a subprocess on another machine.
+
 
