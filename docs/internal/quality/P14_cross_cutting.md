@@ -61,13 +61,17 @@ the swallow is shown to be doing work, then fix. A "logging improvement" that no
 distinguish from the bug it replaces is not a fix.
 
 **§B5 `kb/embedder.py::close_client`** — `_shared_client.aclose()` was wrapped in
-`except Exception: pass` during shutdown. `main.py` logs "AI/KB HTTP clients closed" on the
-other side of that call, so the failure log line was **unreachable**: a client that failed to
-close was indistinguishable from one that closed cleanly, on the one path (shutdown) where a
-leaked connection matters. Now a warning with the exception. The sibling
-`kb.reranker.close_client()` propagates, and the asymmetry is pinned rather than harmonised —
-the embedder's client is shared across retrieval paths, so raising mid-shutdown would abort
-the rest of the drain.
+`except Exception: pass` during shutdown, and `main.py` wraps the call in
+`except Exception as e: log.warning("Embeddings client shutdown failed: %s", e)`. That handler is
+**unreachable while the callee swallows**: the only line that could have reported a failed close
+lived on the far side of a `pass`. `Bot shutdown complete` printed either way, so a leaked
+connection pool on the one path (shutdown) where it matters was indistinguishable from a clean
+close. The fix reports it **inside the callee** — a warning with `exc_info=True` — and keeps the
+client reset, because a wedged pool is not worth aborting a shutdown for. main.py's handler stays
+unreachable for a close failure and the test says so; what changed is that the fact is now
+somewhere. The sibling `kb.reranker.close_client()` propagates (its handler in `main.py` is
+reachable), and the asymmetry is pinned rather than harmonised — the embedder's client is shared
+across retrieval paths, so raising mid-shutdown would abort the rest of the drain.
 
 **§B2 `kb/index.py::_read_cache_rows`** — a chunk whose embedding blob could not be read was
 `continue`d. The caller then reported the *incremental update* failing ("incremental update
