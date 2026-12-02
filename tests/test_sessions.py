@@ -859,3 +859,35 @@ class TestNaming:
         monkeypatch.setattr(S, "_store_path", None, raising=False)
         session, _ = S.start_session(name="NoPersist")
         assert S.get_current_session() is session  # in-memory still works
+
+class TestTheLegacySorterIsNamed:
+    """P14 §E: the legacy migration sorted with a lambda that re-ran
+    `_LEGACY_FOLDER_RE.match(...).group(...)` twice and assumed it could not fail. mypy
+    read that as `.group()` on a possible None — usually the smell of a real filter/sorter
+    disagreement — so the key became a named function that says what it assumes. Being
+    module-level is the point: a nested lambda cannot be tested at all.
+    """
+
+    def _item(self, name: str):
+        m = S._LEGACY_FOLDER_RE.match(name)
+        assert m is not None, name
+        return (pathlib.Path(name), m)
+
+    def test_the_key_is_date_then_old_index(self):
+        assert S._legacy_sort_key(self._item("2026-01-05_3_the-arch")) == ("2026-01-05", 3)
+        assert S._legacy_sort_key(self._item("2026-01-05_11")) == ("2026-01-05", 11)
+
+    def test_the_order_the_migration_relies_on(self):
+        names = ["2026-01-06_1", "2026-01-05_9", "2026-01-05_2", "2026-01-05_10"]
+        items = [self._item(n) for n in names]
+        items.sort(key=S._legacy_sort_key)
+        assert [p.name for p, _m in items] == [
+            "2026-01-05_2", "2026-01-05_9", "2026-01-05_10", "2026-01-06_1"], \
+            "date first, then the OLD numeric index (10 sorts after 9, not after 1)"
+
+    def test_a_current_layout_name_is_not_a_legacy_item_at_all(self):
+        """The point of carrying the match: a folder that is not legacy-shaped never
+        becomes an item, so no downstream code has to re-ask the question."""
+        assert S._LEGACY_FOLDER_RE.match("SESSION_04_the-arch") is None
+        assert S._LEGACY_FOLDER_RE.match("2026-01-05") is None
+        assert S._LEGACY_FOLDER_RE.match("2026-01-05_2") is not None

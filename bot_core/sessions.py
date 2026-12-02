@@ -950,6 +950,20 @@ def _reindex_notes_file(session: dict[str, Any]) -> None:
 
 #: Legacy session folder names: ``<YYYY-MM-DD>_<NN>[_<name>]``.
 _LEGACY_FOLDER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d+)(?:_(.*))?$")
+
+
+def _legacy_sort_key(item: tuple[pathlib.Path, re.Match[str]]) -> tuple[str, int]:
+    """Sort by (date, old index) — ISO dates sort chronologically by name (P14 §E).
+
+    The migration used to filter folders with `_LEGACY_FOLDER_RE.match(p.name)` and then
+    match AGAIN in the loop body (twice more inside the sort lambda). That is where the
+    disagreement lived: the filter promised a match, the loop re-derived it, and mypy read
+    the re-derivation as `.group()` on a possible None — a fair reading, because nothing in
+    the code connected the two statements. The match is carried from the filter now, so
+    filter and loop cannot disagree and there is no unreachable re-match guard to explain.
+    """
+    _path, m = item
+    return m.group(1), int(m.group(2))
 #: Current session folder names: ``SESSION_<NN>[_<name>]``.
 _SESSION_FOLDER_RE = re.compile(rf"^{_SESSION_PREFIX}(\d+)(?:_|$)")
 
@@ -1181,7 +1195,7 @@ def migrate_legacy_session_dirs() -> dict[str, str]:
 
     # 1. Chronological renumbering of the legacy date folders.
     max_idx = 0
-    legacy: list[pathlib.Path] = []
+    legacy: list[tuple[pathlib.Path, re.Match[str]]] = []
     for p in folders:
         m_new = _SESSION_FOLDER_RE.match(p.name)
         if m_new:
@@ -1190,14 +1204,13 @@ def migrate_legacy_session_dirs() -> dict[str, str]:
             except ValueError:
                 pass
             continue
-        if _LEGACY_FOLDER_RE.match(p.name):
-            legacy.append(p)
+        m_legacy = _LEGACY_FOLDER_RE.match(p.name)
+        if m_legacy:
+            legacy.append((p, m_legacy))
     renames: dict[str, str] = {}
-    # Sort by (date, old index) — ISO dates sort chronologically by name.
-    legacy.sort(key=lambda p: (_LEGACY_FOLDER_RE.match(p.name).group(1),
-                               int(_LEGACY_FOLDER_RE.match(p.name).group(2))))
-    for p in legacy:
-        m = _LEGACY_FOLDER_RE.match(p.name)
+
+    legacy.sort(key=_legacy_sort_key)
+    for p, m in legacy:
         title = f"_{m.group(3)}" if m.group(3) else ""  # the trailing ``_<name>`` part
         while True:
             max_idx += 1
