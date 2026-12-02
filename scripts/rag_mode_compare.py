@@ -22,6 +22,20 @@ pollution of real campaign history), last-session context is disabled
 (identical conditions both passes), and the turn-log dir is pointed at the
 eval output dir. Production .env is NOT modified — mode switching is
 in-process only.
+
+Run (inside the bot container — both passes are real end-to-end generations, so
+this spends real GPU time on the chat model and needs the embed/rerank sidecars
+healthy; the 36-prompt set runs ~1 h):
+
+    docker compose exec -T bot python /app/scripts/rag_mode_compare.py
+
+/app/scripts is the image's `COPY . .`, not a mount: a script you just edited on
+the host is not inside the container until you `docker cp` it or rebuild the image
+(that silently runs the OLD harness, which is how a "re-run" can reproduce a
+finding that was already fixed).
+
+Output: data/evals/mode_compare_<stamp>.jsonl, the same with .summary.json, and
+mode_compare_<stamp>/ holding the per-pass turn logs.
 """
 from __future__ import annotations
 

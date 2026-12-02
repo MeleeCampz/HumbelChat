@@ -10,6 +10,10 @@ it is a separate process, its output does NOT go to dev.log):
 
 Optional: pass a different request as argv[1]. Expect for the party request:
 5 named characters with their Visual Anchors, ZERO invented animals.
+
+/app/scripts is the image's `COPY . .`, not a mount: after editing this file on
+the host, `docker cp` it into the container (or rebuild) or you are tracing the
+version the image was built with.
 """
 import asyncio
 import json

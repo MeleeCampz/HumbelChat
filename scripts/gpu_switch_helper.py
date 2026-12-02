@@ -23,6 +23,15 @@ HTTP API (loopback/docker-network only — no auth, never publish to the LAN):
                refused switch -> 200 with detail starting "refused:"
                hard failure  -> 500 {"ok": false, "mode": ..., "error": "..."}
 
+Run: compose owns this service — `docker compose up -d gpu-switch` (its command is
+`python /app/scripts/gpu_switch_helper.py`, and ./scripts is mounted read-only into
+it, so edits apply on the next restart, unlike every other script in here). The
+manual CLI twin is `bash scripts/gpu_switch.sh status|image|rag`, which prefers this
+helper and falls back to raw docker compose when it is down. Running it by hand on
+the host works (`python3 scripts/gpu_switch_helper.py`) but you then supply
+DOCKER_SOCKET/DOCKER_HOST and Studio reachability yourself, and the port it opens has
+NO AUTH — keep it on loopback, never 0.0.0.0.
+
 Both switches are IDEMPOTENT: asking for the mode you are already in no-ops.
 The bot (bot_core/images.py) calls this around every generation via
 GPU_SWITCH_URL. scripts/gpu_switch.sh is the manual CLI twin (it prefers this

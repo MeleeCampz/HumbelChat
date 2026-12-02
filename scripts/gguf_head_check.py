@@ -1,4 +1,24 @@
-"""Check a remote GGUF's tensor list (header only) via HTTP range request. Supports v2+v3."""
+"""Read a GGUF file's tensor list — the HEADER only, never the weights.
+
+Run:
+    python3 scripts/gguf_head_check.py <url-or-path> [<more>...]
+    python3 scripts/gguf_head_check.py https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/main/qwen-image-2.1-turbo-Q4_K_M.gguf
+    python3 scripts/gguf_head_check.py "C:\\Models\\model.gguf"      # a local file works too
+
+Why it exists: checking which tensors a candidate image model carries (before
+deciding to load it onto the 4070) used to mean downloading the whole GGUF. This
+asks for a byte range, parses the header, prints architecture / tensor count /
+top-level tensors and stops. Supports GGUF v2 and v3 (the KV order differs).
+
+Safety notes:
+  * it is a NETWORK tool: a Hugging Face URL needs outbound HTTPS, which the
+    sandbox proxy may block — run it on the host.
+  * it asks for at most 32 MB of header. `fetch` REFUSES a server that ignores the
+    Range header (see the 206 check) rather than streaming a 12 GB model into RAM
+    to read its first 32 MB — which is what this script used to do on a host that
+    answered 200 with the whole file.
+  * read-only: prints to stdout, writes nothing.
+"""
 import struct, sys, urllib.request
 
 def fetch(url, start, end):
@@ -6,7 +26,14 @@ def fetch(url, start, end):
         with open(url, "rb") as f: f.seek(start); return f.read(end-start+1)
     req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
     with urllib.request.urlopen(req, timeout=120) as r:
-        return r.read()
+        if r.status != 206:
+            # No Range support (or a redirect that dropped it): the body would be
+            # the ENTIRE model. A header check must never become a full download.
+            raise RuntimeError(
+                f"{url} answered HTTP {r.status}, not 206 Partial Content — the "
+                f"server ignored the Range header, so reading the header would "
+                f"download the whole file. Download it deliberately instead.")
+        return r.read(end - start + 1)
 
 def read_u64(buf, off): return struct.unpack_from("<Q", buf, off)[0]
 def read_str(buf, off):

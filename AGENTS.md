@@ -109,6 +109,14 @@ Two physical cards, two backends — **never mix them up**:
 
 ## Data pipelines (not covered by docs/ — read the PIPELINE.md files)
 
+- **Those PIPELINE.md files, and every tool under `data/`, are gitignored** (`data/`
+  is ignored wholesale), so they live on the owner's machine only — a fresh clone, and
+  a `--clone` sandbox, does NOT have them. They are deliberately that way: both are
+  titled "private — do not publish" and the harvesters carry "PRIVATE TOOL — do not
+  commit or distribute (DDB ToS section V)" in their own headers. Do not un-ignore
+  them to make a task easier. If a pipeline question has to be answered from a clone,
+  ask the owner instead of re-deriving the harvest.
+
 - **D&D book data** (knowledge base sources): pipeline + history in
   `data/book_collection/PIPELINE.md`. Regeneration goes through `collect_books.py`; verify entry
   counts and diffs against a pre-regen backup before regenerating.
