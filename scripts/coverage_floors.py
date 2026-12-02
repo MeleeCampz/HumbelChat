@@ -237,8 +237,11 @@ def main() -> int:
                 # stamping every package made an unlowered floor look conceded.
                 pkg["floor_lowered_reason"] = args.lower
         floors["packages"] = packages
-        FLOORS.write_text(json.dumps(floors, indent=1, ensure_ascii=False) + "\n",
-                          encoding="utf-8")
+        # The style has to match the file as committed. `indent=1, ensure_ascii=False` rewrote all
+        # 276 lines on a re-measure that moved THREE numbers, because every em dash in the evidence
+        # notes changed encoding along with them — an evidence file whose routine update is a
+        # whole-file diff is an evidence file nobody can review (P17 §5).
+        FLOORS.write_text(json.dumps(floors, indent=2) + "\n", encoding="utf-8")
         print(f"\nfloors rewritten: {FLOORS}")
         for line in lowered:
             print(f"  lowered: {line}")

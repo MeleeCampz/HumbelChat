@@ -23,10 +23,12 @@ SCRIPT = ROOT / "scripts" / "coverage_floors.py"
 FLOORS = ROOT / "docs" / "internal" / "quality" / "coverage_floors.json"
 #: the same list [tool.coverage.run] source declares in pyproject.toml
 SOURCE_DIRS = ("bot_core", "commands", "kb", "utils", "config")
-#: P13 §G: `scripts` is in the source set, but only this script is swept — the
-#: rest are named by an omit pattern in pyproject.toml. Kept here so a new script
-#: cannot join the surface (at 0 %) or escape the floor without a test noticing.
-SWEPT_SCRIPTS = ("scripts/gpu_switch_helper.py",)
+#: P13 §G: `scripts` is in the source set, but only these are swept — the rest are
+#: named by an omit pattern in pyproject.toml. Kept here so a new script cannot join
+#: the surface (at 0 %) or escape the floor without a test noticing.
+#: `_rehearsal_space.py` (P17 §3) joins it because it is a shared helper with unit
+#: tests of its own, not a hand-run tool: it is measured where it is used.
+SWEPT_SCRIPTS = ("scripts/gpu_switch_helper.py", "scripts/_rehearsal_space.py")
 
 
 def _report(files: dict[str, tuple[int, int]]) -> str:
@@ -267,3 +269,23 @@ class TestTheRealFloorsFile:
         leaked = [rel for rel in SWEPT_SCRIPTS
                   if any(fnmatch.fnmatch(rel, pat) for pat in omits)]
         assert leaked == [], f"SWEPT_SCRIPTS claims {leaked} is measured, omit says it is not"
+
+
+class TestTheEvidenceFileStaysReviewable:
+    """P17 §5 — a routine `--update` moved three numbers and rewrote all 276 lines, because the
+    writer used `indent=1, ensure_ascii=False` while the committed file was 2-space JSON with the
+    evidence notes' em dashes escaped. An evidence file whose routine update is a whole-file diff is
+    a file nobody reads, and the numbers that actually moved are the point of it."""
+
+    def test_the_committed_file_is_exactly_what_the_writer_writes(self):
+        text = FLOORS.read_text(encoding="utf-8")
+        data = json.loads(text)
+        assert json.dumps(data, indent=2) + "\n" == text, (
+            "the ratchet's writer and the file it rewrites must agree on style, or a re-measure "
+            "that changes nothing produces a whole-file diff")
+
+    def test_the_writer_says_why_its_style_is_fixed(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        assert "json.dumps(floors, indent=2)" in src, "the writer must stay in the file's style"
+        assert "moved THREE numbers" in src or "three numbers" in src.lower(), \
+            "the reason belongs in the code, not only in a commit message"

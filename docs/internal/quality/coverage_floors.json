@@ -1,275 +1,276 @@
 {
- "generated_from": "refactor/message-delivery @ 49b648a (sweep trunk refactor/quality-sweep cut here)",
- "metric": "statement coverage; branch coverage is not enabled in [tool.coverage.run]",
- "notes": [
-  "main.py is NOT in [tool.coverage.run] source; its 72.0% was measured with --cov=main. P10/P12 decision: add `main` to the source list so the floor is enforceable by the normal run.",
-  "P10 note: main.py IS reachable by --cov=main and was measured that way; the package floor now includes the three modules P10 moved code into, so the floor tracks the behaviour rather than the file it used to live in.",
-  "P11 note: the package gained a module (bot_core/image_backend.py, 253 statements moved verbatim out of images.py). Floors for this package are stated for the five-module set; the moved code is measured where it now lives.",
-  "P12 note: scripts/gpu_switch_helper.py is measured (57.3%) but belongs to no package floor — the ratchet prints unassigned files rather than failing, and P13 (scripts/ triage) is where it gets one.",
-  "P12 note: --update no longer overwrites re_measured_by. That field is the EVIDENCE for a floor (how it was established, what moved); a routine re-measure writes `last_verified` instead, and --note replaces the evidence deliberately.",
-  "P12 note: bot_core/channel_delivery.py was listed in BOTH P3_delivery and P8_items_rolls, so its statements were counted twice and a change to it moved two floors at once. P3 owns the module; P8's floor is now measured on the six files it actually changed.",
-  "P12 note: the P11 floor was measured below its record on the P12 tree (92.67 vs 92.80). The floor was raised by covering image_backend.py's unvisited guards (100.0% on that file, 93.6% on the package) rather than by lowering the number — the first package where the ratchet caught a recorded floor that no commit reproduced.",
-  "P12 measurement basis: `python3 -m pytest -q -p no:cacheprovider --cov --cov-report=json:coverage.json` then `python3 scripts/coverage_floors.py --report coverage.json`. Every number in this file is statement coverage over the whole suite with data/ present; a tree without data/ skips 12 vault measurements and measures slightly less."
- ],
- "packages": {
-  "P10_main_lifecycle": {
-   "files": {
-    "bot_core/__init__.py": 100.0,
-    "bot_core/app_command_errors.py": 96.7,
-    "bot_core/command_sync.py": 85.7,
-    "bot_core/contextual_fill.py": 97.2,
-    "bot_core/health.py": 75.0,
-    "commands/registration.py": 77.2,
-    "main.py": 74.0
-   },
-   "floor_pct": 80.9,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 80.86,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 142,
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 742
+  "generated_from": "refactor/message-delivery @ 49b648a (sweep trunk refactor/quality-sweep cut here)",
+  "metric": "statement coverage; branch coverage is not enabled in [tool.coverage.run]",
+  "notes": [
+    "main.py is NOT in [tool.coverage.run] source; its 72.0% was measured with --cov=main. P10/P12 decision: add `main` to the source list so the floor is enforceable by the normal run.",
+    "P10 note: main.py IS reachable by --cov=main and was measured that way; the package floor now includes the three modules P10 moved code into, so the floor tracks the behaviour rather than the file it used to live in.",
+    "P11 note: the package gained a module (bot_core/image_backend.py, 253 statements moved verbatim out of images.py). Floors for this package are stated for the five-module set; the moved code is measured where it now lives.",
+    "P12 note: scripts/gpu_switch_helper.py is measured (57.3%) but belongs to no package floor \u2014 the ratchet prints unassigned files rather than failing, and P13 (scripts/ triage) is where it gets one.",
+    "P12 note: --update no longer overwrites re_measured_by. That field is the EVIDENCE for a floor (how it was established, what moved); a routine re-measure writes `last_verified` instead, and --note replaces the evidence deliberately.",
+    "P12 note: bot_core/channel_delivery.py was listed in BOTH P3_delivery and P8_items_rolls, so its statements were counted twice and a change to it moved two floors at once. P3 owns the module; P8's floor is now measured on the six files it actually changed.",
+    "P12 note: the P11 floor was measured below its record on the P12 tree (92.67 vs 92.80). The floor was raised by covering image_backend.py's unvisited guards (100.0% on that file, 93.6% on the package) rather than by lowering the number \u2014 the first package where the ratchet caught a recorded floor that no commit reproduced.",
+    "P12 measurement basis: `python3 -m pytest -q -p no:cacheprovider --cov --cov-report=json:coverage.json` then `python3 scripts/coverage_floors.py --report coverage.json`. Every number in this file is statement coverage over the whole suite with data/ present; a tree without data/ skips 12 vault measurements and measures slightly less."
+  ],
+  "packages": {
+    "P10_main_lifecycle": {
+      "files": {
+        "bot_core/__init__.py": 100.0,
+        "bot_core/app_command_errors.py": 96.7,
+        "bot_core/command_sync.py": 85.7,
+        "bot_core/contextual_fill.py": 97.2,
+        "bot_core/health.py": 75.0,
+        "commands/registration.py": 77.2,
+        "main.py": 75.8
+      },
+      "floor_pct": 81.5,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 81.5,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 141,
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 762
+    },
+    "P11_image_pipeline": {
+      "files": {
+        "bot_core/image_backend.py": 100.0,
+        "bot_core/image_prompt.py": 93.8,
+        "bot_core/images.py": 89.8,
+        "bot_core/prompt_profile.py": 91.2,
+        "commands/generate_image_command.py": 96.0
+      },
+      "floor_pct": 93.6,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 93.63,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 125,
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 1962
+    },
+    "P13_ops_scripts": {
+      "files": {
+        "scripts/gpu_switch_helper.py": 98.4,
+        "scripts/_rehearsal_space.py": 100.0
+      },
+      "floor_pct": 98.5,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 98.54,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 5,
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 343
+    },
+    "P1_utils": {
+      "files": {
+        "utils/__init__.py": 100.0,
+        "utils/background_tasks.py": 100.0,
+        "utils/channel_queue.py": 100.0,
+        "utils/embed_formatter.py": 90.7,
+        "utils/kb_utils.py": 78.3,
+        "utils/response_splitter.py": 98.0,
+        "utils/timefmt.py": 100.0,
+        "utils/typing_loop.py": 100.0,
+        "utils/url_fetch.py": 85.7
+      },
+      "floor_pct": 91.5,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 91.52,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 80,
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 943
+    },
+    "P2_config": {
+      "files": {
+        "config/__init__.py": 100.0,
+        "config/characters.py": 95.8,
+        "config/settings.py": 100.0
+      },
+      "floor_pct": 98.5,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 98.53,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 5,
+      "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 340
+    },
+    "P3_delivery": {
+      "files": {
+        "bot_core/channel_delivery.py": 95.7,
+        "bot_core/history.py": 88.4,
+        "bot_core/perms_report.py": 89.5,
+        "bot_core/reminders.py": 91.4
+      },
+      "floor_pct": 91.8,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 91.82,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 68,
+      "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 \u00a7K-\u00a7M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 831
+    },
+    "P4_ai": {
+      "files": {
+        "bot_core/agent_loop.py": 94.6,
+        "bot_core/ai_client.py": 91.2,
+        "bot_core/ai_runs.py": 100.0,
+        "bot_core/errors.py": 95.3
+      },
+      "floor_pct": 92.8,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 92.76,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 71,
+      "raised_by": "qa/p4-ai (P4 sweep): floor 88.8 -> 92.7; per-file all four rose (86.5->91.2, 93.7->95.3, 94.3->94.5, 73.1->100.0); see docs/internal/quality/P4_ai.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 980
+    },
+    "P5_sessions": {
+      "files": {
+        "bot_core/session_images.py": 91.6,
+        "bot_core/sessions.py": 87.3,
+        "bot_core/turn_logger.py": 100.0,
+        "bot_core/vault_sync.py": 86.9,
+        "commands/session_commands.py": 87.8
+      },
+      "floor_pct": 88.4,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 88.44,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 219,
+      "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 1894
+    },
+    "P6_kb_index": {
+      "files": {
+        "kb/__init__.py": 100.0,
+        "kb/chunker.py": 86.9,
+        "kb/contextual_gen.py": 88.8,
+        "kb/embedder.py": 88.4,
+        "kb/index.py": 89.1,
+        "kb/lexical.py": 93.5,
+        "kb/reader.py": 83.0,
+        "kb/storage.py": 91.8,
+        "kb/vector_db.py": 81.9
+      },
+      "floor_pct": 87.6,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 87.61,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 278,
+      "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after \u00a7F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 2243
+    },
+    "P7_kb_retrieval": {
+      "files": {
+        "kb/query_rewriter.py": 89.9,
+        "kb/reranker.py": 78.0,
+        "kb/retrievers.py": 81.0,
+        "kb/tools.py": 91.6
+      },
+      "floor_pct": 85.7,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 85.73,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 166,
+      "raised_by": "qa/p7-kb-retrieval (P7 sweep): floor 84.4 -> 85.7; per-file retrievers 78.9->81.0, tools 91.2->91.6, query_rewriter 89.9 and reranker 78.0 unchanged (no defect found in either); see docs/internal/quality/P7_kb_retrieval.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 1163
+    },
+    "P8_items_rolls": {
+      "files": {
+        "bot_core/item_search.py": 96.8,
+        "bot_core/item_state.py": 94.0,
+        "bot_core/item_tables.py": 97.4,
+        "bot_core/roll_buttons.py": 90.7,
+        "commands/item_commands.py": 87.4,
+        "commands/roll_items_command.py": 90.6
+      },
+      "floor_lowered_reason": "P8_items_rolls 92.9 -> 92.3 because bot_core/channel_delivery.py (95.7%) was listed in this package AND in P3_delivery: the same 256 statements were counted twice and inflated P8 by 0.6 points. Nothing in the six files P8 actually owns lost coverage \u2014 93 statements uncovered of 1061, and channel_delivery's own percentage is recorded under P3.",
+      "floor_pct": 92.3,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 92.27,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 82,
+      "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 1061
+    },
+    "P9_commands": {
+      "files": {
+        "commands/__init__.py": 100.0,
+        "commands/ai_command.py": 82.4,
+        "commands/ai_stop_command.py": 100.0,
+        "commands/character_commands.py": 85.4,
+        "commands/clear_history_command.py": 100.0,
+        "commands/help_command.py": 93.3,
+        "commands/kb_commands.py": 88.9,
+        "commands/perms_command.py": 85.0,
+        "commands/sync_command.py": 97.6,
+        "commands/utility_commands.py": 93.5
+      },
+      "floor_lowered_reason": "P9_commands 89.10 -> 89.01 because commands/kb_commands.py (88.84%, 242 statements) was measured by the sweep but listed in NO package floor; assigning it to the package its P9 reply-surface migration landed in grows the measured set 604 -> 846 statements and pulls the average down by 0.09. No file got less covered; the recorded statement count was stale.",
+      "floor_pct": 89.0,
+      "last_verified": {
+        "at": "2026-12-03",
+        "rev": "15fd9f2",
+        "coverage_pct": 89.03,
+        "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
+      },
+      "missing": 93,
+      "raised_by": "qa/p9-commands (P9 sweep): floor 81.5 -> 88.9. Per file: ai_stop_command 0.0->100.0 (no test ever called the handler), sync_command 55.6->97.6, perms_command 65.9->85.0, utility_commands 89.2->93.5, character_commands 82.5->85.4, ai_command 81.8->81.9, help_command 93.2->93.3. Statements 622->604: the package's four private message caps and their hand-written split loops were deleted (\u00a7G). See docs/internal/quality/P9_commands.md",
+      "re_measured_by": "P14 \u00a7E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced \u2014 scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' \u2014 a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
+      "stmts": 848
+    }
   },
-  "P11_image_pipeline": {
-   "files": {
-    "bot_core/image_backend.py": 100.0,
-    "bot_core/image_prompt.py": 93.8,
-    "bot_core/images.py": 89.8,
-    "bot_core/prompt_profile.py": 91.2,
-    "commands/generate_image_command.py": 96.0
-   },
-   "floor_pct": 93.6,
-   "last_verified": {
+  "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
+  "swept_total": {
     "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 93.63,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 125,
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 1962
-  },
-  "P13_ops_scripts": {
-   "files": {
-    "scripts/gpu_switch_helper.py": 98.4
-   },
-   "floor_pct": 98.4,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 98.37,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 5,
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 307
-  },
-  "P1_utils": {
-   "files": {
-    "utils/__init__.py": 100.0,
-    "utils/background_tasks.py": 100.0,
-    "utils/channel_queue.py": 100.0,
-    "utils/embed_formatter.py": 90.7,
-    "utils/kb_utils.py": 78.3,
-    "utils/response_splitter.py": 98.0,
-    "utils/timefmt.py": 100.0,
-    "utils/typing_loop.py": 100.0,
-    "utils/url_fetch.py": 85.7
-   },
-   "floor_pct": 91.5,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 91.52,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 80,
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 943
-  },
-  "P2_config": {
-   "files": {
-    "config/__init__.py": 100.0,
-    "config/characters.py": 95.8,
-    "config/settings.py": 100.0
-   },
-   "floor_pct": 98.5,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 98.53,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 5,
-   "raised_by": "qa/p2-config (P2 sweep): floor 92.8 -> 96.4; see docs/internal/quality/P2_config.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 340
-  },
-  "P3_delivery": {
-   "files": {
-    "bot_core/channel_delivery.py": 95.7,
-    "bot_core/history.py": 88.4,
-    "bot_core/perms_report.py": 89.5,
-    "bot_core/reminders.py": 91.4
-   },
-   "floor_pct": 91.8,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 91.82,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 68,
-   "raised_by": "qa/p3-delivery (P3 sweep): floor 89.2 -> 90.5; per-file all four rose (93.2->93.9, 84.5->86.3, 89.4->89.5, 89.2->91.4); see docs/internal/quality/P3_delivery.md; P8 §K-§M raised channel_delivery 93.9->95.2 (the embed/component caps and safe_text live in this file), package floor 90.5 -> 90.9 with no P3 code change",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 831
-  },
-  "P4_ai": {
-   "files": {
-    "bot_core/agent_loop.py": 94.6,
-    "bot_core/ai_client.py": 91.2,
-    "bot_core/ai_runs.py": 100.0,
-    "bot_core/errors.py": 95.3
-   },
-   "floor_pct": 92.8,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 92.76,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 71,
-   "raised_by": "qa/p4-ai (P4 sweep): floor 88.8 -> 92.7; per-file all four rose (86.5->91.2, 93.7->95.3, 94.3->94.5, 73.1->100.0); see docs/internal/quality/P4_ai.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 980
-  },
-  "P5_sessions": {
-   "files": {
-    "bot_core/session_images.py": 91.6,
-    "bot_core/sessions.py": 87.3,
-    "bot_core/turn_logger.py": 100.0,
-    "bot_core/vault_sync.py": 86.9,
-    "commands/session_commands.py": 87.8
-   },
-   "floor_pct": 88.4,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 88.44,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 219,
-   "raised_by": "qa/p5-sessions (P5 sweep): floor 86.1 -> 87.7; per-file all five rose (90.1->91.5, 85.7->86.3, 82.1->100.0, 86.6->86.9, 85.6->86.8); see docs/internal/quality/P5_sessions.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 1894
-  },
-  "P6_kb_index": {
-   "files": {
-    "kb/__init__.py": 100.0,
-    "kb/chunker.py": 86.9,
-    "kb/contextual_gen.py": 88.3,
-    "kb/embedder.py": 88.4,
-    "kb/index.py": 89.1,
-    "kb/lexical.py": 93.5,
-    "kb/reader.py": 83.0,
-    "kb/storage.py": 91.8,
-    "kb/vector_db.py": 81.9
-   },
-   "floor_pct": 87.6,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 87.56,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 279,
-   "raised_by": "qa/p6-kb-index (P6 sweep): floor 83.9 -> 85.5; baseline re-measured at f608d0d with the current suite = 84.0 (2104 stmts, 336 missing); per-file 85.6->86.9, 79.4->87.8, 80.2->80.3, 87.1->88.1, 93.5 unchanged, 82.9->83.0, 89.9->91.8, 72.8 unchanged; see docs/internal/quality/P6_kb_index.md | re-verified on qa/p7-kb-retrieval after §F moved the BM25 corpus onto KBVectorIndex: vector_db 72.8 -> 75.1, package floor unchanged at 85.5 (no P6 file dropped)",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 2243
-  },
-  "P7_kb_retrieval": {
-   "files": {
-    "kb/query_rewriter.py": 89.9,
-    "kb/reranker.py": 78.0,
-    "kb/retrievers.py": 81.0,
-    "kb/tools.py": 91.6
-   },
-   "floor_pct": 85.7,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 85.73,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 166,
-   "raised_by": "qa/p7-kb-retrieval (P7 sweep): floor 84.4 -> 85.7; per-file retrievers 78.9->81.0, tools 91.2->91.6, query_rewriter 89.9 and reranker 78.0 unchanged (no defect found in either); see docs/internal/quality/P7_kb_retrieval.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 1163
-  },
-  "P8_items_rolls": {
-   "files": {
-    "bot_core/item_search.py": 96.8,
-    "bot_core/item_state.py": 94.0,
-    "bot_core/item_tables.py": 97.4,
-    "bot_core/roll_buttons.py": 90.7,
-    "commands/item_commands.py": 87.4,
-    "commands/roll_items_command.py": 90.6
-   },
-   "floor_lowered_reason": "P8_items_rolls 92.9 -> 92.3 because bot_core/channel_delivery.py (95.7%) was listed in this package AND in P3_delivery: the same 256 statements were counted twice and inflated P8 by 0.6 points. Nothing in the six files P8 actually owns lost coverage — 93 statements uncovered of 1061, and channel_delivery's own percentage is recorded under P3.",
-   "floor_pct": 92.3,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 92.27,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 82,
-   "raised_by": "qa/p8-items-rolls (P8 sweep): floor 89.8 -> 92.7 (89.8 measured over the six files listed before the package; channel_delivery joined the package because the reply-surface budgets the commands needed live there). Per file: item_tables 97.3->97.4, item_state 93.5->94.0, roll_buttons 89.3->90.7, item_search 96.8 unchanged, item_commands 79.9->87.4, roll_items_command 88.6->90.6, channel_delivery 93.9->95.2. See docs/internal/quality/P8_items_rolls.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 1061
-  },
-  "P9_commands": {
-   "files": {
-    "commands/__init__.py": 100.0,
-    "commands/ai_command.py": 82.4,
-    "commands/ai_stop_command.py": 100.0,
-    "commands/character_commands.py": 85.4,
-    "commands/clear_history_command.py": 100.0,
-    "commands/help_command.py": 93.3,
-    "commands/kb_commands.py": 88.9,
-    "commands/perms_command.py": 85.0,
-    "commands/sync_command.py": 97.6,
-    "commands/utility_commands.py": 93.5
-   },
-   "floor_lowered_reason": "P9_commands 89.10 -> 89.01 because commands/kb_commands.py (88.84%, 242 statements) was measured by the sweep but listed in NO package floor; assigning it to the package its P9 reply-surface migration landed in grows the measured set 604 -> 846 statements and pulls the average down by 0.09. No file got less covered; the recorded statement count was stale.",
-   "floor_pct": 89.0,
-   "last_verified": {
-    "at": "2026-12-02",
-    "rev": "a18ef84",
-    "coverage_pct": 89.03,
-    "command": "-m pytest -q -p no:cacheprovider --cov --cov-report=json:/c/Repos/GitHub_Me/HumbelChat/coverage.json"
-   },
-   "missing": 93,
-   "raised_by": "qa/p9-commands (P9 sweep): floor 81.5 -> 88.9. Per file: ai_stop_command 0.0->100.0 (no test ever called the handler), sync_command 55.6->97.6, perms_command 65.9->85.0, utility_commands 89.2->93.5, character_commands 82.5->85.4, ai_command 81.8->81.9, help_command 93.2->93.3. Statements 622->604: the package's four private message caps and their hand-written split loops were deleted (§G). See docs/internal/quality/P9_commands.md",
-   "re_measured_by": "P14 §E (typing pass): floors re-measured after the mypy-strict fixes. Two independent causes, both measured: (1) new tests for guards the typing pass introduced — scripts/gpu_switch_helper.py unreadable-answer paths (+13 tests), bot_core/image_backend.py a 200 with no payload, kb/contextual_gen.py an async reembed_contextualized() (the production shape, never run through the fill before), bot_core/session_images.py the None-channel guard, bot_core/sessions.py the named legacy sorter; (2) pyproject gained [tool.coverage.report].exclude_lines for 'if TYPE_CHECKING:' and '# pragma: no cover' — a dozen lines the code already marked unreachable were being counted as gaps, so every package carrying one moved up without a line of behaviour changing.",
-   "stmts": 848
+    "baseline_at_c8c3f1d": {
+      "missing": 1506,
+      "pct": 88.3,
+      "stmts": 12837
+    },
+    "missing": 1364,
+    "note": "bot_core + commands + kb + utils + config + main + scripts/gpu_switch_helper.py (P13 \u00a7G added the scripts half; the offline probes under scripts/ are named in [tool.coverage.run] omit), statement coverage, 2286 tests on qa/p13-scripts. The rise from 89.1 is the 287-statement helper joining at 97.9 %.",
+    "pct": 89.71,
+    "rev": "9afcbb8",
+    "stmts": 13262
   }
- },
- "rule": "a package's floor may only rise across the sweep; any drop needs written justification in its findings doc",
- "swept_total": {
-  "at": "2026-12-02",
-  "baseline_at_c8c3f1d": {
-   "missing": 1506,
-   "pct": 88.3,
-   "stmts": 12837
-  },
-  "missing": 1364,
-  "note": "bot_core + commands + kb + utils + config + main + scripts/gpu_switch_helper.py (P13 §G added the scripts half; the offline probes under scripts/ are named in [tool.coverage.run] omit), statement coverage, 2286 tests on qa/p13-scripts. The rise from 89.1 is the 287-statement helper joining at 97.9 %.",
-  "pct": 89.71,
-  "rev": "9afcbb8",
-  "stmts": 13262
- }
 }
