@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the repository's typing promise in one command (quality sweep P14 §E).
+r"""Run the repository's typing promise in one command (quality sweep P14 §E).
 
 Usage: python3 scripts/type_gate.py            # the canonical gate
        python3 scripts/type_gate.py --explain  # the gate + the invocations that DISAGREE
@@ -8,8 +8,32 @@ Usage: python3 scripts/type_gate.py            # the canonical gate
 WHAT THE GATE IS
 ----------------
 `mypy bot_core commands kb utils config main.py` under this project's pyproject config,
-which sets `strict = true` globally. As of P14 §E that command reports **0 errors over 66 production source files**, and because the strictness is global rather than a list of
-favouritism, a partial invocation (`mypy bot_core/sessions.py`) is held to the same bar.
+which sets `strict = true` globally. As of P14 §E that command reports **0 errors over 66 production source files** on the
+interpreter the sweep was written on (Python 3.14 — and clean again with
+`--python-version=3.12`, the deployment's version), and because the strictness is global rather
+than a list of favouritism, a partial invocation (`mypy bot_core/sessions.py`) is held to the same
+bar.
+
+WHAT A NUMBER HERE MEANS (P17 §1, measured on the deployment host, 2026-12-02)
+-----------------------------------------------------------------------------
+Two facts a reader of a verdict needs, and this script used to say neither:
+
+  * **A verdict used to be mypy's exit status, not a count.** `verdict: 1 error(s)` came from `code`,
+    and mypy exits 1 for one error, for a hundred, AND for `/usr/bin/python: No module named mypy`.
+    That is what happened on the host: `gate.json` records `type_gate FAIL — verdict: 1 error(s)` at
+    **0.11 s** — no run over 66 files finishes in a tenth of a second — and `mypy312.log` records the
+    interpreter's own answer, `…\Python312\python.exe: No module named mypy`. The host's static gate
+    has therefore NEVER been measured; it reported a missing tool as a finding about the code.
+    Since P17 §1 the verdict quotes the count mypy itself printed, and a missing mypy gets its own
+    status (`NO_TOOL_EXIT = 4`) so a caller can tell "no tool here" from "N errors" — which is what
+    `scripts/host_gate.py` turns into a SKIP.
+  * **The interpreter changes the answer, so a verdict has to name one.** This script's "clean" was
+    measured on Python 3.14; the deployment runs 3.12 (`Dockerfile: python:3.12-slim`). Re-running the
+    canonical gate here with `--python-version=3.12` is also clean, so nothing so far disagrees —
+    but the host has never had mypy installed (`requirements.txt` carries the runtime set; mypy,
+    pytest and ruff are in `pyproject [project.optional-dependencies].dev`), so the comparison is an
+    assumption until `pip install -e .[dev]` is run there. `scripts/host_gate.py` prints the
+    interpreter in its banner, warns when it is not 3.12, and reports which dev tools are present.
 
 Before P14 §E the same command reported 68 errors and the config carried a hand-written
 list of three "strict" modules while 38 more modules were already strict-clean and none of
@@ -39,6 +63,7 @@ code is mypy's, so it can be the thing a CI step runs.
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 
@@ -67,6 +92,35 @@ def _run(args: list[str]) -> tuple[int, str]:
     return proc.returncode, out.strip()
 
 
+NO_TOOL_EXIT = 4
+"""Exit status meaning "there is no mypy here", which is not the same report as "there are errors".
+`scripts/host_gate.py` turns it into a SKIP with a reason instead of a FAIL with a number."""
+
+
+def _verdict(code: int, out: str) -> tuple[str, int]:
+    """What mypy actually found, said as a count mypy itself printed.
+
+    Until P17 §1 this line was `f"{code} error(s)"` — mypy's EXIT STATUS. mypy exits 1 for one error
+    and for a hundred, so the sweep's headline number was a category, not a count, and a missing mypy
+    (`python -m mypy` -> "No module named mypy", exit 1) came out as "verdict: 1 error(s)". That is
+    what the host run of `scripts/host_gate.py` reported on 2026-12-02 for an interpreter that had no
+    mypy installed at all.
+    """
+    if "No module named mypy" in out or "No module named 'mypy'" in out:
+        return ("mypy is not installed in this interpreter — the sweep's pinned tools come from "
+                "`pip install -e .[dev]` (mypy==2.3.1)", NO_TOOL_EXIT)
+    if code == 0:
+        return ("clean", 0)
+    found = re.search(r"Found (\d+) errors?", out)
+    if found:
+        return (f"{found.group(1)} error(s)", code)
+    if "SUCCESS" in out or "no issues found" in out:
+        return ("clean", 0)
+    # Exit 2 is a usage error, 3 is mypy's own fatal error, and neither is a count of type errors.
+    return (f"mypy exited {code} without printing a verdict (usage or fatal error — NOT a count of "
+            "type errors)", code or 1)
+
+
 def _tail(out: str, n: int = 12) -> str:
     lines = [ln for ln in out.splitlines() if ln.strip()]
     if len(lines) <= n:
@@ -88,21 +142,22 @@ def main(argv: list[str] | None = None) -> int:
     targets = args.target or CANONICAL_TARGETS
     print(f"mypy {' '.join(targets)}   (project config: strict = true globally)")
     code, out = _run(targets)
+    verdict, status = _verdict(code, out)
     if not args.quiet:
         print(_tail(out))
-    print(f"verdict: {'clean' if code == 0 else f'{code} error(s)'}")
+    print(f"verdict: {verdict}")
 
     if args.explain:
         print("\ninvocations that answer differently (measured, not assumed):")
         for extra, why in MEASURED_ALTERNATIVES:
             c, o = _run([*extra, *targets])
-            verdict = "clean" if c == 0 else f"{c} error(s)"
-            print(f"  mypy {' '.join(extra)} {' '.join(targets)} -> {verdict}")
+            v, _ = _verdict(c, o)
+            print(f"  mypy {' '.join(extra)} {' '.join(targets)} -> {v}")
             print(f"    why: {why}")
         print("  mypy scripts -> out of scope by written override; "
               "scripts/gpu_switch_helper.py is strict on its own")
 
-    return code
+    return status
 
 
 if __name__ == "__main__":

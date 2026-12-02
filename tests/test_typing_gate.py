@@ -169,3 +169,56 @@ class TestP14FixesStayFixed:
         with pytest.raises(Exception, match="expected a JSON object"):
             h._image_status(strict=True)
 
+
+
+class TestTheVerdictIsTheInstrument:
+    """P17 §1 — what the verdict LINE means, measured against mypy's own words.
+
+    The wrapper used to print mypy's EXIT STATUS as the verdict. mypy exits 1 for one error and for a
+    hundred, and it also exits 1 when it is not installed (`/usr/bin/python: No module named mypy`),
+    so the sweep's headline number was a category. That is how the host run of 2026-12-02 came to
+    report "verdict: 1 error(s)" on an interpreter that had no mypy in it at all.
+    """
+
+    def test_the_count_is_mypys_count_not_its_exit_status(self):
+        out = "\n".join(f"bot_core/m{i}.py:1: error: bad  [misc]" for i in range(7)) + \
+            "\nFound 7 errors in 7 files (checked 66 source files)"
+        verdict, status = tg._verdict(1, out)
+        assert verdict == "7 error(s)", verdict
+        assert status == 1, "the process still fails, but the NUMBER is mypy's"
+
+    def test_a_clean_run_says_clean(self):
+        assert tg._verdict(0, "Success: no issues found in 66 source files") == ("clean", 0)
+
+    def test_a_missing_mypy_is_never_reported_as_a_type_error(self):
+        verdict, status = tg._verdict(1, "/usr/bin/python3: No module named mypy")
+        assert "not installed" in verdict and "mypy==2.3.1" in verdict, verdict
+        assert status == tg.NO_TOOL_EXIT, "a distinct status, so a caller can call it a SKIP"
+
+    def test_a_usage_or_fatal_error_is_said_to_be_one(self):
+        """Exit 2/3 are not counts either. Saying "N error(s)" for them would invent a measurement."""
+        verdict, status = tg._verdict(2, "usage: mypy [-p] [-v] …\nmypy: error: unrecognized argument")
+        assert "NOT a count of type errors" in verdict and status == 2, verdict
+
+    def test_the_printed_verdict_is_the_measured_one(self, monkeypatch, capsys):
+        monkeypatch.setattr(tg, "_run",
+                            lambda args: (1, "Found 7 errors in 3 files (checked 66 source files)"))
+        code = tg.main(["--quiet"])
+        out = capsys.readouterr().out
+        assert "verdict: 7 error(s)" in out, out
+        assert code == 1
+
+    def test_the_missing_tool_shape_reaches_the_console_as_itself(self, monkeypatch, capsys):
+        monkeypatch.setattr(tg, "_run", lambda args: (1, "No module named mypy"))
+        code = tg.main(["--quiet"])
+        out = capsys.readouterr().out
+        assert "not installed" in out and code == tg.NO_TOOL_EXIT, out
+
+    def test_the_header_says_which_interpreter_answered_and_what_the_host_actually_ran(self):
+        """P17 §1: the host's "1 error(s)" was `No module named mypy` (gate.json: 0.11 s; mypy312.log),
+        not a type error. A header that claims a clean tree without naming its interpreter — or that
+        reports a measurement the host never made — is what let that pass as a finding."""
+        doc = (REPO / "scripts" / "type_gate.py").read_text(encoding="utf-8")
+        assert "The interpreter changes the answer" in doc
+        assert "No module named mypy" in doc, "the host's actual answer belongs in the gate's header"
+        assert "0.11 s" in doc, "the timing that proves it never ran is the evidence; keep it"
