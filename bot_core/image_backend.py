@@ -35,7 +35,8 @@ import time
 from typing import Any, Callable
 
 import httpx
-from openai import APIStatusError, AsyncOpenAI
+from openai import (APIConnectionError, APIStatusError, APITimeoutError,
+                   AsyncOpenAI)
 
 from config.settings import (
     GPU_HEAL_ON_START,
@@ -424,6 +425,22 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
             log.info("image generated in %.1f s (%d bytes)",
                      time.monotonic() - t0, len(png))
             return png
+        except APITimeoutError as e:
+            # The SDK's own read timeout (its client timeout is the same
+            # IMAGE_GEN_TIMEOUT_S, so this usually beats asyncio.wait_for).
+            # Reported in this module's own error type, deliberately NOT retried:
+            # a job that hung for the full timeout is not fixed by trying again
+            # immediately, and a retry would double the time the 4070 is held out
+            # of rag mode. It matters most for the batch, where the escape used to
+            # abort every remaining moment (see generate_images).
+            raise ImageGenError(
+                f"image backend did not answer in time ({e.__class__.__name__})") from e
+        except APIConnectionError as e:
+            raise ImageGenError(
+                f"image backend did not answer ({e.__class__.__name__})") from e
+        except asyncio.TimeoutError as e:
+            raise ImageGenError(
+                f"image generation timed out after {IMAGE_GEN_TIMEOUT_S:.0f}s") from e
         except (APIStatusError, ImageGenError) as e:
             transient = (
                 isinstance(e, APIStatusError) and e.status_code is not None
@@ -565,7 +582,7 @@ async def generate_images(
     prompts: list[str],
     size: int | None = None,
     on_phase: Callable[[str], Any] | None = None,
-) -> list[bytes | ImageGenError]:
+) -> list[bytes | Exception]:
     """Batch variant of :func:`generate_image` (#69): paint every prompt in
     ONE image-mode window — switch + load once, paint all while the image
     model is resident (a single failure does NOT abort the rest), switch
@@ -575,9 +592,11 @@ async def generate_images(
     selection + rewriting need rag mode live).  ``on_phase`` is awaited with
     ``"loading"`` only when an actual switch/load happens, then
     ``"painting i/n"`` per image.  Returns one entry per prompt, in order:
-    PNG bytes or the exception that killed it (:class:`ImageGenError` or a
-    non-transient :class:`APIStatusError` — both are reported per image so
-    ONE bad moment never aborts the rest of the batch).
+    PNG bytes or the exception that killed it — a :class:`ImageGenError` for
+    every backend/state failure this module reports, a
+    non-transient :class:`APIStatusError` for a 4xx the backend itself
+    rejected. Reported per image, so ONE bad moment never aborts the rest of
+    the batch and every image that did paint is still delivered.
 
     An EMPTY batch is a true no-op — no mode switch is paid for nothing.
     """
@@ -596,7 +615,15 @@ async def generate_images(
                 await emit_phase(on_phase, f"painting {i}/{total}")
                 try:
                     results.append(await _generate_one(client, prompt, side))
-                except (ImageGenError, APIStatusError) as exc:
+                except Exception as exc:  # noqa: BLE001 — the per-image promise
+                    # below is the whole point of the batch: ONE bad moment must
+                    # not abort the rest. A narrower catch made it a promise about
+                    # some failures: an APIConnectionError (Studio down /
+                    # connection reset) or a timeout escaped here, out of
+                    # generate_images, and the images already painted in this
+                    # window were never delivered either — delivery happens after
+                    # the batch returns. CancelledError is a BaseException and
+                    # still propagates: a cancelled /ai stop stays a stop.
                     log.error("batch image %d/%d failed: %s", i, total, exc, exc_info=True)
                     results.append(exc)
             _stamp_painting_window()

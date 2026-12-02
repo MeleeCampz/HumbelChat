@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import openai
 import pytest
 
 import bot_core.image_backend as B
@@ -274,3 +276,81 @@ class TestNonJsonResponses:
 
 
 # ── §E one bad moment must not abort the batch (the documented promise) ──
+class TestTransportFailureIsPerImage:
+    class Client:
+        """An image client whose generate() fails in a chosen way, per call."""
+
+        def __init__(self, errors: list[Exception | None]) -> None:
+            self.errors = errors
+            self.calls = 0
+            outer = self
+
+            class _Images:
+                async def generate(self, **kw: Any):
+                    err = (outer.errors[outer.calls]
+                           if outer.calls < len(outer.errors) else None)
+                    outer.calls += 1
+                    if err is not None:
+                        raise err
+                    return SimpleNamespace(
+                        data=[SimpleNamespace(b64_json="Zm9v")])  # "foo"
+
+            self.images = _Images()
+
+    async def test_a_connection_failure_kills_one_image_not_the_batch(self, card,
+                                                                       monkeypatch):
+        card["server"].loaded = True   # model already resident: no load to pay
+        monkeypatch.setattr(B, "_image_client", lambda: self.Client(
+            [openai.APIConnectionError(request=_REQ), None]))
+        results = await B.generate_images(["first moment", "second moment"])
+        assert len(results) == 2, (
+            f"the batch aborted after one transport failure: {[type(r).__name__ for r in results]}")
+        assert isinstance(results[0], Exception) and results[1] == b"foo"
+
+    async def test_a_hung_generation_is_reported_as_an_image_error(self, card,
+                                                                    monkeypatch):
+        async def hang(**kw: Any):
+            # never returns — wait_for must be the thing that ends it (the card
+            # fixture patches asyncio.sleep, so a sleep here would not hang)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(B, "IMAGE_GEN_TIMEOUT_S", 0.05)
+        client = self.Client([])
+        client.images.generate = hang                      # type: ignore[method-assign]
+        with pytest.raises(B.ImageGenError) as got:
+            await B._generate_one(client, "p", 1024)
+        assert "timed out" in str(got.value), str(got.value)
+
+    async def test_the_sdk_timeout_reaches_the_batch_as_a_failure_line(self, card,
+                                                                       monkeypatch):
+        card["server"].loaded = True
+        err = openai.APITimeoutError(request=_REQ)
+        monkeypatch.setattr(B, "_image_client", lambda: self.Client([err, None]))
+        results = await B.generate_images(["moment one", "moment two"])
+        assert len(results) == 2
+        assert isinstance(results[0], B.ImageGenError), type(results[0]).__name__
+
+    def test_the_batch_promises_one_entry_per_prompt(self):
+        """The documented contract, in the annotation too: a per-image failure is
+        reported per image, and it is not always an ImageGenError."""
+        import typing
+        hints = typing.get_type_hints(B.generate_images)
+        returned = hints["return"]
+        assert getattr(returned, "__args__", ()) == (bytes | Exception,), (
+            f"generate_images is annotated {returned} but returns whatever the "
+            "backend raised")
+
+
+class TestNoSilentHalfSwitch:
+    async def test_a_helper_that_cannot_be_reached_is_an_image_error(self, card):
+        card["server"].helper_down = True
+        with pytest.raises(B.ImageGenError, match="gpu-switch helper unreachable"):
+            await B._switch_gpu_mode("rag")
+
+    async def test_heal_on_start_survives_an_unreachable_helper(self, card, logs):
+        card["server"].helper_down = True
+        await B.heal_gpu_mode_on_start()       # must not raise out of startup
+        assert any("startup GPU heal failed" in r.getMessage() for r in logs), \
+            [r.getMessage() for r in logs]
+
+
