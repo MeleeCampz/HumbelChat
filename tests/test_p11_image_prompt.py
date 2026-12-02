@@ -7,6 +7,7 @@ is never told about is a defect the pipeline walks straight into again.
 from __future__ import annotations
 
 import logging
+import typing
 from typing import Any
 
 import pytest
@@ -120,3 +121,17 @@ class TestEntityAlreadyPainted:
                             entities=["Nobody At All"])
         got = ip.lint_plan(plan, FOX, request_text="paint Nobody At All on the road")
         assert not [f for f in got if f.code == "entity_named_not_painted"], [f.code for f in got]
+
+
+class TestTypeSurfaceIsReal:
+    """The annotations in this module are documentation a caller can rely on.
+    `from __future__ import annotations` only hides that Sequence and Iterable
+    were never imported — the first typing.get_type_hints() call on any of these
+    signatures raises NameError."""
+
+    @pytest.mark.parametrize("fn", [
+        ip.compose_prompt, ip.lint_plan, ip.verify_look, ip.match_anchor,
+        ip.prompt_budget,
+    ])
+    def test_a_public_annotation_resolves(self, fn):
+        typing.get_type_hints(fn)

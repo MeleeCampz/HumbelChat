@@ -33,7 +33,7 @@ import json
 import logging
 import re
 
-from bot_core import prompt_profile
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
