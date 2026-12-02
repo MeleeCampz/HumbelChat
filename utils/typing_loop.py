@@ -1,9 +1,12 @@
 """Typing-indicator task for long-pending AI responses."""
 from __future__ import annotations
 import asyncio
+import logging
 from typing import Any
 
 import discord
+
+log = logging.getLogger(__name__)
 
 # Discord's own "is typing…" indicator EXPIRES 10 s after a send_typing POST,
 # which is why discord.py's context-manager form re-sends every 5 s. Sending at
@@ -53,6 +56,14 @@ async def typing_loop_task(channel: Any, duration_sec: float | None = 30) -> Non
         except discord.NotFound:
             # Channel gone — nothing to signal on.
             break
-        except Exception:
-            pass  # transient transport hiccup — retry at the next interval
+        except Exception as exc:  # noqa: BLE001 — retried at the next interval
+            # P14 §B6: retrying is the documented behaviour (a transient transport
+            # hiccup must not end the indicator before the reply lands), but a typing
+            # indicator that never appears is invisible from Discord — the log is the
+            # only place it exists. It used to say nothing at all, so "the bot never
+            # shows typing" had no observable cause.
+            log.debug(
+                "typing indicator send failed (%s: %s) — retrying in %.1f s",
+                type(exc).__name__, exc, _TYPING_INTERVAL_S,
+            )
         await asyncio.sleep(_TYPING_INTERVAL_S)

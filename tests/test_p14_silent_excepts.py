@@ -280,3 +280,39 @@ class TestB3CacheValidityFallbackIsStated:
         assert isinstance(current, bool)
 
 
+class TestB6TypingIndicatorFailureIsRetriedInWords:
+    class _FlakyChannel:
+        def __init__(self, failures: int) -> None:
+            self.calls = 0
+            self.failures = failures
+
+        async def typing(self) -> None:
+            self.calls += 1
+            if self.calls <= self.failures:
+                raise RuntimeError("429 rate limited")
+
+    async def test_a_failing_typing_send_is_logged(self, monkeypatch, caplog):
+        monkeypatch.setattr(typing_loop, "_TYPING_INTERVAL_S", 0.01)
+        ch = self._FlakyChannel(failures=2)
+        with caplog.at_level(logging.DEBUG, logger="utils.typing_loop"):
+            await typing_loop.typing_loop_task(ch, duration_sec=0.08)
+
+        assert ch.calls >= 2, "the loop must keep retrying"
+        msgs = _records(caplog, logging.DEBUG, "utils.typing_loop")
+        assert msgs, "the indicator never appeared and the log never mentioned it"
+
+    async def test_cancellation_still_ends_cancelled(self, monkeypatch):
+        """The logging must not re-swallow CancelledError (P3 #24)."""
+        monkeypatch.setattr(typing_loop, "_TYPING_INTERVAL_S", 0.01)
+        ch = self._FlakyChannel(failures=0)
+
+        class Hanging:
+            async def typing(self) -> None:
+                await asyncio.sleep(5)
+
+        task = asyncio.create_task(typing_loop.typing_loop_task(Hanging(), duration_sec=None))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ch.calls == 0
