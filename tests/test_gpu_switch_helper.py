@@ -7,7 +7,16 @@ helper-function level. What is under test is the SWITCH LOGIC itself:
   * an image-mode switch is REFUSED before tearing RAG down when the image
     backend is unreachable (the 4070 must never end up with both services
     stopped by a failed switch),
-  * GET /mode state reporting stays alive even when Studio is down.
+  * GET /mode state reporting stays alive even when Studio is down,
+  * P13 §B — the HTTP surface itself: what a malformed body does, what a refusal
+    costs, what a non-JSON sidecar answer means, how many failed status reads
+    before the load wait gives up,
+  * P13 §C — the request paths run for real over loopback (docker TCP transport,
+    the Studio status read with its API key, the entrypoint booted as a service),
+  * P13 §D — the contract with the files around it: docker-compose.yml's published
+    port and container names, scripts/gpu_switch.sh's default, .env.example's
+    documented defaults. Those three are separate files and nothing but this test
+    keeps them the same numbers.
 """
 from __future__ import annotations
 
@@ -15,6 +24,7 @@ import io
 import json
 import logging
 import os
+import re
 import urllib.error
 import sys
 import time
@@ -985,3 +995,66 @@ class TestModelLoadGuards:
     def test_a_post_to_any_other_path_is_a_404(self, _fake_env):
         req, escape = _drive("POST", path="/mode/", body=b'{"mode": "rag"}')
         assert escape is None and req.codes == [404], (escape, req.codes)
+
+
+class TestComposeContract:
+    """The helper's OTHER half — its container's name, its listening port, the host
+    port the CLI talks to — is written in three files that nothing kept in step:
+    docker-compose.yml, scripts/gpu_switch.sh and the helper's own defaults. A
+    rename in one was a silent "helper unreachable" or a switch that starts
+    nothing. These read the files as text (no YAML dependency added to the suite)."""
+
+    ROOT = Path(__file__).resolve().parent.parent
+    HELPER_SRC = (ROOT / "scripts" / "gpu_switch_helper.py").read_text(encoding="utf-8")
+    COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    CLI = (ROOT / "scripts" / "gpu_switch.sh").read_text(encoding="utf-8")
+    ENV_EXAMPLE = (ROOT / ".env.example").read_text(encoding="utf-8")
+
+    def _service_block(self, name: str) -> str:
+        m = re.search(rf"^  {name}:\n((?:    .*\n|\n)*)", self.COMPOSE, re.M)
+        assert m, f"service {name} not found in docker-compose.yml"
+        return m.group(1)
+
+    def test_the_host_port_the_cli_uses_is_the_port_compose_publishes(self):
+        block = self._service_block("gpu-switch")
+        mapping = re.search(r'-\s*"127\.0\.0\.1:\$\{HOST_GPU_SWITCH_PORT:-(\d+)\}:8080"', block)
+        assert mapping, f"gpu-switch ports not wired to HOST_GPU_SWITCH_PORT:\n{block}"
+        compose_default = mapping.group(1)
+        cli = re.search(r"HOST_GPU_SWITCH_PORT:-(\d+)", self.CLI)
+        assert cli, "scripts/gpu_switch.sh does not read HOST_GPU_SWITCH_PORT with a default"
+        assert cli.group(1) == compose_default, \
+            f"the CLI defaults to :{cli.group(1)}, compose publishes :{compose_default}"
+        documented = re.search(r"^#?HOST_GPU_SWITCH_PORT=(\d+)", self.ENV_EXAMPLE, re.M)
+        assert documented and documented.group(1) == compose_default, \
+            ".env.example documents a different default than compose uses"
+
+    def test_the_container_port_compose_maps_is_the_port_the_helper_listens_on(self):
+        block = self._service_block("gpu-switch")
+        container_port = re.search(r':(\d+)"\s*$', block.split("ports:")[1].split("healthcheck")[0],
+                                   re.M).group(1)
+        helper_default = re.search(r'os\.getenv\("PORT",\s*"(\d+)"\)', self.HELPER_SRC)
+        assert helper_default and helper_default.group(1) == container_port, \
+            f"compose maps container port {container_port}, the helper listens on " \
+            f"{helper_default.group(1) if helper_default else '?'}"
+        # …and the healthcheck probes that same internal port, not the host one.
+        probe = re.search(r"urlopen\('http://127\.0\.0\.1:(\d+)/mode'", block)
+        assert probe and probe.group(1) == container_port, \
+            f"the healthcheck probes :{probe.group(1) if probe else '?'}, compose maps :{container_port}"
+
+    def test_the_container_names_the_helper_starts_are_the_ones_compose_creates(self):
+        """A compose `container_name:` rename leaves the helper start/stop-ing a
+        name that does not exist, and its own logs then claim a mode it did not set."""
+        # Read the DEFAULTS out of the source: the autouse fixture in this file
+        # rebinds h.RERANKER/h.EMBEDDER to short names, and a compose contract is
+        # about what the helper does when the variable is unset.
+        defaults = dict(re.findall(r'(RERANKER|EMBEDDER) = os\.getenv\("[A-Z_]+", "([^"]+)"\)', self.HELPER_SRC))
+        assert set(defaults) == {"RERANKER", "EMBEDDER"}, defaults
+        names = set(re.findall(r"container_name:\s*(\S+)", self.COMPOSE))
+        for var, default in defaults.items():
+            assert default in names, (
+                f"the helper's {var} default {default!r} is not a container compose creates "
+                f"({sorted(n for n in names if 'rerank' in n or 'embed' in n)})")
+        documented = dict(re.findall(r"^#?(RERANKER_CONTAINER|EMBEDDER_CONTAINER)=(\S+)",
+                                     self.ENV_EXAMPLE, re.M))
+        assert documented.get("RERANKER_CONTAINER") == defaults["RERANKER"], documented
+        assert documented.get("EMBEDDER_CONTAINER") == defaults["EMBEDDER"], documented

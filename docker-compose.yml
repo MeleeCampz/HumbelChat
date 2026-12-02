@@ -56,7 +56,11 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./scripts:/app/scripts:ro
     ports:
-      - "127.0.0.1:8082:8080"
+      # The host port is the one scripts/gpu_switch.sh talks to (it reads
+      # HOST_GPU_SWITCH_PORT with the same default), so the mapping substitutes
+      # it: a hardcoded 8082 next to a variable the CLI honours meant setting
+      # the variable moved the CLI and left the service where it was.
+      - "127.0.0.1:${HOST_GPU_SWITCH_PORT:-8082}:8080"
     healthcheck:
       # GET /mode serializes behind a live switch (helper lock), so during a
       # long switch the probe can time out — 'unhealthy' mid-switch is
