@@ -213,3 +213,45 @@ class TestWhoTheRequestNamed:
         users = self._users(client)
         assert any("Search the vault for each one NOW" in u for u in users), \
             "a named NPC with no verified appearance must still be chased"
+
+class TestALegacyAnchorBlobIsSplitAsText:
+    """P14 §E: `Anchor.clauses_for()` handed `_split` a LIST for a legacy (untyped)
+    Visual Anchor — `[self.blob]` instead of `self.blob`. `_split` walks its argument
+    character by character, so a list is iterated by ITEMS: the whole anchor came back
+    as ONE clause. With `scrub` on, `has_negation()` then saw the entire description as
+    a single clause, and any sheet line containing "no …" or "without …" had its whole
+    description reported as a negation and dropped — the shape the 2026-11-24 incident
+    recorded as "the WHOLE description cut", reached here by a type error instead of by
+    a rule. A legacy anchor still parses as an opaque blob (P12), so this is a live
+    shape, not a hypothetical one.
+    """
+
+    BLOB = "no cloak, a wide brim hat and a revolver"
+
+    def test_only_the_negated_clause_is_dropped(self):
+        a = ip.Anchor(name="Boss Frey", blob=self.BLOB)
+        out, dropped = a.clauses_for({}, scrub=True)
+        assert dropped == ["no cloak"], dropped
+        assert out["outfit"] == ["a wide brim hat and a revolver"], out
+
+    def test_the_painted_line_is_not_the_whole_blob_as_one_clause(self):
+        a = ip.Anchor(name="Boss Frey", blob=self.BLOB)
+        out, _dropped = a.clauses_for({}, scrub=True)
+        # Before the fix: one clause of 36 chars, negation-detected, whole line gone.
+        assert all("," not in c for c in out["outfit"]), out["outfit"]
+
+    def test_a_typed_anchor_is_unchanged_by_the_fix(self):
+        a = ip.Anchor(name="Colum", fields={"outfit": "no cloak; a waxed coat"})
+        out, dropped = a.clauses_for({}, scrub=True)
+        assert dropped == ["no cloak"], dropped
+        assert out["outfit"] == ["a waxed coat"], out
+
+    def test_split_now_refuses_a_list_instead_of_gluing_it(self):
+        # The guard is the point: the mis-split was silent.
+        with pytest.raises(TypeError) as caught:
+            ip._split(["a cloak", "a hat"])
+        msg = str(caught.value)
+        assert "expects a string" in msg and "list of 2 item" in msg, msg
+
+    def test_empty_and_none_are_still_empty(self):
+        assert ip._split("") == [] and ip._split(None) == []

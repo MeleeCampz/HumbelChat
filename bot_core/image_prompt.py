@@ -196,7 +196,7 @@ def _scrub(clause: str) -> str:
 
     # 1. "fluffy blue-grey feather coloration only (no hair on the head)" — the
     #    denial is a side remark; the description it hangs on is paintable.
-    def repl(m: re.Match) -> str:
+    def repl(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
         return f"({inner})" if inner and not has_negation(inner) else ""
 
@@ -237,6 +237,16 @@ def _split(text: str) -> list[str]:
     out: list[str] = []
     buf: list[str] = []
     depth = 0
+
+    # P14 §E: the loop below is `for ch in text`, so a non-str argument is not a crash —
+    # it iterates ITEMS and the function returns the pieces glued together as one clause.
+    # That silent shape is what the [self.blob] call site above was doing to every legacy
+    # anchor. A list is now a loud error instead of a mis-split.
+    if isinstance(text, (list, tuple, set)):
+        raise TypeError(
+            f"_split expects a string; got {type(text).__name__} of {len(text)} item(s) — "
+            f"{text!r} — join it into one string before splitting."
+        )
 
     def emit(piece: str) -> None:
         piece = piece.strip(" .")
@@ -404,7 +414,7 @@ def _named_in_request(entry: str, request_text: str) -> bool:
 
 
 
-def verify_look(figure: Figure, read_paths: Sequence[str] | None,
+def verify_look(figure: Figure, read_paths: Iterable[str] | None,
                 snippet_paths: Iterable[str] | None,
                 retrieved: str, request_text: str = "") -> tuple[bool, str, list[str]]:
     """Is this NPC's `look` backed by what the rewrite actually retrieved?
@@ -461,8 +471,11 @@ def verify_look(figure: Figure, read_paths: Sequence[str] | None,
                    "retrieved"), []
 
 
-def source_matches(source: str, read_paths: Sequence[str]) -> bool:
+def source_matches(source: str, read_paths: Iterable[str]) -> bool:
     """Does *source* name a file in *read_paths*?
+
+    *read_paths* is Iterable, not Sequence (P14 §E): callers hand in sets of paths and
+    nothing here indexes it or walks it twice.
 
     Suffix-segment equality, not substring: a plan citing
     "Characters/NPCs.md" matches the read path
@@ -671,8 +684,14 @@ class Anchor:
                 " ; ".join(override.values() if not self.typed else
                            [override.get(f, "") for f in ANCHOR_FIELDS])
             ) if has_negation(c)]
+            # `self.blob`, not `[self.blob]` (P14 §E). _split walks its argument
+            # character by character; handed a LIST it iterates the elements instead, so
+            # a legacy (untyped) anchor came back as ONE clause — the whole Visual Anchor
+            # read as a single negation whenever any clause of it said "no" or "without",
+            # and `dropped` reported the entire description. That is the shape the
+            # 2026-11-24 measurement recorded as "the WHOLE description cut".
             dropped += [c for c in _split(
-                " ; ".join(self.fields.values()) if self.typed else [self.blob]
+                " ; ".join(self.fields.values()) if self.typed else self.blob
             ) if has_negation(c)]
         if self.typed:
             for f in ANCHOR_FIELDS:
@@ -1070,7 +1089,7 @@ def _collective_phrase(text: str) -> str:
     Display only — detection stays `is_collective`'s patterns, unchanged.
     """
     t = _norm(text)
-    best: re.Match | None = None
+    best: re.Match[str] | None = None
     for pattern in _COLLECTIVE_PATTERNS:
         m = re.search(pattern, t)
         if m and (best is None or len(m.group(0)) > len(best.group(0))):
@@ -2034,16 +2053,16 @@ def compose_prompt(
                                 "read like that subject instead (split the sheet's "
                                 "Visual Anchor into field lines for exact "
                                 "replacement)")
-            for bad in dropped:
-                warnings.append(f"{f.name}: negation ({bad!r}) — not written into "
+            for negated in dropped:
+                warnings.append(f"{f.name}: negation ({negated!r}) — not written into "
                                 "the prompt; a removal is painted by omission")
             for name, clauses in raw_fields.items():
                 fields[name] = _unique_first(clauses, shared)
             extra = ([_strip_pipeline_label(x, f.name, warnings) for x in a.extra]
                      if enforce else list(a.extra))
         else:
-            for bad in (c for c in _split(f.look) if has_negation(c)):
-                warnings.append(f"{f.name}: negation in its look ({bad!r}) — "
+            for negated in (c for c in _split(f.look) if has_negation(c)):
+                warnings.append(f"{f.name}: negation in its look ({negated!r}) — "
                                 + ("not written into the prompt" if enforce else
                                    "kept as written (enforce off)"))
             fields["look"] = _unique_first(
@@ -2154,10 +2173,14 @@ def compose_prompt(
                 break
             _, fi, field = best
             fr = r.figures[fi]
-            gone = fr.fields[field].pop(0)
+            # `cut`, not `gone`: earlier in this function `gone` is the second half of
+            # `_trim_scene(...)`'s pair (a list of scene clauses), and reusing the name
+            # for one popped clause is what made mypy read `fr.fields[field].pop(0)` as
+            # assigning a str to a list[str] (P14 §E).
+            snipped = fr.fields[field].pop(0)
             if not fr.fields[field]:
                 del fr.fields[field]
-            cap_notes.append(f"{fr.name} [{field}] {gone!r}")
+            cap_notes.append(f"{fr.name} [{field}] {snipped!r}")
             prompt = _render_text(r)
         if cap_notes:
             cut(f"clause cap {cap}: {len(cap_notes)} clause(s) taken out of the most "
@@ -2179,7 +2202,11 @@ def compose_prompt(
     for allow_identity_cut in (False, True):
         for over_cap_only in ((True, False) if cap else (False,)):
             while len(prompt) > budget:
-                best: tuple[int, int, str, int] | None = None   # score, fig, field, idx
+                # `cheapest`, not another `best`: this loop's winner carries a clause
+                # INDEX (4-tuple) and the spread-balancing loop above has a 3-tuple
+                # `best` in the same function scope — two shapes on one name is what mypy
+                # read as "Need more than 3 values to unpack" (P14 §E).
+                cheapest: tuple[int, int, str, int] | None = None   # score, fig, field, idx
                 for fi, fr in enumerate(r.figures):
                     if over_cap_only and sum(len(c) for c in fr.fields.values()) <= cap:
                         continue
@@ -2190,16 +2217,16 @@ def compose_prompt(
                             continue
                         for ci, clause in enumerate(clauses):
                             sc = score(field, clause, background)
-                            if best is None or sc < best[0]:
-                                best = (sc, fi, field, ci)
-                if best is None:
+                            if cheapest is None or sc < cheapest[0]:
+                                cheapest = (sc, fi, field, ci)
+                if cheapest is None:
                     break
-                _, fi, field, ci = best
+                _, fi, field, ci = cheapest
                 fr = r.figures[fi]
-                gone = fr.fields[field].pop(ci)
+                snipped = fr.fields[field].pop(ci)
                 if not fr.fields[field]:
                     del fr.fields[field]
-                dropped_notes.append(f"{fr.name} [{field}] {gone!r}")
+                dropped_notes.append(f"{fr.name} [{field}] {snipped!r}")
                 prompt = _render_text(r)
 
     if dropped_notes and len(prompt) <= budget:
