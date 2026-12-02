@@ -1597,7 +1597,17 @@ class KBIndexStore:
         # Legacy (no stored file hash): re-chunk the file from disk and compare.
         try:
             chunks = await self._rechunk(file)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — the weaker comparison decides below
+            # P14 §B3: with no chunks to compare, the fallback compares the file's raw
+            # text against the cached passage list — a WEAKER test that can call a cache
+            # fresh on a single-chunk file even though the chunker could not reproduce
+            # anything. That fallback is defensible; choosing it in silence is not.
+            logger.warning(
+                "Cache validity check for '%s': could not re-chunk the file (%s: %s) — "
+                "falling back to a whole-file text comparison, which accepts a cache it "
+                "cannot prove is current",
+                file.name, type(exc).__name__, exc,
+            )
             chunks = []
 
         expected: list[str] = []

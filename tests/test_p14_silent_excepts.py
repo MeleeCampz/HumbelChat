@@ -230,3 +230,53 @@ class TestB4RankingAlgorithmSwapIsVisible:
         assert not _records(caplog, logging.WARNING, "kb.vector_db")
 
 
+class TestB3CacheValidityFallbackIsStated:
+    """When the legacy re-chunk comparison fails, the whole-file comparison decides —
+    a weaker test, taken without a word."""
+
+    async def test_a_rechunk_failure_says_so_and_still_decides(self, tmp_path, kb_dir, caplog, monkeypatch):
+        persist = tmp_path / "cache"
+        store = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
+        store._embedder = FakeEmbedder()
+        await build_index(store)
+
+        conn = sqlite3.connect(str(store._db_path))
+        rows = conn.execute(
+            "SELECT source_file, doc_name, content, content_hash, embedding FROM document_index ORDER BY id"
+        ).fetchall()
+        assert len(rows) >= 1
+        conn.execute("DELETE FROM document_index")  # rebuild as a legacy row: no file_hash column value
+        conn.execute(
+            "INSERT INTO document_index (id, source_file, doc_name, content, content_hash, embedding) "
+            "VALUES (1, ?, ?, ?, ?, ?)",
+            (rows[0][0], rows[0][1], rows[0][2], _content_hash(rows[0][2]), _pack_embedding(text_vector(rows[0][2]))),
+        )
+        conn.execute("UPDATE document_index SET file_hash = NULL WHERE id = 1")
+        conn.commit()
+        conn.close()
+
+        store2 = KBIndexStore(kb_dir, persist_dir=persist, model_name="test-model")
+        store2._embedder = FakeEmbedder()
+
+        async def boom(_path):
+            raise RuntimeError("chunker exploded")
+
+        monkeypatch.setattr(store2, "_rechunk", boom)
+        cached = [
+            {
+                "doc_name": rows[0][1],
+                "content": rows[0][2],
+                "content_hash": _content_hash(rows[0][2]),
+                "embedding": text_vector(rows[0][2]),
+                "file_hash": None,
+            }
+        ]
+        path = kb_dir / rows[0][0].split("/")[-1]
+        with caplog.at_level(logging.WARNING, logger="kb.index"):
+            current = await store2._chunks_valid(cached, path)  # type: ignore[arg-type]
+
+        msgs = _records(caplog, logging.WARNING, "kb.index")
+        assert msgs, "the weaker validity test was taken silently"
+        assert isinstance(current, bool)
+
+
