@@ -1050,7 +1050,6 @@ def _collective_phrase(text: str) -> str:
     if best is None:
         return ""
     phrase = best.group(0).strip()
-    head = phrase.split()[-1]
     keep: list[str] = []
     for w in reversed(t[:best.start()].split()):
         if w in {"the", "a", "an", "their", "his", "her", "its", "our", "whole",
@@ -1807,10 +1806,9 @@ def compose_prompt(
     # Dedupe AFTER resolving names, so "Seta" and "Seta Onix" are one figure.
     resolved = dedupe_figures([(f, match_anchor(f.name, anchors, ambiguous))
                                for f in figures])
-    # Every name the plan named, before any budget cut: the scene sentence may
-    # enumerate a figure the budget later drops, and that mention is still one
-    # too many.
-    plan_names = [a.name if a is not None else f.name for f, a in resolved]
+    # (No name is watched for a budget cut here: the ladder below never drops a
+    # figure line and never drops a character's name, so there is no "the scene
+    # still mentions the figure the budget removed" case for compose to catch.)
     keep: list[tuple[Figure, Anchor | None]] = []
     ungrounded: list[str] = []
     invented: list[str] = []
