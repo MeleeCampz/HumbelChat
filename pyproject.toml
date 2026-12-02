@@ -114,9 +114,9 @@ source = ["bot_core", "commands", "kb", "utils", "config", "main", "scripts"]
 # rehearsals, the e2e_* spikes and the hand-run maintenance tools. They read
 # gitignored data/, talk to live sidecars, and run by hand — a 0 % entry for them
 # would drag the swept total while measuring nothing. scripts/coverage_floors.py
-# is omitted for a narrower reason: its own tests drive it in a SUBPROCESS (the
-# real CLI, hermetically), which coverage.py cannot see, so sweeping it would
-# report 0 % for a module that is tested.
+# and scripts/type_gate.py (P14 §E) are omitted for a narrower reason: their own tests
+# drive them in a SUBPROCESS (the real CLI, hermetically), which coverage.py cannot see,
+# so sweeping them would report 0 % for a module that is tested.
 #
 # tests/test_coverage_ratchet.py asserts this list still says what it means: every
 # scripts/**/*.py is either swept or named by an omit pattern, so a new script cannot
@@ -136,11 +136,26 @@ omit = [
     "scripts/qa_p*.py",
     "scripts/e2e_*.py",
     "scripts/coverage_floors.py",
+    "scripts/type_gate.py",
     "scripts/contextual_reindex.py",
     "scripts/regen_session_merge.py",
     "scripts/image_rewrite_trace.py",
     "scripts/gguf_head_check.py",
     "scripts/_sandbox_shim.py",
+]
+
+[tool.coverage.report]
+# P14 §E: `# pragma: no cover` already appeared on a dozen defensive lines (health.py,
+# channel_delivery.py, sessions.py, ai_client.py, command_sync.py …) while coverage.py was
+# never told to honour it — a marker in the code the tool ignored, so "defensive and
+# unreachable" read as "uncovered" on every floor and the numbers carried lines no test
+# could reach. The exclusion is now explicit and narrow: only the two shapes a reader can
+# verify by eye (a TYPE_CHECKING block, a line marked no-cover), never a blanket ignore.
+# Floors move UP as a result; scripts/coverage_floors.py --update records the new numbers
+# with this reason.
+exclude_lines = [
+    "if TYPE_CHECKING:",
+    "# pragma: no cover",
 ]
 
 [tool.ruff]
@@ -158,19 +173,37 @@ select = ["E9", "F"]
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
+strict = true
 # P3 #28: legacy modules are intentionally *relaxed* for now (they predate
 # type-checking and still carry real type debt). The new P3 modules below are
 # held to --strict. CI enforces this with:
 #   mypy --strict --follow-imports=skip <new modules>
 
+# P14 §E: the --strict list is 41 modules, not 3 (the three overrides this
+# block replaces are inside it). Measured with
+#   mypy --strict --follow-imports=skip bot_core kb commands utils config main.py
+# 41 of the 61 production modules were already strict-clean but only 3 were enforced,
+# which means 38 modules had a type checker pointed at them and nobody running it.
+# The rest are listed with their error counts in docs/internal/quality/mypy_debt.json
+# (re-measured by scripts/mypy_debt.py); tests/test_mypy_debt.py checks that every
+# production module appears in exactly one of the two lists.
+# P14 §E: `strict = true` above now covers the WHOLE production tree — `mypy bot_core
+# commands kb utils config main.py` is clean under it, and a bare `mypy <file>` is strict
+# too, so a partial invocation cannot sneak a laxer standard past the gate. Two
+# exceptions are said out loud rather than left to chance:
+#   * scripts/ (except gpu_switch_helper, which runs in Docker 24/7 and IS strict):
+#     offline rehearsal/eval/probe tools that run once by hand, many of them
+#     deliberately untyped scaffolding (P13 §H shelf).
+#   * tests/: doubles and scaffolding — enforcing annotations there would push people
+#     into `Any`-spam to satisfy a lint instead of writing a better test.
+# Both are measured, not assumed: `scripts/gpu_switch_helper.py` is 0 errors strict.
 [[tool.mypy.overrides]]
-module = ["bot_core.ai_runs"]
-strict = true
+module = [
+    "scripts.*",
+    "tests.*",
+]
+strict = false
 
 [[tool.mypy.overrides]]
-module = ["commands.ai_stop_command"]
-strict = true
-
-[[tool.mypy.overrides]]
-module = ["utils.typing_loop"]
+module = ["scripts.gpu_switch_helper"]
 strict = true

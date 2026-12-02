@@ -30,6 +30,12 @@ import json
 import pathlib
 import logging
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # annotation only: kb.tools reaches the index through the store, and importing the
+    # class at runtime here is the edge the import-cycle guard counts (P14 §A)
+    from kb.vector_db import KBVectorIndex
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -550,7 +556,7 @@ def _single_file_on_disk(file_part: str) -> bool:
     return len(hits) == 1
 
 
-def _retrieval_chunks(idx) -> list[tuple[str, str]]:
+def _retrieval_chunks(idx: KBVectorIndex) -> list[tuple[str, str]]:
     """(name, content) for every chunk, in the name space tools should use.
 
     Prefers ``iter_retrieval_chunks`` (path-shaped ``retrieval_name`` —
@@ -589,7 +595,8 @@ def _dir_matches(file_part: str, dir: str, fuzzy: bool = False) -> bool:
             if all(segs[i + k] == want[k] for k in range(m)):
                 return True
         return False
-    norm = lambda s: s.lower().replace("_", "").replace(" ", "")
+    def norm(s: str) -> str:  # named, not a lambda: an untyped lambda is a hole in a typed module (P14 §E)
+        return s.lower().replace("_", "").replace(" ", "")
     low, wlow = [norm(s) for s in segs], [norm(s) for s in want]
     if m == 1 and wlow[0] == _kb_root_name():
         return False

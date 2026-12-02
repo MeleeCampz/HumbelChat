@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
+from typing import Any, cast
 import logging
 import pathlib
 
@@ -149,7 +151,7 @@ async def store_upload_bytes(
     data: bytes,
     filename: str,
     subfolder: str | None = None,
-) -> tuple[pathlib.Path, dict, bool]:
+) -> tuple[pathlib.Path, dict[str, Any], bool]:
     """Validate + write *data* into KB storage and auto-index it (#60 shared core).
 
     Returns ``(dest_path, summary, indexed)``.  Raises ``ValueError`` (upload
@@ -340,9 +342,14 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
     # last update in place: ONE message, live feedback preserved. A big KB
     # rebuild embeds thousands of chunks over minutes, so the embedding
     # phase reports throttled chunk counts instead of a frozen "Rebuilding…".
-    progress_msg = await interaction.followup.send(
+    # Annotated because discord.py's followup.send is typed loosely enough that mypy
+    # infers None for the awaited result (same fix as /generate_image, P9 §G) — and
+    # every progress update below is a .edit()/.delete() on it. Without the annotation
+    # mypy reads progress_msg as None, which is the shape a real AttributeError would
+    # take if the send ever returned nothing.
+    progress_msg = cast(discord.WebhookMessage, await interaction.followup.send(
         "📚 Rebuilding the vector index… this can take a while on a big KB."
-    )
+    ))
 
     async def _progress(text: str) -> None:
         try:
@@ -359,7 +366,9 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
     state = {"last_done": -1, "last_t": 0.0}
     loop = asyncio.get_running_loop()
 
-    def _embed_progress(done: int, total: int) -> None:
+    def _embed_progress(done: int, total: int) -> Coroutine[Any, Any, None] | None:
+        # Returns a coroutine for the embedder to await (it is called from a sync
+        # callback), or None when the throttle says no edit is needed.
         # Throttle Discord edits (~5/5 s per channel): update on the final
         # batch, every ~1/30th of the build, or at most once per 5 s.
         now = loop.time()
@@ -369,7 +378,7 @@ async def handle_reindex_kb(interaction: discord.Interaction) -> None:
             or (done - state["last_done"]) >= step
             or (now - state["last_t"]) >= 5.0
         ):
-            return
+            return None
         state["last_done"] = done
         state["last_t"] = now
         # _embed_progress is a sync callback — hand back the edit coroutine;

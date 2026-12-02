@@ -29,6 +29,7 @@ import re
 from collections import OrderedDict
 from pathlib import Path
 
+from types import TracebackType
 from typing import Any, Callable, Sequence
 
 from openai import AsyncOpenAI
@@ -36,11 +37,14 @@ from openai import OpenAIError as OpenAIError  # re-exported: bot_core.session_i
 # catches it around generate_images, which re-exports it from bot_core.images
 
 # image_backend is the 4070 face: Studio HTTP + the gpu-switch helper.
-from bot_core import image_backend, image_prompt, prompt_profile
-from bot_core.agent_loop import looks_like_tool_call_fragment, run_agent_loop
+from bot_core import agent_loop, image_backend, image_prompt, prompt_profile
+from bot_core.agent_loop import CompletionFn, looks_like_tool_call_fragment, run_agent_loop
 from bot_core.ai_client import _create_with_reasoning_fallback
 from bot_core.errors import extract_reply_text
-from bot_core.image_backend import ImageGenError
+# `ImageGenError as ImageGenError` is the explicit-re-export form mypy accepts
+# (P14 §E): bot_core.session_images and commands/generate_image_command import it from
+# THIS module, and a bare import is an implicit re-export mypy refuses to vouch for.
+from bot_core.image_backend import ImageGenError as ImageGenError
 from bot_core.image_backend import (
     generate_image as generate_image,
     generate_images as generate_images,
@@ -332,12 +336,12 @@ def _chat_client() -> AsyncOpenAI:
     return AsyncOpenAI(api_key=INFER_API_KEY, base_url=INFER_URL, max_retries=0)
 
 
-def _make_completer(client: AsyncOpenAI):
+def _make_completer(client: AsyncOpenAI) -> CompletionFn:
     """The completion callable the agent loop drives (shared by both rewrite
     paths — the plan path and the older prose path)."""
 
     async def _complete(
-        messages: list[dict], model: str, *, thinking: bool,
+        messages: list[dict[str, Any]], model: str, *, thinking: bool,
     ) -> str:
         # The loop's `thinking` flag used to gate the effort here, and that made
         # the setting inert: measured live, a plan answer arrives out of a
@@ -565,7 +569,7 @@ _READ_ARG_KEYS = ("path", "paths", "relPath", "relPaths", "file", "files",
 _FILE_IN_RESULTS = re.compile(r'"(?:file|relPath|path)"\s*:\s*"([^"]+\.(?:md|txt))"')
 
 
-def _read_paths_from(detail: list[dict]) -> list[str]:
+def _read_paths_from(detail: list[dict[str, Any]]) -> list[str]:
     """Files this rewrite OPENED (kb_read_section and friends).
 
     `read_section` is called with a folder name rather than a vault path, which
@@ -685,10 +689,15 @@ def _budget_kwargs(profile: prompt_profile.Profile | None = None) -> dict[str, i
             "hard_cap": p.max_chars}
 
 
-async def _correction_pass(*, complete, system: str, msg: str, out: str,
-                          ask: list[str], worth: list[str], meta, composed,
-                          plan, anchors, profile, text: str,
-                          on_phase: Callable[[str], Any] | None = None):
+async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out: str,
+                          ask: list[str], worth: list[str],
+                          meta: agent_loop.AgentTurnMeta,
+                          composed: image_prompt.Composed,
+                          plan: image_prompt.ImagePlan,
+                          anchors: dict[str, image_prompt.Anchor],
+                          profile: prompt_profile.Profile, text: str,
+                          on_phase: Callable[[str], Any] | None = None,
+                          ) -> tuple[image_prompt.Composed, image_prompt.ImagePlan]:
     """One corrective turn, then a second composition — with the card restored.
 
     The model that wrote the plan sees its own sentence and the composer's report
@@ -706,7 +715,7 @@ async def _correction_pass(*, complete, system: str, msg: str, out: str,
                              on_phase) as window:
         retry_out, retry_meta = await run_agent_loop(
             complete=complete,
-            model=DEFAULT_MODEL,
+            model=DEFAULT_MODEL or "",  # P14 §E: see run_agent_loop's `model: str`
             initial_messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": msg},
@@ -790,7 +799,7 @@ async def _correction_pass(*, complete, system: str, msg: str, out: str,
     return revised, retry
 
 
-async def _rewrite_composed(text: str, complete,
+async def _rewrite_composed(text: str, complete: CompletionFn,
                             memory_key: Any = None,
                             on_phase: Callable[[str], Any] | None = None) -> str:
     """Plan the image with the chat model, then COMPOSE the prompt in code.
@@ -811,7 +820,7 @@ async def _rewrite_composed(text: str, complete,
     for i, msg in enumerate((first_msg, _PLAN_RETRY_NUDGE + base_msg)):
         out, meta = await run_agent_loop(
             complete=complete,
-            model=DEFAULT_MODEL,
+            model=DEFAULT_MODEL or "",  # P14 §E: see run_agent_loop's `model: str`
             system_prompt=system,
             user_message=msg,
             answer_instruction=_IMAGE_ANSWER_INSTRUCTION,
@@ -967,7 +976,7 @@ async def rewrite_prompt(text: str, memory_key: Any = None,
     return await _rewrite_prose(text, complete)
 
 
-async def _rewrite_prose(text: str, complete) -> str:
+async def _rewrite_prose(text: str, complete: CompletionFn) -> str:
     """The pre-#84 path: the model writes the whole prompt itself."""
     log.info("prompt rewrite started (prose path): %s", text[:120])
     system = _load_rewrite_system()
@@ -977,7 +986,7 @@ async def _rewrite_prose(text: str, complete) -> str:
         for i, msg in enumerate((text, _RETRY_NUDGE + text)):
             out, meta = await run_agent_loop(
                 complete=complete,
-                model=DEFAULT_MODEL,
+                model=DEFAULT_MODEL or "",  # P14 §E: see run_agent_loop's `model: str`
                 system_prompt=system,
                 user_message=msg,
                 budget_seconds=IMAGE_REWRITE_AGENT_BUDGET_SECONDS,
@@ -1052,7 +1061,7 @@ def _card_is_painting() -> bool:
         return False
 
 
-def _needs_vault_fix(worth: list[str], findings) -> str:
+def _needs_vault_fix(worth: list[str], findings: Sequence[image_prompt.Finding]) -> str:
     """Why this rewrite needs the sidecars live ("" when it does not)."""
     if worth:
         return "named with no verified appearance: " + ", ".join(worth)
@@ -1154,7 +1163,9 @@ class _LookupWindow:
                             "— running the lookup lexical-only", e)
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> bool:
+    async def __aexit__(self, exc_type: type[BaseException] | None,
+                        exc: BaseException | None,
+                        tb: TracebackType | None) -> bool:
         if self._held:
             self._held = False
             if self._lock is not None:

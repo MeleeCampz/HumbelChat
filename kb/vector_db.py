@@ -16,7 +16,7 @@ import math
 import pathlib
 import threading
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,11 @@ class KBVectorIndex:
     # there), and by test doubles that skip both. The defaults are a shared
     # lock; the real constructors give each index its own.
     _bm25_cache: tuple[Any, list[_DocEntry], int] | None = None
-    _bm25_lock: ClassVar[threading.Lock] = threading.Lock()
+    # NOT a ClassVar (P14 §E): both real constructors hand the index its own lock, and
+    # ClassVar forbids exactly that (`Cannot assign to class variable via instance`,
+    # which is what __init__ and from_entries do). As a plain class attribute the
+    # default is still there for an instance built by `cls.__new__` with no constructor
+    # at all — the shared Lock is what that fallback wants.
     # P14 §B4: same reason as the two above — this class is also built by
     # `from_entries` (cls.__new__, no __init__) and by test doubles that skip both, so
     # the flag the numpy-fallback report reads has to exist on every instance.

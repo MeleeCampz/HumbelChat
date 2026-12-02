@@ -29,7 +29,7 @@ Usage
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -160,7 +160,7 @@ Expansions:
         return self._load_state_from_entry(entry)
 
     @staticmethod
-    def _load_state_from_entry(entry: dict) -> bool | None:
+    def _load_state_from_entry(entry: dict[str, Any]) -> bool | None:
         """Extract a load flag from a /v1/models entry, or None if absent.
 
         Shapes seen: Studio ``{"loaded": true|false}`` and llama.cpp-style

@@ -426,10 +426,15 @@ def _retry_wait_before_retry(exc: BaseException, attempt: int) -> float | None:
 
     Any other transient failure keeps the plain exponential backoff.
     """
-    base = float(_COMPLETION_RETRY_BACKOFF_S) * (2 ** attempt)
+    # annotated because _COMPLETION_RETRY_BACKOFF_S arrives from a settings
+    # helper typed as Any, and this function promises `float | None` (P14 §E)
+    base: float = float(_COMPLETION_RETRY_BACKOFF_S) * (2 ** attempt)
     if getattr(exc, "status_code", None) != 429:
         return base
-    wait = _parse_retry_after(_extract_retry_after(exc), fallback=int(base))
+    # float(): _parse_retry_after answers Any (it parses a header that may be a
+    # number, a seconds-string or nothing at all); this function promises float | None
+    # and the retry sleep reads the value as seconds (P14 §E).
+    wait = float(_parse_retry_after(_extract_retry_after(exc), fallback=int(base)))
     if wait > _COMPLETION_RETRY_429_MAX_WAIT_S:
         return None
     return float(max(base, wait))

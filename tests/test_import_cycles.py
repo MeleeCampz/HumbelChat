@@ -45,6 +45,7 @@ import ast
 import io
 import pathlib
 from collections import defaultdict
+from typing import Any
 
 import pytest
 
@@ -97,7 +98,6 @@ def _baseline_root() -> pathlib.Path:
     checkout of the repo inside the repo, which tests/test_repo_hygiene.py exists
     to forbid.
     """
-    import io
     import subprocess
     import tarfile
     import tempfile
@@ -115,7 +115,10 @@ def _baseline_root() -> pathlib.Path:
     return _BASELINE_DIR
 
 
-_BASELINE_KEEP: list[tempfile.TemporaryDirectory] = []
+# list[Any]: the TemporaryDirectory type is only imported inside the helper that
+# fills this list (a module-level import for an annotation would be the only reason
+# for it — P14 §E)
+_BASELINE_KEEP: list[Any] = []
 _BASELINE_DIR: pathlib.Path | None = None
 
 def _module_name(path: pathlib.Path, root: pathlib.Path) -> str | None:

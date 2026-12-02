@@ -209,6 +209,14 @@ async def _decision_completion(
 async def run_agent_loop(
     *,
     complete: CompletionFn,
+    # P14 §E: stays `str`. config.settings.DEFAULT_MODEL is `str | None`
+    # (os.getenv("MODEL_NAME")), and three image-rewrite call sites used to pass it
+    # through unguarded — which is not a fallback, it is None reaching the completion
+    # callable. Each call site now says what it means (`DEFAULT_MODEL or ""`), and the
+    # empty name is what bot_core.ai_client already answers with the explicit
+    # "no model configured and DEFAULT_MODEL is not set" error. Widening this signature
+    # instead would have moved the ambiguity into the loop, which has no use for it:
+    # every one of its five uses needs a name to send.
     model: str,
     system_prompt: str = "",
     history_block: str = "",

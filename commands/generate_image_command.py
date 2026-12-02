@@ -15,6 +15,8 @@ Flow (see bot_core/images.py for the why; GPU-split 2026-11):
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
+from typing import Any, cast
 import io
 import logging
 import time
@@ -126,10 +128,11 @@ async def handle_generate_image_command(
     # AND it is the final answer — edit() can add attachments (Discord API +
     # discord.py 2.7), so the finished text+image replace the last update
     # in place: ONE message, live feedback preserved.
-    # Annotated because discord.py's followup.send is typed loosely enough that
-    # mypy infers None for the awaited result, and every progress update below is a
-    # .edit()/.delete() on it.
-    progress_msg: discord.WebhookMessage = await interaction.followup.send("🎨 Preparing prompt…")
+    # discord.py types followup.send through its @modify() flow-control decorator,
+    # whose Awaitable protocol makes mypy infer None for the awaited result (P9 §G).
+    # Every progress update below is a .edit()/.delete() on it, so the value is pinned
+    # to the type it actually is at runtime instead of leaving a None-shaped hole.
+    progress_msg = cast(discord.WebhookMessage, await interaction.followup.send("🎨 Preparing prompt…"))
 
     async def _progress(text: str) -> None:
         try:
@@ -176,7 +179,7 @@ async def handle_generate_image_command(
     #    tools include the reranker — a mode switch would take it offline).
     #    The channel is the memory key: "again, but with torches" is an edit of
     #    the frame this channel just painted, not a fresh request.
-    def _prep_phase(name: str):
+    def _prep_phase(name: str) -> Coroutine[Any, Any, None] | None:
         # A rewrite that needs a vault lookup while the card is PAINTING the
         # previous image waits for that window (the search sidecars are stopped
         # during it and come back with it). Say so: a silent pause reads as a
@@ -204,7 +207,7 @@ async def handle_generate_image_command(
     #    paint, switch back to rag afterwards (inside generate_image).
     await _progress("📖 Prompt ready — switching the GPU to image mode…")
 
-    def _phase(name: str):
+    def _phase(name: str) -> Coroutine[Any, Any, None] | None:
         if name == "loading":
             return _progress("📖 Prompt ready — loading the image model (up to a minute)…")
         if name == "painting":

@@ -687,7 +687,7 @@ async def _retrieve_vector(
     # depends on NOTHING from the dense ranking — so start it as a task BEFORE
     # the query embedding and let the ~0.5–2 s rewrite call overlap with the
     # embed+rank instead of serializing behind it.
-    _rewrite_task: asyncio.Task | None = None
+    _rewrite_task: asyncio.Task[Any] | None = None
     if RAG_QUERY_REWRITER and RAG_REWRITE_ALL_QUERIES:
         _rewrite_task = asyncio.create_task(_llm_expansions(query, rewrite_model=rewrite_model))
 
