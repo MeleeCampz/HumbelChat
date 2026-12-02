@@ -883,8 +883,16 @@ def _canonical_field(key: str) -> str | None:
     return None
 
 
-def match_anchor(name: str, anchors: dict[str, Anchor]) -> Anchor | None:
-    """Resolve a plan name to an anchor: exact, then a UNIQUE prefix ('Seta')."""
+def match_anchor(name: str, anchors: dict[str, Anchor],
+                 ambiguous: list[str] | None = None) -> Anchor | None:
+    """Resolve a plan name to an anchor: exact, then a UNIQUE prefix ('Seta').
+
+    `ambiguous` (optional list) COLLECTS the names that matched more than one
+    sheet. A log line is not a report: the model that wrote the name never sees
+    the log, and without it the composer's "no verified appearance" finding sends
+    the rewrite off to look up a name that is ambiguous for the lookup too. The
+    composer turns the collected names into a `name_ambiguous` finding.
+    """
     n = _norm(name)
     for a in anchors.values():
         if _norm(a.name) == n:
@@ -894,8 +902,14 @@ def match_anchor(name: str, anchors: dict[str, Anchor]) -> Anchor | None:
     if len(hits) == 1:
         return hits[0]
     if len(hits) > 1:
-        log.warning("plan name %r matches %s — no anchor chosen", name,
-                    ", ".join(h.name for h in hits))
+        if ambiguous is None or name not in ambiguous:
+            # One line per name per composition: the same name is matched in the
+            # lint and again in the resolve, and a name repeated five times in the
+            # log reads like five separate problems to whoever is reading dev.log.
+            log.warning("plan name %r matches %s — no anchor chosen", name,
+                        ", ".join(h.name for h in hits))
+        if ambiguous is not None:
+            ambiguous.append(name)
     return None
 
 
@@ -996,7 +1010,7 @@ FIXABLE_CODES = frozenset({
     "negation_clause", "entity_named_not_painted", "figure_ungrounded",
     "identity_left_in_scene", "name_form",
     "same_person_listed_twice", "scene_dangling_name", "figure_thin_line",
-    "look_contradicted",
+    "look_contradicted", "name_ambiguous",
 })
 
 
@@ -1159,7 +1173,8 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
               retrieved: str = "",
               read_paths: Iterable[str] | None = None,
               snippet_paths: Iterable[str] | None = None,
-              request_text: str = "") -> list[Finding]:
+              request_text: str = "",
+              ambiguous: list[str] | None = None) -> list[Finding]:
     """Read the plan the way the composer reads it, and say what is odd about it.
 
     No text is changed. Every finding is aimed at the model that wrote the plan, in
@@ -1168,6 +1183,22 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
     findings: list[Finding] = []
     add = findings.append
     names = [f.name for f in plan.figures if isinstance(f, Figure)]
+
+    # Resolve every plan name ONCE per lint. The same name was matched five times
+    # across this function (and the ambiguity log fired on each match), so one
+    # ambiguous name read in the logs as five separate problems.
+    matched: dict[str, Anchor | None] = {}
+    # Passed IN when a caller is composing a prompt, so the composer's own name
+    # resolution and this lint share one report instead of each logging the same
+    # ambiguity separately.
+    if ambiguous is None:
+        ambiguous = []
+
+    def anchor_for(name: str) -> Anchor | None:
+        key = _norm(name)
+        if key not in matched:
+            matched[key] = match_anchor(name, anchors, ambiguous)
+        return matched[key]
 
     for label in ("scene", "mood", "palette", "lighting"):
         for note in _meta_comments(getattr(plan, label)):
@@ -1190,7 +1221,7 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
             add(Finding("negation_clause", f.name,
                         f"the pose {f.pose!r} says what to leave OUT; a renderer "
                         "paints the item anyway — write the pose positively"))
-        if not f.look and not f.source and match_anchor(f.name, anchors) is None:
+        if not f.look and not f.source and anchor_for(f.name) is None:
             # A description the plan DID write — in the scene sentence — while the
             # figure's own line went out as a bare pose. Measured live 2026-11-19
             # (§18): the request for Boss Frey alone produced "Boss Frey, a badger-folk
@@ -1258,7 +1289,7 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
         pass                      # already reported above
 
     for f in plan.figures:
-        if not isinstance(f, Figure) or match_anchor(f.name, anchors):
+        if not isinstance(f, Figure) or anchor_for(f.name):
             continue
         # The plan wrote "Frey" for a character the REQUEST and the retrieved
         # material both call "Boss Frey". Three facts, none of them a guess about
@@ -1280,7 +1311,7 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
 
     listed: dict[str, list[str]] = {}
     for f in plan.figures:
-        if isinstance(f, Figure) and not match_anchor(f.name, anchors):
+        if isinstance(f, Figure) and not anchor_for(f.name):
             listed.setdefault(_norm(f.name.split()[-1]), []).append(f.name)
     for _, forms in listed.items():
         if len(forms) > 1:
@@ -1288,7 +1319,18 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
                         f"the plan lists {forms!r} as separate figures — if they are "
                         "one character, one figure line"))
 
-    painted = {match_anchor(f.name, anchors).name if match_anchor(f.name, anchors)
+    # A name that matches two sheets matches NEITHER: the figure is painted by
+    # name alone, with no Visual Anchor and no lookup that could have resolved it
+    # (the lookup searches the same name and finds the same two sheets). The model
+    # can fix it in one word — write the sheet's full spelling.
+    for name in ambiguous:
+        add(Finding("name_ambiguous", name,
+                    f"{name!r} matches more than one Visual Anchor — the composer "
+                    "could not choose one, so this figure would be painted by name "
+                    "alone. Name the character you mean with the sheet's full "
+                    "spelling, or give the `look` yourself"))
+
+    painted = {(anchor_for(f.name) or f).name if isinstance(f, Figure)
                else f.name for f in plan.figures if isinstance(f, Figure)}
     asked = _request_names(request_text)
     for e in plan.entities:
@@ -1741,7 +1783,10 @@ def compose_prompt(
     # What the composer notices about the plan. Reported, never edited: the model
     # that wrote the plan gets these back as one correction turn (see images.py),
     # which is the layer that can tell "no helmet" from "helmet, no crest".
-    findings = lint_plan(plan, anchors, retrieved=retrieved,
+    # A plan name that matches two sheets matches neither. The list is shared
+    # with lint_plan so one ambiguous name is said once, not once per call site.
+    ambiguous: list[str] = []
+    findings = lint_plan(plan, anchors, retrieved=retrieved, ambiguous=ambiguous,
                          read_paths=read_paths, snippet_paths=snippet_paths,
                          request_text=request_text)
     figures = [f for f in (_as_figure(x) for x in plan.figures) if f is not None]
@@ -1750,7 +1795,8 @@ def compose_prompt(
         # fallback is a better image than nothing.
         raise ValueError("image plan has neither figures nor a scene")
     # Dedupe AFTER resolving names, so "Seta" and "Seta Onix" are one figure.
-    resolved = dedupe_figures([(f, match_anchor(f.name, anchors)) for f in figures])
+    resolved = dedupe_figures([(f, match_anchor(f.name, anchors, ambiguous))
+                               for f in figures])
     # Every name the plan named, before any budget cut: the scene sentence may
     # enumerate a figure the budget later drops, and that mention is still one
     # too many.

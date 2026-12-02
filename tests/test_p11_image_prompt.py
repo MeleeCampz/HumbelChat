@@ -1,0 +1,88 @@
+"""P11 — the composer's own reporting (bot_core/image_prompt.py).
+
+Nothing here changes a prompt shape, a budget, a clause order or a figure-count
+rule. It tests what the composer SAYS about a plan, because a finding the model
+is never told about is a defect the pipeline walks straight into again.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+
+import bot_core.image_prompt as ip
+
+_STYLE = "a painted storybook illustration in warm lamplight"
+
+# Two sheets whose names share a first word — the campaign has several of these.
+TWO_COLUMS = {
+    "Colum Diamond": ip.Anchor(name="Colum Diamond", fields={
+        "species": "a crow folk in a long grey coat", "body": "tall, long-beaked",
+        "face": "bright eyes under a heavy brow", "outfit": "a long grey travelling coat",
+        "signature": "a silver hand-mirror", "quirks": "tilts its head when lying"}),
+    "Colum Bubo": ip.Anchor(name="Colum Bubo", fields={
+        "species": "an owl folk in a leather apron", "body": "round, feathered",
+        "face": "a flat white face", "outfit": "a brown leather apron",
+        "signature": "a brass lantern", "quirks": "sleeps standing up"}),
+}
+
+
+@pytest.fixture()
+def loglines():
+    recs: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            recs.append(record)
+
+    handler = _Capture()
+    previous = ip.log.level
+    ip.log.addHandler(handler)
+    ip.log.setLevel(logging.DEBUG)
+    yield recs
+    ip.log.removeHandler(handler)
+    ip.log.setLevel(previous)
+
+
+def _compose(plan: ip.ImagePlan, anchors: dict[str, ip.Anchor], **kw: Any) -> ip.Composed:
+    return ip.compose_prompt(plan, anchors, _STYLE, max_chars=2400, **kw)
+
+
+class TestAmbiguousNameIsReported:
+    def test_a_name_that_matches_two_sheets_is_said_to_the_model(self):
+        plan = ip.ImagePlan(scene="two clerks argue at the counter",
+                            figures=[ip.Figure(name="Colum", pose="pointing at the ledger")])
+        got = _compose(plan, TWO_COLUMS)
+        codes = [(f.code, f.subject) for f in got.findings]
+        assert ("name_ambiguous", "Colum") in codes, codes
+        finding = next(f for f in got.findings if f.code == "name_ambiguous")
+        assert finding.fixable, "the model can fix this with one word — it must be sent back"
+        assert "Visual Anchor" in finding.detail and "full" in finding.detail
+
+    def test_the_ambiguity_is_said_once_per_name(self, loglines):
+        """match_anchor used to run five times per plan, so one ambiguous name
+        filled the log with the same line five times and read as five problems."""
+        plan = ip.ImagePlan(scene="two clerks argue at the counter",
+                            figures=[ip.Figure(name="Colum", pose="pointing at the ledger"),
+                                     ip.Figure(name="Colum", pose="holding the ledger")])
+        _compose(plan, TWO_COLUMS)
+        lines = [r.getMessage() for r in loglines if "no anchor chosen" in r.getMessage()]
+        assert len(lines) == 1, lines
+        codes = [f.code for f in _compose(plan, TWO_COLUMS).findings]
+        assert codes.count("name_ambiguous") == 1, codes
+
+    def test_a_unique_prefix_still_resolves(self):
+        plan = ip.ImagePlan(scene="a clerk counts coins",
+                            figures=[ip.Figure(name="Diamond", pose="counting coins")])
+        got = _compose(plan, TWO_COLUMS)
+        assert [f.name for f in got.cast] == ["Colum Diamond"]
+        assert not [f for f in got.findings if f.code == "name_ambiguous"]
+        assert "a silver hand-mirror" in got.prompt
+
+    def test_an_unanchored_name_with_no_look_is_still_reported(self):
+        plan = ip.ImagePlan(scene="a stranger waits",
+                            figures=[ip.Figure(name="Nobody At All", pose="waiting")])
+        got = _compose(plan, TWO_COLUMS)
+        assert got.ungrounded == ["Nobody At All"]
+        assert any(f.code == "figure_ungrounded" for f in got.findings)
