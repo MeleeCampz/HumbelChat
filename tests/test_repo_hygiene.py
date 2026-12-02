@@ -448,3 +448,45 @@ class TestAConfigCommentPointsAtSomethingReal:
             assert f'"{target}"' in gate or target in gate.split("\n")[0], (
                 f"scripts/type_gate.py no longer targets {target}, while pyproject.toml "
                 f"describes that invocation as the gate")
+
+class TestTheAgentSkillsSayWhatTheyGovern:
+    """`.agents/skills/*` is an operational surface: an agent follows it literally. A skill that
+    names a script which no longer exists, or omits a flag that unlocks a mutating action, is a
+    hole in the safety story rather than a typo."""
+
+    SKILLS = sorted((ROOT / ".agents" / "skills").iterdir()) if (ROOT / ".agents" / "skills").is_dir() else []
+
+    @pytest.mark.parametrize("skill_dir", SKILLS, ids=lambda d: d.name)
+    def test_every_skill_has_frontmatter_that_names_itself(self, skill_dir):
+        md = skill_dir / "SKILL.md"
+        assert md.is_file(), f"{skill_dir.name}/SKILL.md is missing"
+        text = md.read_text(encoding="utf-8")
+        assert text.startswith("---\n"), f"{md} has no frontmatter"
+        front = text.split("---\n")[1]
+        assert f"name: {skill_dir.name}" in front, f"{md} names a different skill than its directory"
+        m = re.search(r"description: (.+)", front)
+        assert m and len(m.group(1)) > 60, f"{md} has a description too thin to route on"
+
+    def test_the_live_checkpoint_kit_is_a_skill_and_its_script_exists(self):
+        md = ROOT / ".agents" / "skills" / "live-checkpoints" / "SKILL.md"
+        assert md.is_file(), "the host kit has no skill, so no agent will find it"
+        text = md.read_text(encoding="utf-8")
+        assert "scripts/host_gate.py" in text
+        assert (ROOT / "scripts" / "host_gate.py").is_file()
+
+    def test_the_skill_names_every_flag_that_unlocks_a_mutating_action(self):
+        """host_gate.py refuses mutation unless a flag is passed. If a skill documents a subset,
+        an agent either can't finish a checkpoint or reaches for docker directly."""
+        gate = _source("scripts/host_gate.py")
+        flags = set(re.findall(r'add_argument\("--(allow-[a-z-]+|--?emulate)"', gate)) \
+            | set(re.findall(r'add_argument\("(--emulate)"', gate))
+        assert flags, "the gate has no gated flags — did the refusal story change?"
+        skill = (ROOT / ".agents" / "skills" / "live-checkpoints" / "SKILL.md").read_text(encoding="utf-8")
+        missing = {f for f in flags if f.lstrip("-") not in skill}
+        assert not missing, f"flags that mutate but are not documented in the skill: {missing}"
+
+    def test_the_skill_refuses_the_gpu_and_index_commands_it_could_reach(self):
+        skill = (ROOT / ".agents" / "skills" / "live-checkpoints" / "SKILL.md").read_text(encoding="utf-8")
+        for cmd in ("/generate_image", "/reindex_kb", "/sync_kb", "/upload_kb"):
+            assert cmd in skill, f"the skill never says {cmd} is out of an unattended run's reach"
+        assert "docker compose up" in skill or "docker compose up / down / build" in skill

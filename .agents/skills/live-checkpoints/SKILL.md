@@ -1,0 +1,132 @@
+---
+name: live-checkpoints
+description: Run the sweep's live checkpoints on the host — the P3–P14 "run it once on the real stack" checklists — with scripts/host_gate.py driving every machine-checkable check, the in-container emulator, and the real Discord driver. Use when asked to verify a merged refactor against the running bot, run the live checkpoints, check the running stack end to end, or validate the bot on the host.
+---
+
+# Live checkpoints (host-side verification)
+
+A package is not *done* until its live checkpoint has run on the real stack. Since
+the sweep merged, those checkpoints are the same list every time, and most of them
+are now machine-checkable: `scripts/host_gate.py` runs them and prints a PASS / FAIL /
+SKIP / INFO table, each row naming the doc section it answers.
+
+## ⚠️ Sandbox limitation (read first)
+
+**This skill is for an agent running ON THE HOST** (the Windows machine with Docker
+Desktop, `.venv` on Python 3.12, and the live containers). Inside the dev sandbox its
+Docker daemon is **not** the host's: `docker compose ps` there either fails or talks to
+the wrong daemon, `host.docker.internal:8888` answers *something* that is not the
+Studio the bot talks to, and the bot's own log files are on the host.
+
+In the sandbox a host gate run is honest only about its SKIPs. If you are in the
+sandbox, say so and stop: ask the user to run the kit on the host. What the sandbox
+*can* do is `scripts/e2e_discord_spike.py` (real Discord traffic, no Docker — see
+`docs/e2e-testing.md` §2) and the offline half (`--fast`, the rehearsals).
+
+## Run the kit
+
+From the repo root on the host, in the project venv:
+
+```bash
+.venv\Scripts\python.exe scripts\host_gate.py --json > gate.json
+```
+
+`--json` exists so nothing has to be read off a terminal. Exit code: `0` when no check
+FAILs, `1` when one does. A SKIP is a boundary (no docker here, flag not given), never
+a pass. Read `gate.json` — every row carries `status`, `detail` and the `doc` section it
+answers. Do not summarise a run from the exit code.
+
+Useful shapes:
+
+```bash
+python scripts/host_gate.py --fast              # gates + services + logs; skips the full suite
+python scripts/host_gate.py --only compose_services,helper_mode,rag_sidecars,studio
+python scripts/host_gate.py --emulate           # drive read-only slash commands in the container
+python scripts/host_gate.py --since 15m --json  # shorter log window
+```
+
+Mutating checks are **opt-in and need the user's go-ahead** before you pass the flag:
+
+| flag | what it unlocks | why it is gated |
+|---|---|---|
+| `--allow-restart` | `docker compose restart bot`, which puts a real shutdown in the log window | it restarts the running bot |
+| `--allow-helper-post` | the four malformed bodies at `POST /mode` | a POST at the helper can move the 4070; the bodies are built so they cannot, but the endpoint owns a card |
+| `--emulate` | `scripts/e2e_emulate.py` inside the container | it writes history entries under the harness's fake channel key |
+| `--allow-chat` | `--emulate` also drives `/ai` | it spends a real inference on the chat backend |
+
+Never run `docker compose up / down / build / stop / rm` from this skill. The gate refuses
+them by name; do not route around it by calling docker directly.
+
+## What a green run means, and what it does not
+
+`host_gate.py` covers the machine-checkable half of P3, P5, P6, P8, P10, P11 and P14:
+the 3.12 type gate, lint, the offline suite, all five rehearsals, the compose services
+and their health, the helper's live mode and its malformed-body fix, the RAG sidecars
+in rag mode, Studio reachability, the four log lines P14 §B added, the module-import
+shape P6 §1 fixed, the empty-payload shape P11 §E6 fixed, tracebacks, the shutdown
+client-close, the contextual-fill counters, the Visual Anchor sheet shape and the
+perms table read back inside the container.
+
+It does **not** cover what a person sees in Discord. Those are listed at the end of
+every human-readable run, and they are the part that has to be reported back:
+
+- `/end_session` during a live `/ai` turn — no duplicate "session ended", no error,
+  the interrupted turn still lands in the archive.
+- `/help` and `/item_stats` arriving as a message **and an embed** in both fence shapes
+  (single and doubled), with content never empty.
+- `/ocr` on a real image (P14: the model call now succeeds).
+- `/perms` naming the missing permissions in the ephemeral reply.
+- `/remind` delivering at the scheduled time.
+- `/ai` showing a typing indicator, `/image` showing none.
+- `/character list` rendering the Visual Anchor with no invented detail.
+- `/generate_image "a party of 7 …"` and `/image` painting the whole cast —
+  a GPU-window action: **the user runs these, not an unattended agent.**
+
+So: a green table plus the human list answered is a checkpoint done. A green table
+alone is the machine half.
+
+## The Discord half, when there is no human at the keyboard
+
+Two harnesses cover part of the human list without anyone typing in Discord
+(`docs/e2e-testing.md`):
+
+```bash
+# Real dispatch, real retrieval, inside the container. Nothing is posted to Discord.
+docker compose exec -T bot python scripts/e2e_emulate.py /item_stats
+docker compose exec -T bot python scripts/e2e_emulate.py /character action=list
+docker compose exec -T bot python scripts/e2e_emulate.py /list_kb_docs
+docker compose exec -T bot python scripts/e2e_emulate.py /help
+docker compose exec -T bot python scripts/e2e_emulate.py /ai message="ping"
+
+# Real Discord traffic, from anywhere that can reach discord.com (no Docker).
+E2E_DRIVER_TOKEN=*** python scripts/e2e_discord_spike.py --mode prefix --text "ping"
+```
+
+The spike proves a reply lands and lets you read the payload the bot posted — that
+covers the *delivery* half of the fence/report checks. It cannot tell you what a
+rendered embed looks like on someone's screen, and it cannot judge whether an image
+painted the cast. Say which half you measured.
+
+Never drive `/generate_image`, `/image`, `/reindex_kb`, `/sync_kb` or `/upload_kb`
+from an unattended run: they own the 4070 window or rewrite the index, and the sweep's
+standing constraint is that no unattended tool loads a model onto the chat card or
+shortens a painting window.
+
+## Report the result where the sweep keeps its evidence
+
+Write the run into the package's checkpoint doc
+(`docs/internal/quality/P*_live_checkpoint.md`) or, for a whole-trunk run, into
+`docs/internal/quality/SWEEP_REPORT.md` §10 — with the **command, the date and the
+verdict**, in the shape P13 §F1 already uses. `gate.json` is a scratch artefact; the
+docs are the record. If a check FAILs, open a `qa/*` branch and fix it there rather
+than editing the doc to make the run look clean.
+
+## Order to run in
+
+1. `--fast` first: cheap gates, then services, then logs. A FAIL here is a broken
+   build or a stopped service — settle it before anything else.
+2. The full run (no `--fast`): adds the suite on the shipping interpreter.
+3. `--emulate` once the services are green: the dispatch/retrieval half, in-container.
+4. Ask the user before unlocking any mutating flag.
+5. Read the `NEEDS A PERSON` list back to the user verbatim and ask them to run those
+   — they are the difference between "the stack is healthy" and "the bot works".
