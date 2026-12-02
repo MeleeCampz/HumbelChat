@@ -435,3 +435,42 @@ async def test_botperms_does_not_publish_a_foreign_exception_body(monkeypatch):
     body = it.followup.send.await_args.args[0]
     assert "Permission check failed" in body
     assert "sekret" not in body
+
+class TestTheChecksTableIsReal:
+    """P14 §D: `_read_perms()` reads the CHECKS names off a permissions object with
+    `getattr(perms_obj, attr, None)`, so a name that does not exist on discord.py's
+    `Permissions` is not a crash — it is a permission the report can never answer,
+    printed as "unknown" forever. Same for `REQUIRED`: a required permission missing
+    from CHECKS can never appear in the verdict, which is worse than a crash because
+    the report looks complete.
+
+    The defensive getattr itself stays: `FakePerms` above deliberately omits
+    attributes, and a real `permissions_for()` on a guild-less channel can hand back a
+    partial object. The guard is on the TABLE, not the read.
+    """
+
+    def test_every_checked_name_is_a_real_discord_permission(self):
+        fake = [attr for attr, _label, _why in P.CHECKS if not hasattr(discord.Permissions, attr)]
+        assert fake == [], (
+            f"CHECKS names that discord.Permissions does not have: {fake} — _read_perms "
+            "would report them as unknown instead of raising"
+        )
+
+    def test_every_required_permission_is_actually_read(self):
+        unchecked = sorted(set(P.REQUIRED) - {attr for attr, _l, _w in P.CHECKS})
+        assert unchecked == [], f"REQUIRED but never read, so never verdicted: {unchecked}"
+
+    def test_the_labels_and_reasons_are_said_for_every_checked_name(self):
+        # A (name, label, why) row with an empty label/why renders a blank line in the
+        # report and says nothing to the reader.
+        bad = [attr for attr, label, why in P.CHECKS if not label.strip() or not why.strip()]
+        assert bad == [], bad
+
+    def test_the_guard_bites_on_a_typo(self, monkeypatch):
+        tampered = tuple(
+            ("send_messagse", label, why) if attr == "send_messages" else (attr, label, why)
+            for attr, label, why in P.CHECKS
+        )
+        monkeypatch.setattr(P, "CHECKS", tampered)
+        missing = [a for a, _l, _w in P.CHECKS if not hasattr(discord.Permissions, a)]
+        assert missing == ["send_messagse"], missing
