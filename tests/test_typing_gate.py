@@ -112,7 +112,22 @@ class TestTheDisagreementIsRecordedNotRemembered:
     def test_each_alternative_explains_its_own_count(self):
         for args, why in tg.MEASURED_ALTERNATIVES:
             assert args and why.strip(), args
-            assert "untyped" in why.lower(), why
+            assert len(why) > 60, f"an alternative named without a cause is a label: {why!r}"
+
+    def test_the_windows_reading_is_one_of_the_measured_shapes(self):
+        """A `# type: ignore` that is used on Linux and unused on Windows is an error on exactly one
+        machine, and the sweep has one interpreter. The host's main.py:682 `unused-ignore`
+        (typegate312.log) reproduced here under this flag before the fix — so the arm stays in the
+        gate instead of being a story about a laptop."""
+        alts = [a for args, _ in tg.MEASURED_ALTERNATIVES for a in args]
+        assert "--platform=win32" in alts, tg.MEASURED_ALTERNATIVES
+
+    def test_the_gate_names_the_versions_that_can_move_its_verdict(self):
+        """Not "a clean tree": a tree read by a named interpreter with named stubs. numpy 1.26 vs 2.x
+        moved three errors here and discord.py moved fifty, both measured at the same commit."""
+        said = tg.read_as()
+        assert "python " in said and "numpy" in said and "discord.py" in said, said
+        assert "mypy" in said and "win32" in said or "linux" in said, said
 
     def test_the_docstring_says_the_canonical_run_is_clean_today(self):
         doc = (REPO / "scripts" / "type_gate.py").read_text(encoding="utf-8")

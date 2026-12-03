@@ -76,7 +76,7 @@ def _tree(*paths: str, skip_data: bool = True) -> list[Path]:
         if not root.exists():
             continue
         for p in root.rglob("*.py"):
-            rel = p.relative_to(ROOT)
+            rel = p.relative_to(ROOT)          # a Path: the filters below read .parts
             parts = rel.parts
             if any(part in TREE_EXCLUDES for part in parts):
                 continue
@@ -100,7 +100,7 @@ class TestScratchMaterialDoesNotStay:
     def test_no_scratch_named_scripts_in_the_working_tree_either(self):
         """git ls-files cannot see an untracked file, and every probe script this
         repo has ever collected by accident was untracked."""
-        offenders = [str(p.relative_to(ROOT)) for p in _tree("scripts", "bot_core", "commands",
+        offenders = [p.relative_to(ROOT).as_posix() for p in _tree("scripts", "bot_core", "commands",
                                                             "kb", "utils", "config", "main.py")
                      if SCRATCH_PATTERNS.search(p.name)]
         assert not offenders, (
@@ -114,10 +114,10 @@ class TestScratchMaterialDoesNotStay:
         offenders = []
         for p in _tree("scripts", "bot_core", "commands", "kb", "utils", "config", "main.py"):
             if HARNESS_ENV.search(p.read_text(encoding="utf-8", errors="replace")):
-                offenders.append(str(p.relative_to(ROOT)))
+                offenders.append(p.relative_to(ROOT).as_posix())
         for p in _tree("tests"):
             if HARNESS_ENV.search(p.read_text(encoding="utf-8", errors="replace")):
-                offenders.append(str(p.relative_to(ROOT)) + " (tests may pin their own env, "
+                offenders.append(p.relative_to(ROOT).as_posix() + " (tests may pin their own env, "
                                                        "but not by reading the harness's)")
         assert not offenders, (
             f"files reading PI_* harness variables (a live config checker, not repo "
@@ -140,7 +140,7 @@ class TestHandRunToolsSayHowToRunThem:
         try:
             return ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))) or ""
         except SyntaxError as e:  # pragma: no cover - a broken script is its own failure
-            raise AssertionError(f"{path.relative_to(ROOT)} does not parse: {e}") from e
+            raise AssertionError(f"{path.relative_to(ROOT).as_posix()} does not parse: {e}") from e
 
     def _scripts(self) -> list[Path]:
         return sorted(p for p in (ROOT / "scripts").rglob("*.py")
@@ -149,7 +149,7 @@ class TestHandRunToolsSayHowToRunThem:
     def test_every_script_has_a_docstring_that_says_what_it_is(self):
         scripts = self._scripts()
         assert scripts, "no scripts found — this check has stopped meaning anything"
-        thin = {str(p.relative_to(ROOT)): len(self._docstring(p)) for p in scripts
+        thin = {p.relative_to(ROOT).as_posix(): len(self._docstring(p)) for p in scripts
                 if len(self._docstring(p)) < self.MIN_DOCSTRING_CHARS}
         assert not thin, f"scripts without a real header docstring: {thin}"
 
@@ -169,7 +169,7 @@ class TestHandRunToolsSayHowToRunThem:
                 continue
             doc = ast.get_docstring(ast.parse(p.read_text(encoding="utf-8"))) or ""
             if not self.RUN_LINE.search(doc):
-                missing.append(str(p.relative_to(ROOT)))
+                missing.append(p.relative_to(ROOT).as_posix())
         assert not missing, (
             f"scripts whose header never says how to run them: {missing}")
 
@@ -301,7 +301,7 @@ class TestPrivateDataPipelineStaysPrivate:
         offenders: list[str] = []
         undocumented: list[str] = []
         for p in found:
-            rel = str(p.relative_to(ROOT))
+            rel = p.relative_to(ROOT).as_posix()
             if "tools" not in p.parts and rel not in self.ALLOWED_OUTSIDE_TOOLS:
                 offenders.append(rel)
                 continue
@@ -499,13 +499,37 @@ class TestNoSourceWarnsWhenItIsCompiled:
     quoting `…\\Python312\\python.exe`), so the guard covers the tree rather than the file someone
     complained about."""
 
+    def test_a_repo_relative_path_is_built_in_one_form(self):
+        """`str(p.relative_to(ROOT))` is a different string on each machine: `bot_core\\images.py`
+        on the deployment machine, `bot_core/images.py` here. Every literal in this repo spells the
+        slash form — `docs/internal/quality/coverage_floors.json`, this file's own allow-list,
+        pyproject's omit patterns — so the shape quietly invented two failures on the host run of
+        2026-12-03 (`test_every_measured_module_belongs_to_exactly_one_package` and
+        `test_no_floor_names_a_module_that_no_longer_exists` reported files that exist).
+        `.as_posix()` is the form that means the same thing on both machines.
+        """
+        # ast, not text: the shape has to be found in code, not in the prose that warns about it.
+        offenders = []
+        for p in _tree("tests", "scripts"):
+            for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == "str" and node.args):
+                    continue
+                arg = node.args[0]
+                if (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
+                        and arg.func.attr == "relative_to"):
+                    offenders.append(f"{p.relative_to(ROOT).as_posix()}:{node.lineno}")
+        assert not offenders, (
+            "a repo-relative path reaching a comparison in a machine-local form "
+            "(use `.as_posix()`): " + ", ".join(offenders))
+
     def test_no_repo_source_emits_a_syntax_warning(self):
         import warnings
         files = _tree("bot_core", "commands", "kb", "utils", "config", "scripts", "tests")
         files.append(ROOT / "main.py")
         offenders: list[str] = []
         for p in files:
-            rel = str(p.relative_to(ROOT))
+            rel = p.relative_to(ROOT).as_posix()
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", SyntaxWarning)

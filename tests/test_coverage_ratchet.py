@@ -207,7 +207,10 @@ class TestTheRealFloorsFile:
     def _measured(self) -> list[str]:
         out: list[str] = []
         for d in SOURCE_DIRS:
-            out += [str(p.relative_to(ROOT)) for p in (ROOT / d).rglob("*.py")]
+            # `.as_posix()`, not str(): the floors file spells every module with "/" and
+            # scripts/coverage_floors.py normalises the same way, so a Windows `bot_core\\images.py`
+            # here is a fake finding about a file that exists.
+            out += [p.relative_to(ROOT).as_posix() for p in (ROOT / d).rglob("*.py")]
         out.append("main.py")
         out += list(SWEPT_SCRIPTS)
         return out

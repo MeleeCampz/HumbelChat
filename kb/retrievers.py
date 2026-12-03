@@ -284,9 +284,16 @@ def select_ranked_chunks(
     from config.settings import RAG_DEDUP_COSINE_TAU, RAG_DEDUP_ENABLED
     dedup = RAG_DEDUP_ENABLED and bool(embeddings_by_name)
     import numpy as np  # lazy: only paid when dedup is active
+    from numpy.typing import NDArray
 
-    sel_mat: np.ndarray | None = None     # (k, dim) matrix of selected embeddings
-    sel_norms: np.ndarray | None = None   # (k,) L2 norms, parallel to sel_mat
+    # `NDArray[dtype]`, not bare `np.ndarray`: numpy 1.26 (the deployment's version, and the one
+    # the host's mypy reads stubs from) has no type defaults on `ndarray`, so a bare annotation is
+    # a `disallow_any_generics` error there and clean under numpy 2 — which is why the sweep's
+    # type gate missed these three. Naming the dtype is also the true claim: `sel_mat` stays
+    # float32 through vstack, while `sel_norms` is float64 because `np.array([n])` / `np.append`
+    # promote a Python float.
+    sel_mat: NDArray[np.float32] | None = None   # (k, dim) matrix of selected embeddings
+    sel_norms: NDArray[np.float64] | None = None  # (k,) L2 norms, parallel to sel_mat
     sel_names: list[str] = []             # parallel to sel_mat rows
     skipped_by_rep: dict[str, list[str]] = {}
 
@@ -324,7 +331,7 @@ def select_ranked_chunks(
             embeddings_by_name.get(name)
             if dedup and embeddings_by_name is not None else None
         )
-        v: np.ndarray | None = None
+        v: NDArray[np.float32] | None = None
         n = 0.0
         if emb is not None:
             v = np.asarray(emb, dtype=np.float32)

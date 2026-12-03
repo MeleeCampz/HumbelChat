@@ -25,6 +25,8 @@ import json
 import logging
 import os
 import re
+import socket
+import subprocess
 import urllib.error
 import sys
 import time
@@ -159,6 +161,20 @@ class TestStateEndpoint:
         assert st["image_status_error"] is True
 
 
+
+def _require_af_unix() -> None:
+    """Skip with a named reason on a platform that has no AF_UNIX at all.
+
+    These arms prove the transport the deployment actually uses: the helper's container mounts
+    /var/run/docker.sock and every daemon call goes over AF_UNIX (`_UnixHTTPConnection`). A machine
+    without the socket family can neither prove nor disprove them, and a red line here reads as a
+    defect in code the bot never runs on this platform — an honest skip with a reason, the P12 §vault
+    fixture rule. Found by the host run of 2026-12-03, where these two were failures.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("no AF_UNIX on this platform: the arm under test is the deployment's docker "
+                    "socket, which this machine does not have")
+
 class TestDaemonTransport:
     """2026-11-05 live incident regression: the helper MUST speak to the
     daemon over the mounted unix socket. The original urllib version hit
@@ -192,6 +208,7 @@ class TestDaemonTransport:
     def test_docker_req_over_a_real_unix_socket(self, monkeypatch, tmp_path):
         """End-to-end transport proof: real AF_UNIX listener + the helper's
         _docker_req against it (no mocks)."""
+        _require_af_unix()
         import socket as _sock
         import threading
 
@@ -219,6 +236,7 @@ class TestDaemonTransport:
         _daemon_reachable() reported a HEALTHY daemon as unreachable and switch()
         refused everything — docker_ok:false while container lookups worked.
         A 2xx body must count as reachable whatever its content type."""
+        _require_af_unix()
         import socket as _sock
         import threading
 
@@ -767,26 +785,87 @@ class TestLoadModelHttpCodes:
             assert expect in str(exc.value), exc.value
 
 
+def _free_loopback_port() -> int:
+    """A port the OS just released, instead of one the test invented.
+
+    A fixed port is how a test stops testing its own process: the host run of 2026-12-03 left a
+    helper alive after Ctrl+C, and the next run's request was answered by THAT — a process the test
+    never started, with an environment it never set.
+    """
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def _last_words(proc) -> str:
+    """What the child printed, without waiting on a child that is still alive.
+
+    `proc.stdout.read()` on a PIPE held by a live process never returns. That is the line that
+    turned a 20-second failure into a 45-minute park in `suite312.log`: the test was about to say
+    "the helper never answered", and to do so it read a pipe of a helper that was still running.
+    Kill first, then read.
+    """
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    out = proc.stdout.read() if proc.stdout is not None else ""
+    return (out or "<the helper printed nothing>")[-1500:]
+
+
 class TestTheServiceItselfStarts:
+    def test_the_helper_is_killed_before_its_output_is_read(self):
+        """`_last_words` is the anti-hang, and it is measurable: a child sleeping 30 s has to be
+        dead and its pipe readable in about a second, not 29."""
+        import subprocess
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        started = time.monotonic()
+        words = _last_words(proc)
+        assert proc.poll() is not None, "the child has to be dead before the pipe is read"
+        assert time.monotonic() - started < 8, f"took {time.monotonic() - started:.1f}s — that is a wait, not a read"
+        assert isinstance(words, str) and words
+
     def test_the_script_boots_and_answers_mode(self, tmp_path):
         """`if __name__ == "__main__"` is the container's entrypoint. Nothing ran
         it: a helper that cannot start is invisible to every floor and test above.
         Hermetic: a real loopback listener with the docker socket and Studio pointed
-        at things that refuse instantly."""
+        at things that refuse instantly.
+
+        The host run of 2026-12-03 parked in this test — `suite312.log` carries faulthandler's
+        dump of it: `getresponse` → `_read_status` → `socket.readinto`, 25 % of the way through the
+        suite. The request was ACCEPTED and never answered. What is measured is the shape of the
+        failure; the inference is why: this test handed the helper `DOCKER_HOST=unix://<path>`, and
+        on Windows AF_UNIX is a named-pipe open, which an absent pipe does not answer within the
+        socket's own timeout — so the handler thread sits and no status line ever arrives. The
+        docker half is now a TCP endpoint that refuses instantly on every platform, which is what
+        "pointed at things that refuse instantly" was always supposed to mean.
+        """
         import http.client
         import subprocess
 
-        port = 8199
+        port = _free_loopback_port()
+        absent = str(tmp_path / "absent.sock")
         env = {**os.environ, "PORT": str(port),
-               "DOCKER_SOCKET": str(tmp_path / "absent.sock"),
-               "DOCKER_HOST": f"unix://{tmp_path}/absent.sock",
+               "DOCKER_SOCKET": absent,
+               "DOCKER_HOST": f"unix://{absent}" if os.name == "posix" else "http://127.0.0.1:1",
                "STUDIO_URL": "http://127.0.0.1:1",
                "IMAGE_MODEL": ""}
         proc = subprocess.Popen([sys.executable, "scripts/gpu_switch_helper.py"],
                                 cwd=REPO, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
         try:
-            for _ in range(60):
+            resp = body = None
+            deadline = time.monotonic() + 25        # a bound someone can read, not 60 blind attempts
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    pytest.fail(f"the helper exited before it answered (code {proc.returncode}):\n"
+                                f"{_last_words(proc)}")
                 try:
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                     conn.request("GET", "/mode")
@@ -796,15 +875,19 @@ class TestTheServiceItselfStarts:
                     break
                 except OSError:
                     time.sleep(0.1)
-            else:
-                pytest.fail(f"the helper never answered: {proc.stdout.read()[:400]}")
+            if resp is None:
+                pytest.fail(f"the helper never answered within 25s on port {port}:\n{_last_words(proc)}")
             assert resp.status == 200
             assert body["mode"] == "image"          # no containers: derived, not remembered
-            assert body["docker_ok"] is False       # the socket is deliberately absent
+            assert body["docker_ok"] is False       # the docker endpoint is deliberately unusable
             assert body["image_status_error"] is True
         finally:
             proc.terminate()
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()      # a helper that outlives this test answers the NEXT one
+                proc.wait(timeout=5)
 
 
 class TestStudioOverASocket:

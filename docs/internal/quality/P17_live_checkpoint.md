@@ -278,3 +278,79 @@ Thread 0x… [python3] (most recent call first):
 and the run continued. pytest's own switch, no new dependency: a parked suite names the file, the line
 and the test it is stuck in. `check_suite` also gained `--suite-timeout` (default unchanged at 3600) so
 the bound is a knob rather than a number hidden in a script.
+
+## 14. The third host run (2026-12-03, 02:08–02:12) — both open questions answered from artifacts
+
+Two files on the mount, no guessing needed.
+
+### `typegate312.log` — the four errors, verbatim
+
+```
+mypy bot_core commands kb utils config main.py   (project config: strict = true globally)
+kb\retrievers.py:288: error: Missing type arguments for generic type "ndarray"  [type-arg]
+kb\retrievers.py:289: error: Missing type arguments for generic type "ndarray"  [type-arg]
+kb\retrievers.py:327: error: Missing type arguments for generic type "ndarray"  [type-arg]
+main.py:682: error: Unused "type: ignore" comment  [unused-ignore]
+Found 4 errors in 2 files (checked 66 source files)
+```
+
+Two causes, both about **the machine reading the tree**, not about the sweep's changes:
+
+* `main.py:682` is the P17 §4 Windows liveness line (`ctypes.windll.kernel32`). The ignore is *used*
+  when mypy reads the tree as non-Windows (typeshed has no `windll` there) and *unused* when it reads
+  it as Windows — and strict makes an unused ignore an error. **Reproduced here** with
+  `mypy --platform=win32 main.py` against the pre-fix file: the identical `unused-ignore` line. The
+  fix lists both codes (`# type: ignore[attr-defined, unused-ignore]`) and the gate now measures the
+  Windows reading as one of its standing arms.
+* `np.ndarray` with no type arguments is an error under numpy **1.26** stubs (the deployment pins
+  `numpy==1.26.4`) and clean under numpy **2.x** (this sandbox has 2.5.4), because 2.x gives
+  `ndarray` PEP-696 type defaults. The three arms are now `NDArray[np.float32]` /
+  `NDArray[np.float64]` — which is also the honest claim (`sel_mat` stays float32 through `vstack`;
+  `sel_norms` is float64 because `np.array([n])` and `np.append` promote a Python float). **This arm
+  cannot be reproduced here** — it needs a numpy 1.26 reader, i.e. the host.
+
+`scripts/type_gate.py` now prints the machine its verdict belongs to, because two claims about one
+commit were the whole confusion:
+
+```
+mypy bot_core commands kb utils config main.py   (project config: strict = true globally)
+  read as: python 3.14.4 on linux, mypy 2.3.1, numpy 2.5.4, discord.py 2.7.1
+```
+
+### `suite312.log` — where the suite parked, and the four failures before it
+
+The run began at **02:12:36** (proved by `cpython-312` `.pyc` rewrites for exactly the two files the
+previous commit had changed) and got to 25 % before the `faulthandler_timeout = 120` dump landed at
+02:14:56: `getresponse → _read_status → socket.readinto` inside
+`tests/test_gpu_switch_helper.py::test_the_script_boots_and_answers_mode`. Nothing was printed after
+the dump.
+
+The four `F` characters map to test numbers exactly (pytest `-q` prints 72 chars per line and the
+percent is `line × 72 / 2582`): line 7 (19 %) has them at positions 14–15 → tests **446, 447**; line 8
+(22 %) at 54–55 → tests **558, 559**. In collection order those are:
+
+| test | cause |
+|---|---|
+| `test_coverage_ratchet.py::TestTheRealFloorsFile::test_every_measured_module_belongs_to_exactly_one_package` | `str(p.relative_to(ROOT))` yields `bot_core\images.py` on Windows; `coverage_floors.json` spells `bot_core/images.py`. Two set differences, both files that exist |
+| `…::test_no_floor_names_a_module_that_no_longer_exists` | the same separator, read the other way |
+| `test_gpu_switch_helper.py::TestDaemonTransport::test_docker_req_over_a_real_unix_socket` | no `socket.AF_UNIX` on this platform — the arm proves the container's docker socket |
+| `…::test_plain_text_ping_body_is_not_a_failure` | same |
+
+Fixed: `.as_posix()` for every repo-relative comparison in those tests, plus a new `ast`-based hygiene
+guard that rejects `str(x.relative_to(ROOT))` anywhere in `tests/` or `scripts/` (verified against a
+planted offender), and a named `pytest.skip` for the AF_UNIX arms instead of a false failure.
+
+### The park itself: three hazards in one test
+
+* `port = 8199` — a fixed port. A helper left alive by an interrupted run answers the *next* run's
+  request, so the test talks to a process it never started. Now: a port the OS just released.
+* `DOCKER_HOST=unix://<path>` on Windows — measured: the request was **accepted and never answered**;
+  the inference is that AF_UNIX there is a named-pipe open that an absent pipe does not answer within
+  `sock.settimeout`. The docker half is now a TCP endpoint that refuses instantly on every platform.
+* `proc.stdout.read()` in the failure path — reading a pipe held open by a **live** child never
+  returns. This is the line that turned a 20-second failure into a 45-minute hang, and it is the
+  general defect: `_last_words()` kills the child first, then reads. `test_the_helper_is_killed_before_its_output_is_read`
+  measures it (a 30-second sleeper has to be dead and readable in under 8 s).
+
+Measured with the whole suite here: **2585 passed**, all 12 coverage floors held (swept source 90.03 %),
+`ruff` clean, `type_gate` clean on both platform readings.

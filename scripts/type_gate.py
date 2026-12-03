@@ -52,6 +52,12 @@ shapes worth knowing before anyone reads a count:
       commands/registration.py ALONE, for decorators this repo does not own. The flag
       that looks like a speed-up manufactures the error class it then reports, which is
       how a repo can believe "mypy is failing" while its own code is fine.
+  same targets read as a Windows tree (`--platform=win32`)   clean here; 4 errors there
+      `sys.platform` and the stubs change which `# type: ignore` lines are USED, and strict makes an
+      unused one an error in its own right. This is the arm that reproduces the host's main.py:682
+      finding on a Linux machine, and the numpy half of it is the same class: the deployment pins
+      numpy 1.26, whose `ndarray` has no type defaults, so a bare `np.ndarray` annotation is an
+      error there and clean here (kb/retrievers.py's three, since named NDArray[dtype]).
   scripts/                                        ~303 errors
       Out of scope BY WRITTEN OVERRIDE (offline rehearsals, probes, hand-run tools). The
       one script that runs in production — scripts/gpu_switch_helper.py, the compose
@@ -80,6 +86,13 @@ MEASURED_ALTERNATIVES = [
         "skipping imports makes discord.py/openai read as untyped, so third-party "
         "decorators are reported as this repo's problem (untyped-decorator)",
     ),
+    (
+        ["--platform=win32"],
+        "reading the tree as a Windows tree changes which ignores are USED — ctypes.windll "
+        "exists in typeshed there and not here — and an unused ignore is itself an error under "
+        "strict. main.py:682 (P17 §4) reported `unused-ignore` on the host and nothing on this "
+        "sandbox at the same commit: measured with this exact flag, before the fix",
+    ),
 ]
 
 
@@ -95,6 +108,27 @@ def _run(args: list[str]) -> tuple[int, str]:
 NO_TOOL_EXIT = 4
 """Exit status meaning "there is no mypy here", which is not the same report as "there are errors".
 `scripts/host_gate.py` turns it into a SKIP with a reason instead of a FAIL with a number."""
+
+
+def read_as() -> str:
+    """What this interpreter and these installed stubs make the verdict.
+
+    Versions, not adjectives: the sweep has had a "clean" claim and a "4 errors" claim about the
+    same commit, and the difference was the machine reading it.
+    """
+    import importlib.metadata
+    import platform as _platform
+
+    def ver(pkg: str) -> str:
+        try:
+            return f"{pkg} {importlib.metadata.version(pkg)}"
+        except importlib.metadata.PackageNotFoundError:
+            return f"{pkg} not installed"
+
+    # numpy and discord.py are named because both have moved this repo's verdict: numpy's `ndarray`
+    # type defaults (1.26 vs 2.x) and discord.py's decorators (P14 §E's untyped-decorator arm).
+    return (f"python {_platform.python_version()} on {sys.platform}, "
+            f"{ver('mypy')}, {ver('numpy')}, {ver('discord.py')}")
 
 
 def _verdict(code: int, out: str) -> tuple[str, int]:
@@ -141,6 +175,14 @@ def main(argv: list[str] | None = None) -> int:
 
     targets = args.target or CANONICAL_TARGETS
     print(f"mypy {' '.join(targets)}   (project config: strict = true globally)")
+    if not args.quiet:
+        # A mypy verdict belongs to a machine as much as to a tree: it reads the stubs that are
+        # INSTALLED and treats `sys.platform` as the platform it is running on. The sweep's "clean"
+        # was measured on Linux with numpy 2.x; the deployment machine answered 4 errors at the same
+        # commit (docs/internal/quality/P17_live_checkpoint.md §14, typegate312.log) because it is
+        # Windows with numpy 1.26, whose `ndarray` has no type defaults. These are the numbers that
+        # have to be in the room before any count is read as a claim about the code.
+        print(f"  read as: {read_as()}")
     code, out = _run(targets)
     verdict, status = _verdict(code, out)
     if not args.quiet:

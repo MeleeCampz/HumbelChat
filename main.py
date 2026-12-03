@@ -679,7 +679,12 @@ def _win_pid_is_alive(pid: int) -> bool:
 
     query_limited_information = 0x1000
     still_active = 259
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    # Both codes on purpose. `ctypes.windll` does not exist in typeshed when mypy reads the
+    # tree as a non-Windows tree (the sandbox, the container), and it does exist when mypy runs
+    # ON Windows — which is where the suite runs. One code therefore produces the other error:
+    # the host run of 2026-12-03 reported `Unused "type: ignore" comment` here (typegate312.log),
+    # and a bare ignore is clean only on the machine that is not Windows.
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined, unused-ignore]
     try:
         handle = kernel32.OpenProcess(query_limited_information, False, pid)
     except OSError:
