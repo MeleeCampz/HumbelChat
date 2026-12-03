@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -181,6 +182,40 @@ EMULATED_SAFE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 EMULATED_CHAT_COMMAND: tuple[str, tuple[str, ...]] = ("/ai", ("message=ping",))
 
 
+def _child_env() -> dict[str, str]:
+    """The environment every subprocess the gate runs inherits.
+
+    `PYTHONIOENCODING`/`PYTHONUTF8` make the python children — pytest, the rehearsals, the type gate —
+    write UTF-8 instead of the console's legacy code page. On the host on 2026-12-03 they did not, and
+    the gate spent a whole run collecting text it then could not print (see `_emit`)."""
+    return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+
+def _emit(stream: Any, text: str) -> None:
+    """Print a line on a console that may not be able to encode it.
+
+    The host's console is cp1252. The host run of 2026-12-03 finished EVERY check and then died in
+    `print(r.line(timing=True))`:
+
+        UnicodeEncodeError: 'charmap' codec can\'t encode character \'\\ufffd\' in position 346
+
+    The U+FFFD had come in through the gate\'s own decoding of a rehearsal\'s cp1252 output, so it
+    measured the machine and could not report it. Two fixes, one on each side: decode undecodable
+    bytes as escapes instead of replacement characters, and let the write fall back to the stream\'s own
+    encoding. A row that arrives as `\\udcff` is ugly and still a measurement; a traceback at the print
+    is not."""
+    try:
+        stream.write(text + "\n")
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        data = (text + "\n").encode(enc, "backslashreplace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            buffer.write(data)
+        else:  # pragma: no cover - a stream with no buffer and a strict encoding
+            stream.write(data.decode(enc, "backslashreplace"))
+
+
 @dataclass
 class Options:
     suite: bool = True
@@ -193,6 +228,11 @@ class Options:
     #: Known-benign traceback fragments a repo owner can add with --expect-traceback, so a real
     #: but understood line does not turn the gate red forever (and never silently).
     expected_tracebacks: tuple[str, ...] = ()
+    #: How long the suite may run before the gate calls it a hang. The sandbox runs 2 575 tests in
+    #: 40 s; the host run of 2026-12-03 parked for 45 minutes printing nothing, because `--json`
+    #: buffers until the end and `-p no:cacheprovider` leaves nothing to watch. Long enough for a slow
+    #: machine, and a knob, so the wait is a decision rather than a surprise.
+    suite_timeout: int = 3600
 
 
 class Gate:
@@ -214,7 +254,8 @@ class Gate:
             started = time.monotonic()
             proc = subprocess.run(
                 cmd, cwd=str(self.root), capture_output=True, text=True, timeout=timeout,
-                encoding="utf-8", errors="replace",
+                encoding="utf-8", errors="backslashreplace",
+                env=_child_env(),
             )
         except FileNotFoundError as exc:
             self._trace(cmd, 127, started)
@@ -300,7 +341,7 @@ def read_env_file(path: pathlib.Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
         return out
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in path.read_text(encoding="utf-8", errors="backslashreplace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -541,7 +582,7 @@ def check_lint(g: Gate) -> Result:
 
 def check_suite(g: Gate) -> Result:
     rc, out, err = g.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
-                         timeout=3600)
+                         timeout=g.opts.suite_timeout)
     text = out + err
     # Same shape as type_gate: this interpreter has no pytest. Reported as "0 passed / FAIL" on the
     # host on 2026-12-02, which reads like a broken suite and is a missing dependency (P17 §2).
@@ -685,7 +726,7 @@ def check_rag_sidecars(g: Gate) -> Result:
         return Result("rag_sidecars", "SKIP", "the card is in image mode: llama.cpp reranker and embedder "
                       "are STOPPED BY DESIGN (AGENTS.md: one mode at a time)", "AGENTS.md GPU split")
     compose = g.root / "docker-compose.yml"
-    ports = compose_publish_map(compose.read_text(encoding="utf-8", errors="replace")) if compose.is_file() else {}
+    ports = compose_publish_map(compose.read_text(encoding="utf-8", errors="backslashreplace")) if compose.is_file() else {}
     wanted = {svc: ports.get(svc, []) for svc in ("reranker-llama", "embedder-llama")}
     rows: list[str] = []
     down: list[str] = []
@@ -1101,7 +1142,7 @@ def _venv_notes(root: pathlib.Path, executable: str) -> list[str]:
     cfg = venv / "pyvenv.cfg"
     if cfg.is_file():
         m = re.search(r"version_info\s*=\s*(\d+)\.(\d+)", cfg.read_text(encoding="utf-8",
-                                                                         errors="replace"))
+                                                                         errors="backslashreplace"))
         if m and exe.name.lower().startswith("python") and venv in exe.parents:
             claimed = f"{m.group(1)}.{m.group(2)}"
             if not sys.version.split()[0].startswith(claimed + "."):
@@ -1156,6 +1197,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--expect-traceback", action="append", default=[],
                    help="a traceback fragment this repo KNOWS to be benign (repeatable; each one is "
                         "printed in the run, so an acknowledgement is never silent)")
+    p.add_argument("--suite-timeout", type=int, default=3600,
+                   help="seconds the suite check may take before it is reported as a hang (default 3600)")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="echo every subprocess (command, exit code, seconds) to stderr. Use it once "
                         "to see what a real run costs; a run that costs ~0s measured nothing")
@@ -1164,6 +1207,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    # The console is cp1252 on Windows. Ask the streams themselves to escape what they cannot write;
+    # _emit is the belt. A gate that has already done the measuring must not die on the way out.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):  # pragma: no cover - a replaced sys.stdout in tests
+            pass
     opts = Options(
         suite=not args.fast,
         allow_restart=args.allow_restart,
@@ -1172,6 +1222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         emulate=args.emulate,
         allow_chat=args.allow_chat,
         expected_tracebacks=tuple(args.expect_traceback),
+        suite_timeout=args.suite_timeout,
         verbose=args.verbose,
     )
     gate = Gate(opts)
@@ -1186,27 +1237,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         # stdout stays a pure JSON array so it can be redirected into a file; the banner and the
         # tally go to STDERR, so `--json > gate.json` is never a silent terminal.
-        print(json.dumps([r.__dict__ for r in results], indent=2))
+        _emit(sys.stdout, json.dumps([r.__dict__ for r in results], indent=2))
         for note in notes:
-            print(note, file=sys.stderr)
-        print(counts_line, file=sys.stderr)
+            _emit(sys.stderr, note)
+        _emit(sys.stderr, counts_line)
     else:
-        print(f"\nhost gate — {gate.root}")
+        _emit(sys.stdout, f"\nhost gate — {gate.root}")
         for note in notes:
-            print(f"  {note}")
+            _emit(sys.stdout, f"  {note}")
         if opts.expected_tracebacks:
-            print(f"  acknowledged tracebacks: {list(opts.expected_tracebacks)}")
-        print()
+            _emit(sys.stdout, f"  acknowledged tracebacks: {list(opts.expected_tracebacks)}")
+        _emit(sys.stdout, "")
         for r in results:
-            print(r.line(timing=True))
-        print()
-        print(f"  {counts_line}")
-        print("\n  NEEDS A PERSON (a green run here does not cover these):")
+            _emit(sys.stdout, r.line(timing=True))
+        _emit(sys.stdout, "")
+        _emit(sys.stdout, f"  {counts_line}")
+        _emit(sys.stdout, "\n  NEEDS A PERSON (a green run here does not cover these):")
         for label, doc in NEEDS_A_PERSON:
-            print(f"    - {label}   [{doc}]")
+            _emit(sys.stdout, f"    - {label}   [{doc}]")
         skipped = sum(1 for r in results if r.status == "SKIP")
-        print("\n  A SKIP is this sandbox-or-host boundary, not a pass. Read the reasons:")
-        print(f"  this run SKIPped {skipped} of {len(results)} checks and exited "
+        _emit(sys.stdout, "\n  A SKIP is this sandbox-or-host boundary, not a pass. Read the reasons:")
+        _emit(sys.stdout, f"  this run SKIPped {skipped} of {len(results)} checks and exited "
               f"{1 if any(r.status == 'FAIL' for r in results) else 0}"
               " — a SKIP is never counted as a pass.")
     return 1 if any(r.status == "FAIL" for r in results) else 0

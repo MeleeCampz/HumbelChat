@@ -516,6 +516,21 @@ class TestNoSourceWarnsWhenItIsCompiled:
                 offenders.append(f"{rel}: does not parse ({exc})")
         assert not offenders, f"sources that warn when compiled: {offenders}"
 
+    def test_the_suite_has_a_dead_man_switch(self):
+        """A parked suite has to name the test it parked in. The host run of 2026-12-03 sat inside
+        `check_suite` for 45 minutes with nothing printed — collection had finished (107 `cpython-312`
+        .pyc files written in 5 s) and then silence, because `--json` buffers until the end and
+        `-p no:cacheprovider` leaves nothing on disk to watch. `faulthandler_timeout` is pytest's own
+        switch (measured: `Timeout (0:00:02)!` followed by the frame inside the sleeping test), so a
+        stall reports WHERE instead of asking a person to guess.
+        """
+        import tomllib
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        seconds = cfg["tool"]["pytest"]["ini_options"].get("faulthandler_timeout")
+        assert isinstance(seconds, int) and 0 < seconds < 600, (
+            f"faulthandler_timeout = {seconds!r}: it has to be a real timeout, short enough that a "
+            "dump arrives while someone is still watching the run")
+
     def test_the_two_files_that_taught_this_guard_are_still_raw(self):
         """Both gate scripts quote Windows paths in their module docstrings. Losing the `r` is a
         one-character change that a green suite does not notice."""

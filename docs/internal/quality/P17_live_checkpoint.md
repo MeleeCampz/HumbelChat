@@ -200,3 +200,81 @@ Not proven: a fresh shutdown (§5), the malformed-body rejections at `/mode`, th
 surface, whether Studio accepts **the bot's own credential** (the 401 in §2 — `check_studio` now sends
 the `IMAGE_INFER_API_KEY`/`INFER_API_KEY` bearer the image backend sends, so the next run answers that
 question instead of reporting INFO), and the whole static half (§6).
+
+---
+
+## 11. The second host run (2026-12-03 01:11) — the static half, measured at last
+
+`.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` at 00:51 (`.venv` now holds mypy 2.3.1,
+ruff 0.16.8, pytest 9.1.1, coverage 7.18.0 and the project installed editable), then
+`.\.venv\Scripts\python.exe scripts\host_gate.py --fast *> gate_fast.log`. The log is UTF-16 (PowerShell
+`*>`) and its first lines are the part that matters:
+
+```
+host gate — C:\Repos\GitHub_Me\HumbelChat
+  python 3.12.3  C:\Repos\GitHub_Me\HumbelChat\.venv\Scripts\python.exe      ← the venv, first time
+  repo …  checks 21  wall 98.2s
+  `docker compose ps` exit 0: 4 container(s)
+
+  PASS   dev_tools  — mypy, pytest and ruff all importable here
+  FAIL   type_gate  — verdict: 4 error(s)                                    (64.1s)
+  PASS   lint       — All checks passed!                                      (0.6s)
+  SKIP   suite      — skipped by --fast
+```
+
+Then the run died printing the fifth row — see §12. And the `--json` run that followed (§13) parked.
+
+### `type_gate FAIL — 4 errors` is the finding, and it narrows what "clean" meant
+
+The sweep's typing promise has been measured on **this sandbox's** interpreter (3.14) with **this
+sandbox's** `site-packages`. mypy's answers depend on the stubs of the libraries that are actually
+installed, so "0 errors over 66 files" was never a statement about the deployment dependency set —
+numpy 1.26.4, discord.py 2.7.1, fastembed 0.8.0 and the rest as the host's `.venv` has them, on the
+interpreter the bot runs on. Four errors there is not a regression introduced by the sweep; it is the
+first measurement of the machine the code ships on. The text is outstanding:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\type_gate.py --explain *> typegate312.log
+```
+
+## 12. The kit's own Windows defect, found by the same run
+
+Every check finished and then the gate crashed on its own output:
+
+```
+  File "C:\Repos\GitHub_Me\HumbelChat\scripts\host_gate.py", line 1201, in main
+    print(r.line(timing=True))
+  File "…\Lib\encodings\cp1252.py", line 19, in encode
+UnicodeEncodeError: 'charmap' codec can't encode character '\ufffd' in position 346
+```
+
+`Gate.run` decoded a rehearsal's output with `errors="replace"`, so a cp1252 byte became U+FFFD inside a
+Result detail, and the host's cp1252 console cannot encode U+FFFD. The gate measured the machine and
+could not report it — invisible on every machine this kit was written and tested on, because those
+consoles are UTF-8. Fixed in P18 §1: children are told to write UTF-8 (`PYTHONUTF8=1`,
+`PYTHONIOENCODING=utf-8`), undecodable bytes arrive as `\xe9`-style escapes instead of replacement
+characters, and every row goes through `_emit`, which falls back to the stream's own encoding. Five
+tests, one of which drives a strict cp1252 stream with no `reconfigure` — the shape that crashed.
+
+## 13. The suite park, and the dead-man switch it justified
+
+`.\.venv\Scripts\python.exe scripts\host_gate.py --json *> gate.json` started at **01:12:46** (that is
+when `gate.json` appeared, at 0 bytes) and was still running at 01:57 — 45 minutes, with nothing to
+read, because `--json` writes at the end and `-p no:cacheprovider` leaves nothing on disk. What the
+mount does show is that the stall is inside **execution**, not collection: **107 `cpython-312` `.pyc`
+files** for `tests/` were written between **01:12:49 and 01:12:54** (101 test modules + `conftest` +
+`vault` + helpers) — pytest collected the whole suite in about five seconds and then no further import
+happened for 45 minutes.
+
+`pyproject.toml` now sets `faulthandler_timeout = 120`, measured in isolation first: a test sleeping 6 s
+under `-o faulthandler_timeout=2` printed
+
+```
+Timeout (0:00:02)!
+Thread 0x… [python3] (most recent call first):
+  File "/tmp/p18/test_hang_probe.py", line 3 in test_a_parked_test
+```
+
+and the run continued. pytest's own switch, no new dependency: a parked suite names the file, the line
+and the test it is stuck in. `check_suite` also gained `--suite-timeout` (default unchanged at 3600) so
+the bound is a knob rather than a number hidden in a script.

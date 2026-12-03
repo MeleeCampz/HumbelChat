@@ -19,6 +19,7 @@ subprocess on a machine this suite is not on.
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import pathlib
 import subprocess
@@ -1122,3 +1123,82 @@ class TestTheStudioCredential:
         res = hg.check_studio(gate)
         assert res.status == "FAIL" and "INFER_API_KEY sent" in res.detail, res.detail
         assert "IMAGE_INFER_API_KEY sent" not in res.detail
+
+
+class TestTheGateCanReportOnAWindowsConsole:
+    """The host run of 2026-12-03 measured 21 checks and then died printing them:
+
+        File "…\\scripts\\host_gate.py", line 1201, in main
+            print(r.line(timing=True))
+        UnicodeEncodeError: 'charmap' codec can't encode character '\\ufffd' in position 346
+
+    The character was the gate's own doing: `Gate.run` decoded a rehearsal's cp1252 output with
+    `errors="replace"`, so the replacement char travelled from a subprocess into a Result detail and
+    into a `print` on a console whose code page has no such character. A gate that measures a machine
+    and cannot report it is worse than no gate, and the failure is invisible anywhere the console
+    happens to be UTF-8 — which is every run this kit was written and tested on.
+    """
+
+    def test_undecodable_child_output_arrives_as_an_escape(self, tmp_path):
+        gate = make_gate(tmp_path)
+        rc, out, _err = gate.run([sys.executable, "-c",
+                                  "import sys; sys.stdout.buffer.write(b'qa_p5 said caf\\xe9 here')"])
+        assert rc == 0
+        assert "\ufffd" not in out, ("U+FFFD is the character that killed the print on cp1252; an "
+                                     "undecodable byte has to arrive as something the console can write")
+        assert "qa_p5 said" in out and "re" in out, out
+        assert "\\xe9" in out, f"the byte should be visible as an escape, not hidden: {out!r}"
+
+    def test_the_children_are_told_to_write_utf8(self, tmp_path):
+        """Half the fix is upstream: python children answering in the legacy code page is what produced
+        the undecodable bytes in the first place."""
+        gate = make_gate(tmp_path)
+        rc, out, err = gate.run([sys.executable, "-c",
+                                 "import os; print(os.environ['PYTHONUTF8'], os.environ['PYTHONIOENCODING'])"])
+        assert rc == 0, err
+        assert out.strip() == "1 utf-8"
+
+    def test_emit_writes_through_a_console_that_refused_the_character(self):
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        hg._emit(stream, "  FAIL   rehearsals  — qa_p5 said caf\ufffd here")
+        raw = buf.getvalue()
+        assert raw, "the fallback has to actually write something"
+        assert b"qa_p5 said caf" in raw and b"\\ufffd" in raw, raw
+        assert b"here" in raw
+
+    def test_a_strict_console_does_not_kill_the_run(self, tmp_path, monkeypatch):
+        """`reconfigure(errors=...)` is the first fix and a normal TextIOWrapper has it. This stream has
+        neither `reconfigure` nor a lenient encoder, which is the shape that crashed the host run — and
+        the run still has to finish and exit on its measurements."""
+        class Cp1252:
+            encoding = "cp1252"
+
+            def __init__(self) -> None:
+                self.buffer = io.BytesIO()
+
+            def write(self, s: str) -> None:
+                self.buffer.write(s.encode(self.encoding, "strict"))
+
+            def flush(self) -> None:
+                pass
+
+        out, err = Cp1252(), Cp1252()
+        monkeypatch.setattr(hg.sys, "stdout", out)
+        monkeypatch.setattr(hg.sys, "stderr", err)
+        monkeypatch.setattr(hg, "CHECKS", (hg.Check("rehearsals", "P17 §2", lambda g: hg.Result(
+            "rehearsals", "FAIL", "qa_p5 said caf\ufffd here")),))
+        assert hg.main(["--fast"]) == 1, "the exit code still answers the measurement, not the print"
+        raw = out.buffer.getvalue()
+        assert b"FAIL   rehearsals" in raw and b"qa_p5 said caf\\ufffd here" in raw, raw
+        assert b"NEEDS A PERSON" in raw, "the human half still gets said"
+
+    def test_the_suite_bound_is_the_knob(self, tmp_path):
+        """45 minutes of nothing is what a default that nobody can see bought on 2026-12-03."""
+        gate = make_gate(tmp_path, suite_timeout=42)
+        seen: list[int] = []
+        gate.run = lambda argv, *, timeout: (seen.append(timeout), 0, "2388 passed", "")[1:]
+        res = hg.check_suite(gate)
+        assert res.status == "PASS" and seen == [42]
+        assert hg.Options().suite_timeout == 3600, "the default stays generous; the knob is the point"
+        assert hg._parser().parse_args(["--suite-timeout", "60"]).suite_timeout == 60

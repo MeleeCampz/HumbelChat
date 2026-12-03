@@ -89,6 +89,13 @@ exclude = ["tests*", "temp*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# pytest's built-in dead-man switch, no dependency: after this many seconds inside ONE test,
+# faulthandler dumps the traceback of every thread and the run keeps going. The host run of
+# 2026-12-03 parked inside the suite check for 45 minutes printing nothing at all — collection
+# had finished (107 cpython-312 .pyc files written in 5 s) and then silence, because --json
+# buffers until the end and -p no:cacheprovider leaves nothing on disk to watch. A parked
+# suite has to name where it parked: the dump carries the file, the line and the test.
+faulthandler_timeout = 120
 markers = [
     # Opt-in escape hatch for the hermeticity tripwire in tests/conftest.py
     # (_no_outside_network). No test in this repo uses it; it exists so the
