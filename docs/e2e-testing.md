@@ -16,6 +16,39 @@ docker compose exec -T bot python scripts/e2e_emulate.py /item_stats
 docker compose exec -T bot python scripts/e2e_emulate.py /character action=list
 ```
 
+### The whole surface, automated: `--all`
+
+```bash
+# read-only commands only (dispatch, item tables, KB listing, roster — no model call)
+docker compose exec -T bot python scripts/e2e_emulate.py --all
+docker compose exec -T bot python scripts/e2e_emulate.py --all --tiers safe,chat,image
+docker compose exec -T bot python scripts/e2e_emulate.py --all --tiers mutating   # writes state
+```
+
+`--all` reads the scenario table in `scripts/e2e_scenarios.py` — one scenario per
+registered command, **checked against the tree by `tests/test_e2e_scenarios.py`**, so a
+command added to the bot without a scenario fails the suite. It prints `PASS/FAIL/SKIP`
+per command and an `n/m scenario(s) passed` summary; `--json` also emits a single
+`SURFACE_JSON={…}` line for a machine reader (stdout carries the bot's own logging, so a
+consumer greps that prefix).
+
+The tiers exist because the commands are not equally safe to run unattended:
+
+| tier | what it does | default? |
+| --- | --- | --- |
+| `safe` | read-only: `/help`, `/item_stats`, `/item_search`, `/list_kb_docs`, `/character`, `/session_info`, `/botperms`, `/ai_stop` | yes |
+| `chat` | spends a model call, writes nothing: `/ai`, `/translate`, `/summarize`, `/ocr` | yes |
+| `image` | `/generate_image dry=true` — the rewrite runs, **nothing is painted**, the 4070 is never switched | yes |
+| `mutating` | writes state: `/clear_history`, `/roll_items`, `/reset_rolls`, `/item_include`, `/item_exclude`, `/remind`, `/start_session`, `/session_notes`, `/session_file`, `/remind_next_session`, `/end_session`, `/upload_kb` | opt-in |
+| `heavy` | index work: `/sync`, `/sync_kb`, `/reindex_kb` | opt-in |
+| `paint` | a real `/generate_image` — owns the 4070 | **never** |
+
+`host_gate.py --emulate` runs the default tiers; `--allow-chat` adds `chat,image`. The
+`mutating`/`heavy`/`paint` tiers are for a person who has decided the writes are welcome.
+
+Run it **inside the container** for a faithful result: outside, the sidecar hostnames
+(`embedder-llama`, `reranker-llama`) do not resolve, so dense retrieval degrades to lexical.
+
 - Options are `key=value` pairs matching the command's parameter names;
   `None` for optional params. `/ai` needs `message=...` (and optionally
   `character=...`).

@@ -188,47 +188,61 @@ class TestEmulatedCommands:
         gate = make_gate(tmp_path)
         stub(gate)
         res = hg.check_emulated_commands(gate)
-        assert res.status == "SKIP" and "--emulate" in res.detail and "history entries" in res.detail
+        assert res.status == "SKIP" and "--emulate" in res.detail and "history" in res.detail
 
-    def test_read_only_commands_are_what_a_green_run_proves_without_a_card_being_touched(self):
-        names = [name for name, _opts in hg.EMULATED_SAFE_COMMANDS]
-        assert names == ["/item_stats", "/list_kb_docs", "/character", "/help"]
+    def test_the_default_tier_has_no_mutating_or_gpu_command(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / "scripts"))
+        import e2e_scenarios as sc
+
+        names = [s.command for s in sc.scenarios_for(
+            tuple(hg.EMULATE_DEFAULT_TIERS.split(",")))]
+        assert "/item_stats" in names and "/help" in names and "/ai" not in names
         banned = ("generate_image", "reindex_kb", "sync_kb", "upload_kb", "end_session",
-                  "start_session", "clear_history", "reset_rolls", "roll_items", "remind")
+                  "start_session", "clear_history", "reset_rolls", "roll_items", "remind",
+                  "sync")
         assert not any(b in name for name in names for b in banned), \
             "an emulator default must not switch the 4070, rebuild the index or rewrite a session"
 
-    def test_all_four_are_driven_and_a_green_exit_is_a_pass(self, tmp_path):
+    def test_the_surface_is_driven_in_one_call_and_a_green_exit_is_a_pass(self, tmp_path):
         gate = make_gate(tmp_path, emulate=True)
-        calls = stub(gate, out="output captured, 1 embed(s), 0.4s elapsed")
+        calls = stub(gate, out="  PASS  /help  [safe]  (0.0s)\n\n9/9 scenario(s) passed")
         res = hg.check_emulated_commands(gate)
         assert res.status == "PASS", res.detail
-        driven = [c[c.index("scripts/e2e_emulate.py") + 1]
-                  for c in calls if c[0] == "run" and "scripts/e2e_emulate.py" in c]
-        assert driven == ["/item_stats", "/list_kb_docs", "/character", "/help"]
+        assert "9/9 scenario(s) passed" in res.detail
+        run_calls = [c for c in calls if c[0] == "run" and "scripts/e2e_emulate.py" in c]
+        assert len(run_calls) == 1, "one --all call, not one probe per command"
+        assert "--all" in run_calls[0]
+        assert run_calls[0][run_calls[0].index("--tiers") + 1] == hg.EMULATE_DEFAULT_TIERS
 
-    def test_a_failing_command_is_named_with_its_exit(self, tmp_path):
+    def test_a_failing_scenario_is_named(self, tmp_path):
         gate = make_gate(tmp_path, emulate=True)
-        stub(gate, rc=1, out="ERROR: no output captured")
+        stub(gate, rc=1, out="  FAIL  /help  [safe]  (0.0s) — boom\n"
+                              "FAILED  /help [safe]: boom\n2/3 scenario(s) passed")
         res = hg.check_emulated_commands(gate)
-        assert res.status == "FAIL" and res.detail.count("exit 1") == 4
+        assert res.status == "FAIL" and "/help" in res.detail and "boom" in res.detail
 
-    def test_a_container_that_is_not_running_is_a_skip_after_the_first_probe(self, tmp_path):
+    def test_a_container_that_is_not_running_is_a_skip(self, tmp_path):
         gate = make_gate(tmp_path, emulate=True)
         calls = stub(gate, rc=1, err='service "bot" is not running')
         res = hg.check_emulated_commands(gate)
         assert res.status == "SKIP" and "bot container is not reachable" in res.detail
-        assert sum(1 for c in calls if c[0] == "run") == 1, "no point probing four times"
+        assert sum(1 for c in calls if c[0] == "run") == 1
 
-    def test_ai_is_not_driven_without_the_chat_flag(self, tmp_path):
+    def test_chat_and_image_are_not_driven_without_the_chat_flag(self, tmp_path):
         gate = make_gate(tmp_path, emulate=True)
-        calls = stub(gate, out="ok")
+        calls = stub(gate, out="ok 9/9 scenario(s) passed")
         hg.check_emulated_commands(gate)
-        assert not any("/ai" in c for c in calls), "/ai spends a real inference: --allow-chat only"
+        run = next(c for c in calls if c[0] == "run" and "scripts/e2e_emulate.py" in c)
+        assert run[run.index("--tiers") + 1] == hg.EMULATE_DEFAULT_TIERS
+        assert "chat" not in run[run.index("--tiers") + 1]
+
         gate2 = make_gate(tmp_path, emulate=True, allow_chat=True)
-        calls2 = stub(gate2, out="ok")
+        calls2 = stub(gate2, out="ok 14/14 scenario(s) passed")
         res = hg.check_emulated_commands(gate2)
-        assert res.status == "PASS" and any("/ai" in c for c in calls2)
+        assert res.status == "PASS"
+        run2 = next(c for c in calls2 if c[0] == "run" and "scripts/e2e_emulate.py" in c)
+        assert "chat" in run2[run2.index("--tiers") + 1]
 
 
 # ───────────────────── the §E4 judge: the shape it hunts ─────────────────────

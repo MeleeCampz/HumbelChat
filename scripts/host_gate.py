@@ -169,17 +169,13 @@ class Result:
         return out
 
 
-#: Slash commands the in-container emulator can drive without touching a card, a chat model or
-#: the session store: read-only reports. `/ai` needs --allow-chat (it spends a real inference on
-#: the chat backend) and anything image-related is NOT offered here at all — /generate_image owns
-#: the 4070 window and this gate does not switch cards.
-EMULATED_SAFE_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("/item_stats", ()),
-    ("/list_kb_docs", ()),
-    ("/character", ("action=list",)),
-    ("/help", ()),
-)
-EMULATED_CHAT_COMMAND: tuple[str, tuple[str, ...]] = ("/ai", ("message=ping",))
+#: The slash-command surface the in-container emulator drives is the tiered table in
+#: ``scripts/e2e_scenarios.py`` (one place, so a command added without a scenario fails the
+#: suite). `--emulate` runs the read-only `safe` tier; `--allow-chat` adds `chat,image` (which
+#: includes a **dry** `/generate_image` — the rewrite runs and nothing is painted). The
+#: `mutating`, `heavy` and `paint` tiers are never run here: they write state or own the 4070.
+EMULATE_DEFAULT_TIERS = "safe"
+EMULATE_CHAT_TIERS = "safe,chat,image"
 
 
 def _child_env() -> dict[str, str]:
@@ -989,41 +985,41 @@ def check_helper_malformed(g: Gate) -> Result:
 
 
 def check_emulated_commands(g: Gate) -> Result:
-    """Drive real registered slash commands INSIDE the running container (`scripts/e2e_emulate.py`).
+    """Drive the WHOLE slash-command surface INSIDE the running container, tier by tier.
 
-    This is the half of a live checkpoint that does not need a person typing: dispatch, the KB
-    retrieval chain, the item tables, the roster. It is opt-in because the harness writes history
-    entries under a fake channel key (E2E_GUILD_ID / E2E_CHANNEL_ID — test artifacts in the real
-    history file), and this gate does not write production state by default.
+    `scripts/e2e_emulate.py --all` reads the scenario table in `scripts/e2e_scenarios.py` (one
+    scenario per command, checked against the tree by the suite) and reports PASS/FAIL/SKIP.
+    `--emulate` runs the read-only `safe` tier — dispatch, item tables, KB listing, the roster.
+    `--allow-chat` adds `chat,image`: /ai, /translate, /summarize, /ocr and a **dry**
+    /generate_image (the rewrite runs, nothing is painted, the 4070 is never switched).
+
+    Opt-in because the harness writes history entries under its fake channel key (test artifacts
+    in the real history file), and because a chat-tier run spends real inferences. The `mutating`,
+    `heavy` and `paint` tiers are never run here: they write state or own the 4070.
     """
     if not g.opts.emulate:
-        return Result("emulated_commands", "SKIP", "opt-in: `--emulate` drives /item_stats, "
-                      "/list_kb_docs, /character and /help in the container via scripts/e2e_emulate.py. "
-                      "It writes history entries under the harness's fake channel key, so it is not a "
-                      "default", "docs/e2e-testing.md §1")
-    commands = list(EMULATED_SAFE_COMMANDS)
-    if g.opts.allow_chat:
-        commands.append(EMULATED_CHAT_COMMAND)
-    rows: list[str] = []
-    bad: list[str] = []
-    for name, options in commands:
-        rc, out, err = g.run(["docker", "compose", "exec", "-T", "bot", "python",
-                              "scripts/e2e_emulate.py", name, *options], timeout=420)
-        text = (out + err).strip()
-        if rc == 0:
-            rows.append(f"{name} ok")
-        elif "not running" in text.lower() or "no such service" in text.lower():
-            return Result("emulated_commands", "SKIP", "the bot container is not reachable from here",
-                          "docs/e2e-testing.md §1")
-        else:
-            tail = text.splitlines()[-1][:140] if text else f"exit {rc}"
-            bad.append(f"{name}: exit {rc} — {tail}")
-    if bad:
-        return Result("emulated_commands", "FAIL", "; ".join(bad)
-                      + (" | " + "; ".join(rows) if rows else ""), "docs/e2e-testing.md §1")
-    return Result("emulated_commands", "PASS", "; ".join(rows)
-                  + " (real dispatch and retrieval inside the container; nothing posted to Discord)",
-                  "docs/e2e-testing.md §1")
+        return Result("emulated_commands", "SKIP",
+                      "opt-in: `--emulate` drives the whole command surface in the container via "
+                      "scripts/e2e_emulate.py --all (safe tier; --allow-chat adds /ai, /translate, "
+                      "/summarize, /ocr and a dry /generate_image). It writes history under the "
+                      "harness's fake channel key; the mutating/heavy/paint tiers are never "
+                      "automated.", "docs/e2e-testing.md §1")
+    tiers = EMULATE_CHAT_TIERS if g.opts.allow_chat else EMULATE_DEFAULT_TIERS
+    rc, out, err = g.run(["docker", "compose", "exec", "-T", "bot", "python",
+                          "scripts/e2e_emulate.py", "--all", "--tiers", tiers], timeout=1200)
+    text = (out + err).strip()
+    if "not running" in text.lower() or "no such service" in text.lower():
+        return Result("emulated_commands", "SKIP", "the bot container is not reachable from here",
+                      "docs/e2e-testing.md §1")
+    summary = next((ln.strip() for ln in text.splitlines() if "scenario(s) passed" in ln), "")
+    failed = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("FAILED")]
+    if rc == 0:
+        return Result("emulated_commands", "PASS",
+                      f"{summary or 'all scenarios passed'} — tiers {tiers}; real dispatch and "
+                      "retrieval inside the container, nothing posted to Discord",
+                      "docs/e2e-testing.md §1")
+    detail = "; ".join(failed) if failed else (summary or f"exit {rc}")
+    return Result("emulated_commands", "FAIL", detail[:400], "docs/e2e-testing.md §1")
 
 
 def check_restart_shutdown(g: Gate) -> Result:

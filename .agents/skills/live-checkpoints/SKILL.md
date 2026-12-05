@@ -141,7 +141,7 @@ Useful shapes:
 ```powershell
 .\.venv\Scripts\python.exe scripts\host_gate.py --fast             # gates + services + logs, no suite
 .\.venv\Scripts\python.exe scripts\host_gate.py --only compose_services,helper_mode,rag_sidecars,studio
-.\.venv\Scripts\python.exe scripts\host_gate.py --emulate        # read-only slash commands in the container
+.\.venv\Scripts\python.exe scripts\host_gate.py --emulate        # the whole command surface, in-container
 .\.venv\Scripts\python.exe scripts\host_gate.py --since 15m --json
 .\.venv\Scripts\python.exe scripts\host_gate.py -v               # what actually ran, and what it cost
 ```
@@ -152,8 +152,8 @@ Mutating checks are **opt-in and need the user's go-ahead** before you pass the 
 |---|---|---|
 | `--allow-restart` | `docker compose restart bot`, which puts a real shutdown in the log window | it restarts the running bot |
 | `--allow-helper-post` | the four malformed bodies at `POST /mode` | a POST at the helper can move the 4070; the bodies are built so they cannot, but the endpoint owns a card |
-| `--emulate` | `scripts/e2e_emulate.py` inside the container | it writes history entries under the harness's fake channel key |
-| `--allow-chat` | `--emulate` also drives `/ai` | it spends a real inference on the chat backend |
+| `--emulate` | `scripts/e2e_emulate.py --all` inside the container (the read-only `safe` tier) | it writes history entries under the harness's fake channel key |
+| `--allow-chat` | `--emulate` adds the `chat,image` tiers (`/ai`, `/translate`, `/summarize`, `/ocr`, a **dry** `/generate_image`) | each spends a real inference |
 
 Never run `docker compose up / down / build / stop / rm` from this skill. The gate refuses
 them by name; do not route around it by calling docker directly.
@@ -193,11 +193,9 @@ Two harnesses cover part of the human list without anyone typing in Discord
 
 ```bash
 # Real dispatch, real retrieval, inside the container. Nothing is posted to Discord.
-docker compose exec -T bot python scripts/e2e_emulate.py /item_stats
-docker compose exec -T bot python scripts/e2e_emulate.py /character action=list
-docker compose exec -T bot python scripts/e2e_emulate.py /list_kb_docs
-docker compose exec -T bot python scripts/e2e_emulate.py /help
-docker compose exec -T bot python scripts/e2e_emulate.py /ai message="ping"
+docker compose exec -T bot python scripts/e2e_emulate.py --all          # every read-only command
+docker compose exec -T bot python scripts/e2e_emulate.py --all --tiers safe,chat,image
+docker compose exec -T bot python scripts/e2e_emulate.py /ai message="ping"   # or one command
 
 # Real Discord traffic, from anywhere that can reach discord.com (no Docker).
 E2E_DRIVER_TOKEN=*** python scripts/e2e_discord_spike.py --mode prefix --text "ping"
@@ -228,7 +226,8 @@ than editing the doc to make the run look clean.
 2. `--fast` first: cheap gates, then services, then logs. A FAIL here is a broken
    build or a stopped service — settle it before anything else.
 3. The full run (no `--fast`): adds the suite on the shipping interpreter.
-4. `--emulate` once the services are green: the dispatch/retrieval half, in-container.
+4. `--emulate` once the services are green: the dispatch/retrieval half, in-container
+   (`--all` covers the whole surface; `tests/test_e2e_scenarios.py` keeps it complete).
 5. Ask the user before unlocking any mutating flag.
 6. Read the `NEEDS A PERSON` list back to the user verbatim and ask them to run those
    — they are the difference between "the stack is healthy" and "the bot works".
