@@ -152,6 +152,43 @@ manual override for exactly that case.
 - Bind mounts from the Windows filesystem are slower than native storage; model
   load / reindexing may take a bit longer than on a Linux host.
 
+## The image backend and Docker's NAT (a measured trap)
+
+The image backend (Unsloth Studio) is a **host application**, reached through
+`IMAGE_INFER_URL` = `http://host.docker.internal:8888/v1`. That name means two
+different addresses depending on where you ask it:
+
+- **on the host** it resolves to the machine's own interface, so port 8888 is
+  whatever listens there (Studio);
+- **inside a container** it is Docker Desktop's gateway, which forwards to the
+  host's *published* port 8888 — i.e. to any compose service that publishes
+  `8888:…` first.
+
+Measured 2026-12-05: the `searxng` container had published `127.0.0.1:8888`, Studio
+kept running on the LAN interface, and the two views disagreed. The host-side
+Studio probe answered **HTTP 200**; the *same URL* from inside the bot container
+answered **HTTP 404 (SearXNG HTML)**. The bot could not paint anything, the
+gpu-switch helper refused every image switch (`image_status_error: true` in
+`GET /mode`), and `/image` failed with "image backend unreachable". Nothing in
+the bot was misconfigured — the port was owned by another service.
+
+How to see it:
+
+```bash
+# from the container that paints — the only address that matters
+docker compose exec -T bot python -c "import os,urllib.request;print(urllib.request.urlopen(os.environ['IMAGE_INFER_URL']+'/models').status)"
+
+# or the two gate rows that check it (studio probes INSIDE the container and
+# verifies Studio's management API answers, helper_mode reads the helper's own verdict)
+.\.venv\Scripts\python.exe scripts\host_gate.py --fast --only compose_services,helper_mode,studio
+```
+
+If those disagree with a host-side `curl`, it is the NAT: **check from the
+container**. Fixes are a port change (move SearXNG off 8888) or an
+`IMAGE_INFER_URL` that reaches Studio from containers (e.g. the host's LAN
+address, with Studio bound to it). Do not "fix" it by trusting the host-side
+probe — that is the measurement that lied.
+
 ## Local development (no Docker)
 
 The tmux-based control script works for dev runs on any platform — it creates

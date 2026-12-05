@@ -703,3 +703,95 @@ PASS 17   FAIL 0   SKIP 3   INFO 2
 * `E2E_DRIVER_TOKEN` stays in the host's `.env` (gitignored) so the driver is ready for the next
   run; docs/e2e-testing.md §2 has the 2-minute setup if the account is ever replaced. It is a
   second bot account used only in `#private-bot`.
+
+## 19. Image-pipeline audit (2026-12-05, host) — two green gate rows over a pipeline that could not paint
+
+The owner asked for a review of the image generation pipeline with the frames in hand. Seven
+requests were composed by the shipped configuration (`IMAGE_CODE_CORRECTIONS=0`) and painted in
+one window; the frames, prompts and per-request notes are in `data/image_probes/2026-12-05_audit/`
+(`ALBUM.md` next to the pictures, `MEASURE.md` next to the numbers). Two of the findings matter
+beyond the frames.
+
+### 19.1 The backend was unreachable FROM THE CONTAINER, and both `studio` checks said PASS
+
+| probe (same URL) | host | inside the bot container |
+|---|---|---|
+| `http://host.docker.internal:8888/v1/models` | **200** (Studio JSON) | **404** (SearXNG HTML) |
+
+`docker ps` named the cause: a `searxng` container had published `127.0.0.1:8888`, Studio kept
+running on the LAN interface, and in a container `host.docker.internal` is Docker Desktop's
+**gateway** — i.e. the host's *published* port, whoever owns it. So every Studio call the bot made
+went to SearXNG. The gpu-switch helper knew: `GET /mode` carried
+`"image_status_error": true` and `POST /mode {"mode":"image"}` was refused ("image backend
+unreachable"), which is exactly why `/image` could not paint. The gate printed:
+
+```
+PASS  studio       — http://host.docker.internal:8888/v1/models -> HTTP 200 with the key …
+PASS  helper_mode  — mode=rag; … docker_ok=True
+```
+
+Two independent defects in the *checking*, not in the pipeline:
+
+* `check_studio` probed from the **host**, where `host.docker.internal` is the machine's own
+  interface — a different address than the container's. A reachability probe has to run on the
+  side of Docker's NAT that does the work.
+* it trusted a **2xx** as "Studio". A search engine answering an HTML page with 200 is not a
+  model server, and Studio's identity is not a status code.
+* `check_helper_mode` never read `image_status_error` — the helper's own verdict had been in its
+  payload since the GPU-split helper was written, and the row reported mode=rag (true: the card
+  was in rag mode; it simply could never leave it).
+
+Fixed, and measured after the fix against the **unchanged** production config:
+
+```
+FAIL  helper_mode  — … the helper cannot read Studio's status, so it REFUSES the image switch and /image cannot paint. Check the image backend from INSIDE the bot container (`studio` does exactly that); a port published by another service is the usual cause
+FAIL  studio       — http://host.docker.internal:8888/v1/models -> HTTP 404 from inside the bot container — that is the answer the bot's own image calls get, so /image cannot paint. A non-Studio service publishing that host port answers exactly this way
+```
+
+`studio` now runs `docker compose exec … python -c` and requires **both** Studio surfaces —
+`/v1/models` (an OpenAI-shaped list) and `/api/inference/images/status` (Studio's own management
+endpoint) — so "something answers 200" can no longer pass. `helper_mode` reads
+`image_status_error`. `docs/docker.md` documents the NAT trap, the container-side check, and the
+two real fixes (move the other service off the port, or point `IMAGE_INFER_URL` at an address
+containers can reach). The audit itself painted with `IMAGE_INFER_URL` pointed at the host's LAN
+address in the probe process only; `.env` was reverted immediately.
+
+### 19.2 The frames: the shipped configuration paints its cast, and its reporting is honest
+
+| request | figures in prompt | painted | what it showed |
+|---|---|---|---|
+| party on the old bridge + Boss Frey | 7 | **7** | a red-and-white *road barrier* from the scene's "Boss Frey bars the crossing" — a verb read as an object, against the negative prompt's "modern objects" |
+| Seta Onix carving a bow | 1 | 1 | anchor fields painted; the pose detail ("tongue poking") lost |
+| Boss Frey at the forest edge | 1 | 1 | the vault holds no appearance, so the model's fox is painted and reported `look_invented` (the 2026-11-26 ruling); cudgel → sabre, coin pouch → chest |
+| a black pudding in a corridor | 1 | 1 | snippet-backed look (9 of 14 words unbacked) painted as written |
+| the party at a campfire | 6 | 6 | 7 clauses budget-compressed, no figure lost |
+| a boat on a misty lake / its edit | 0 | 1 *unnamed* | **"Exactly 0 named figures in this image."** does not mean "nobody is here": an animal-folk sailor appears in both. The edit ("nochmal, aber mit Fackeln und ohne den Nebel") is exactly right |
+
+Composition costs measured: 11.5 s for a single anchored PC, 17–19 s for an NPC/monster/party
+scene, **94.5 s** for the party + unanchored-NPC request (one refinement turn, 6 findings → 1);
+painting 13.6–41.4 s per frame; switch 33–54 s, restore 80.7–105.3 s. No figure was lost in any
+of the 7 frames — the §22.1 thin-block risk did not fire on this set.
+
+### 19.3 The code defects this audit fixed (all in the non-frozen backend/kit)
+
+* **`_generate_one` retried every `ImageGenError`** — including a 200 that arrived with an EMPTY
+  payload ("no image data") — while a timeout and a connection failure were deliberately not
+  retried. The same exception class carried two opposite rules in one function; every retry keeps
+  the 4070 out of rag mode for another 5 s plus a residency check. One rule now:
+  `_retryable(exc)` = a 5xx, nothing else.
+* **`generate_image` duplicated the whole window** (lock → switch → paint → restore → stamp) of
+  `generate_images`; the batch's per-image failure handling had to be added to the batch alone,
+  which is how two copies drift. The single image is now the batch of one, with the phase-name
+  mapping (`painting 1/1` → `painting`, which `/image`'s progress text depends on) pinned by a
+  test, and the single path still raising instead of returning a list.
+* **`image_backend.studio_probe()`** — the bot's own view of the backend: two surfaces, identity
+  over status code, never raises. A refused switch now names what actually answered
+  (`gpu-switch refused … (backend probe: …)`) instead of leaving the reader with the helper's
+  generic sentence.
+
+Deliberately NOT changed (frozen pipeline or an owner decision, each with the measurement in
+`data/image_probes/2026-12-05_audit/MEASURE.md` §4): the "Exactly 0 named figures" line (pinned
+by `tests/test_image_prompt.py`), the `look ≤ 25 words` contract limit (logged, not a `Finding`,
+so the model is never told), the per-channel previous-plan memory (measured harmless on an
+unrelated scene, correct on an edit), and the refinement-turn economics of
+`IMAGE_CODE_CORRECTIONS=0`.

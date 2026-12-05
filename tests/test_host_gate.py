@@ -53,6 +53,33 @@ def make_gate(tmp_path: pathlib.Path, env_extra: str = "", **opts: object) -> hg
     return hg.Gate(hg.Options(**opts), root=tmp_path)
 
 
+#: In-container Studio probe fixtures — the exact lines `_STUDIO_PROBE` prints.
+STUDIO_PROBE_OK = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+    'STUDIO_PROBE models 200 application/json {"object": "list", "data": [{"id": '
+    '"unsloth/Qwen-Image", "owned_by": "unsloth-studio"}]}\n'
+    'STUDIO_PROBE image_status 200 application/json {"loaded": false, '
+    '"resident_mib": null}\n')
+STUDIO_PROBE_SQUATTER = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+    "STUDIO_PROBE models 200 text/html <!DOCTYPE html><html class=\"no-js\">SearXNG</html>\n"
+    "STUDIO_PROBE image_status 404 body Not Found\n")
+STUDIO_PROBE_NO_STATUS = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+    'STUDIO_PROBE models 200 application/json {"object": "list", "data": []}\n'
+    "STUDIO_PROBE image_status 404 body Not Found\n")
+STUDIO_PROBE_UNREACHABLE = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+    "STUDIO_PROBE models ERR URLError <urlopen error [Errno 111] Connection refused>\n"
+    "STUDIO_PROBE image_status ERR URLError <urlopen error [Errno 111] "
+    "Connection refused>\n")
+STUDIO_PROBE_401_NO_KEY = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present False\n"
+    "STUDIO_PROBE models 401 body Unauthorized\n")
+STUDIO_PROBE_401_WITH_KEY = (
+    "STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+    "STUDIO_PROBE models 401 body Unauthorized\n")
+
 RUNNING_STACK = [{"name": "humbelchat-bot", "service": "bot", "state": "running", "health": "healthy"},
                  {"name": "humbelchat-gpu-switch", "service": "gpu-switch", "state": "running",
                   "health": "healthy"}]
@@ -518,6 +545,18 @@ class TestServiceChecks:
         stub(gate, http=lambda url, method, body: (200, MODE_IMAGE, ""))
         assert hg.check_helper_mode(gate).status == "INFO"
 
+    def test_the_helpers_own_studio_verdict_is_read_at_last(self, tmp_path):
+        """2026-12-05: the helper's payload carried `image_status_error: true` (it could not reach
+        Studio, so it REFUSED every image switch) and this row still printed PASS because mode=rag
+        is all it read. The card really is in rag mode — it just can never leave it."""
+        payload = json.dumps({"mode": "rag", "docker_ok": True, "image_status_error": True,
+                              "rag": {"reranker_running": True, "embedder_running": True}})
+        gate = make_gate(tmp_path)
+        stub(gate, http=lambda url, method, body: (200, payload, ""))
+        res = hg.check_helper_mode(gate)
+        assert res.status == "FAIL", res.detail
+        assert "REFUSES the image switch" in res.detail
+
     def test_a_helper_that_answers_with_prose_is_a_failure(self, tmp_path):
         gate = make_gate(tmp_path)
         stub(gate, http=lambda url, method, body: (200, "mode: rag (probably)", ""))
@@ -566,19 +605,44 @@ class TestServiceChecks:
         res = hg.check_rag_sidecars(gate)
         assert res.status == "SKIP" and "compose network only" in res.detail
 
-    def test_studio_reachable_is_a_pass_and_a_404_is_not_dressed_as_one(self, tmp_path):
+    def test_studio_identity_from_inside_the_container_is_the_pass(self, tmp_path):
         gate = make_gate(tmp_path)
-        stub(gate, http=lambda url, method, body: (200, "[]", ""))
-        assert hg.check_studio(gate).status == "PASS"
-        stub(gate, http=lambda url, method, body: (404, "", ""))
+        stub(gate, out=STUDIO_PROBE_OK)
         res = hg.check_studio(gate)
-        assert res.status == "INFO" and "reachable, but this probe's path is not served" in res.detail
+        assert res.status == "PASS", res.detail
+        assert "INSIDE the bot container" in res.detail, ("a probe on the HOST measures Docker's "
+                                                          "NAT from the wrong side")
 
-    def test_studio_unreachable_is_a_failure_because_the_helper_then_refuses_to_switch(self, tmp_path):
+    def test_a_200_from_another_server_is_not_dressed_as_a_pass(self, tmp_path):
+        """2026-12-05: SearXNG published the host port 8888 first, answered the bot's
+        /v1/models with an HTML body, and the host-side probe still PASSed."""
         gate = make_gate(tmp_path)
-        stub(gate, http=lambda url, method, body: (None, "", "connection refused"))
+        stub(gate, out=STUDIO_PROBE_SQUATTER)
         res = hg.check_studio(gate)
-        assert res.status == "FAIL" and "REFUSES an image switch" in res.detail
+        assert res.status == "FAIL", res.detail
+        assert "not an OpenAI model list" in res.detail
+
+    def test_a_404_for_the_models_path_is_a_failure_not_an_opinion(self, tmp_path):
+        """The live shape 2026-12-05: the bot container's host.docker.internal:8888 answered 404
+        because a SearXNG container had published that host port. The bot cannot paint through it."""
+        gate = make_gate(tmp_path)
+        stub(gate, out="STUDIO_PROBE base http://studio.test:8888/v1 key_present True\n"
+                       "STUDIO_PROBE models 404 body Not Found\n")
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL" and "HTTP 404" in res.detail, res.detail
+
+    def test_the_management_api_failing_means_it_is_not_studio(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out=STUDIO_PROBE_NO_STATUS)
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL" and "not Studio" in res.detail, res.detail
+
+    def test_studio_unreachable_from_the_container_is_a_failure(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, out=STUDIO_PROBE_UNREACHABLE)
+        res = hg.check_studio(gate)
+        assert res.status == "FAIL" and "UNREACHABLE FROM THE BOT CONTAINER" in res.detail
+        assert "publishing that host port" in res.detail, "name the usual cause: a squatted port"
 
     def test_no_IMAGE_INFER_URL_says_which_fallback_applies(self, tmp_path):
         gate = make_gate(tmp_path)
@@ -1137,37 +1201,28 @@ class TestTheDevToolsProbe:
 class TestTheStudioCredential:
     """`gate.json` (2026-12-02) reported `studio INFO — HTTP 401`. That single number meant two
     different things and the gate could not tell them apart: "Studio wants a key .env does not set"
-    (a config gap) and "Studio rejects the key the bot has" (a broken /image). It now asks with the
-    header `bot_core/image_backend.py` asks with."""
+    (a config gap) and "Studio rejects the key the bot has" (a broken /image). The probe sends the
+    same header `bot_core/image_backend.py` sends and reports which var it came from."""
 
     def test_a_401_with_no_key_in_env_names_the_var_that_fixes_it(self, tmp_path):
         gate = make_gate(tmp_path)
-        stub(gate, http=lambda url, method, body: (401, "", ""))
+        stub(gate, out=STUDIO_PROBE_401_NO_KEY)
         res = hg.check_studio(gate)
         assert res.status == "INFO"
         assert "INFER_API_KEY is empty in .env" in res.detail, res.detail
-        assert "also what /image would get" in res.detail, \
-            "a 401 here is not trivia: it is the answer the bot's own image call would get"
 
     def test_a_401_WITH_the_key_sent_is_a_failure_because_the_card_refuses_the_bot(self, tmp_path):
         gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=secret-studio-key\n")
-        calls = stub(gate, http=lambda url, method, body, headers: (401, "", ""))
+        stub(gate, out=STUDIO_PROBE_401_WITH_KEY)
         res = hg.check_studio(gate)
         assert res.status == "FAIL", "reachable is not usable: the helper's switch would die here"
-        assert "IMAGE_INFER_API_KEY" in res.detail and "rejects the credential" in res.detail
+        assert "IMAGE_INFER_API_KEY was sent" in res.detail and "rejects the credential" in res.detail
         assert "secret-studio-key" not in res.detail, "the gate reports a credential, never prints one"
-        url = gate.studio_url()
-        assert ("http", "GET", url, {"Authorization": "Bearer secret-studio-key"}) in calls, calls
 
     def test_a_pass_says_whether_it_was_authenticated(self, tmp_path):
-        gate = make_gate(tmp_path)
-        stub(gate, http=lambda url, method, body, headers: (200, "[]", ""))
-        res = hg.check_studio(gate)
-        assert res.status == "PASS" and "with no key (.env sets none)" in res.detail
         gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=k\n")
-        calls = stub(gate, http=lambda url, method, body, headers: (200, "[]", ""))
+        stub(gate, out=STUDIO_PROBE_OK)
         assert "with the key from IMAGE_INFER_API_KEY" in hg.check_studio(gate).detail
-        assert calls[0][3] == {"Authorization": "Bearer k"}
 
     def test_the_key_lookup_is_the_one_config_settings_uses(self):
         """IMAGE_INFER_API_KEY, else INFER_API_KEY. A gate that probes with a different credential
@@ -1178,10 +1233,25 @@ class TestTheStudioCredential:
 
     def test_an_empty_IMAGE_INFER_API_KEY_falls_back_and_names_the_right_var(self, tmp_path):
         gate = make_gate(tmp_path, env_extra="IMAGE_INFER_API_KEY=\nINFER_API_KEY=chat-key\n")
-        stub(gate, http=lambda url, method, body, headers: (403, "", ""))
+        stub(gate, out=STUDIO_PROBE_401_WITH_KEY)
         res = hg.check_studio(gate)
-        assert res.status == "FAIL" and "INFER_API_KEY sent" in res.detail, res.detail
-        assert "IMAGE_INFER_API_KEY sent" not in res.detail
+        assert res.status == "FAIL" and "INFER_API_KEY was sent" in res.detail, res.detail
+
+    def test_the_probe_parses_its_own_lines(self):
+        probe = hg.parse_studio_probe(STUDIO_PROBE_OK)
+        assert probe["base"] == "http://studio.test:8888/v1"
+        assert probe["key_present"] is True
+        assert probe["models"]["code"] == 200 and '"data"' in probe["models"]["body"]
+        assert probe["status"]["code"] == 200 and '"loaded"' in probe["status"]["body"]
+        empty = hg.parse_studio_probe("nothing useful")
+        assert empty["models"] is None and empty["status"] is None
+        assert hg.judge_studio_probe(empty, "IMAGE_INFER_API_KEY")[0] == "SKIP"
+
+    def test_no_container_to_probe_is_a_skip_not_a_verdict(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate, rc=1, err='service "bot" is not running')
+        res = hg.check_studio(gate)
+        assert res.status == "SKIP" and "cannot exec into the bot container" in res.detail
 
 
 class TestTheGateCanReportOnAWindowsConsole:

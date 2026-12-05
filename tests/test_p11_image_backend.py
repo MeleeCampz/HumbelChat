@@ -33,6 +33,7 @@ class Resp:
         self.status_code = status
         self._payload = payload
         self.text = json.dumps(payload) if text is None else text
+        self.headers: dict[str, str] = {"content-type": "application/json"}
 
     def json(self) -> Any:
         return json.loads(self.text)
@@ -578,3 +579,174 @@ class TestA200WithNoPayload:
         client = FakeImageClient([None])
         png = await B._generate_one(client, "a lantern on the table", 1024)
         assert png == b"foo", png
+
+
+# ─────────────────── the retry rule, said once (2026-12-05) ───────────────────
+
+class TestWhatIsWorthASecondCall:
+    """`_generate_one` retried EVERY ImageGenError and refused to retry a timeout or a
+    connection failure — the same class, two opposite rules, in one function. On the host that
+    meant a 200 that arrived with an EMPTY payload was asked again (the backend had already
+    answered "nothing"), while a hung job was not."""
+
+    def test_a_5xx_is_the_one_transient_failure(self):
+        err = openai.APIStatusError("boom", response=httpx.Response(500, request=_REQ), body=None)
+        assert B._retryable(err) is True
+
+    def test_a_4xx_is_a_rejection_not_a_hiccup(self):
+        err = openai.APIStatusError("bad prompt", response=httpx.Response(400, request=_REQ),
+                                    body=None)
+        assert B._retryable(err) is False
+
+    def test_a_timeout_or_an_empty_payload_is_not_retryable(self):
+        assert B._retryable(TimeoutError()) is False
+        assert B._retryable(B.ImageGenError("backend returned no image data")) is False
+        assert B._retryable(B.ImageGenError("image backend did not answer in time")) is False
+
+    async def test_an_empty_payload_is_asked_exactly_once(self, card):
+        """The fake answers a 200 with no data; a retry would call the backend again."""
+        client = FakeImageClient([None])
+        client.b64 = ""
+        calls = 0
+        original = client.images.generate
+
+        async def counting(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return await original(*args, **kwargs)
+
+        client.images.generate = counting
+        with pytest.raises(B.ImageGenError, match="no image data"):
+            await B._generate_one(client, "a lantern", 1024)
+        assert calls == 1, "an answer of 'nothing' is not made better by asking twice"
+
+
+# ─────────────────── the single image is the batch of one ───────────────────
+
+class TestTheSingleImageIsTheBatchOfOne:
+    """`generate_image` and `generate_images` held two copies of the lock → switch → paint →
+    restore sequence, and only the batch ever learned to keep one bad image from aborting the
+    rest. The single path is now the batch of one, and these pin what that must not change."""
+
+    async def test_the_single_path_still_raises_instead_of_returning_a_list(self, monkeypatch):
+        async def boom(prompts, size=None, on_phase=None):
+            return [B.ImageGenError("the switch refused") for _ in prompts]
+        monkeypatch.setattr(B, "generate_images", boom)
+        with pytest.raises(B.ImageGenError, match="the switch refused"):
+            await B.generate_image("a bird")
+
+    async def test_the_progress_name_is_still_plain_painting(self, monkeypatch):
+        """`commands/generate_image_command.py` answers the phase name "painting" with the
+        pixel size; a batch name ("painting 1/1") would silently lose that line."""
+        seen: list[str] = []
+
+        async def fake(prompts, size=None, on_phase=None):
+            await B.emit_phase(on_phase, "painting 1/1")
+            await B.emit_phase(on_phase, "loading")
+            return [_PNG]
+
+        monkeypatch.setattr(B, "generate_images", fake)
+
+        def cb(name: str) -> None:
+            seen.append(name)
+
+        assert await B.generate_image("a bird", on_phase=cb) == _PNG
+        assert seen == ["painting", "loading"], seen
+
+    async def test_the_batch_phase_names_reach_the_caller_unchanged(self, monkeypatch):
+        seen: list[str] = []
+
+        async def fake(prompts, size=None, on_phase=None):
+            await B.emit_phase(on_phase, "painting 2/3")
+            return [_PNG for _ in prompts]
+
+        monkeypatch.setattr(B, "generate_images", fake)
+        await B.generate_image("a bird", on_phase=seen.append)
+        assert seen == ["painting 2/3"]
+
+
+# ─────────────────── is the thing at IMAGE_INFER_URL Studio? ───────────────────
+
+class _ProbeClient:
+    """Minimal httpx.AsyncClient double: answers by URL suffix."""
+
+    def __init__(self, answers: dict[str, Any]) -> None:
+        self.answers = answers
+
+    async def __aenter__(self) -> "_ProbeClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return False
+
+    async def get(self, url: str, headers: Any = None) -> Resp:
+        for suffix, answer in self.answers.items():
+            if url.endswith(suffix):
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        raise AssertionError(f"unexpected url {url}")
+
+
+class TestTheStudioProbe:
+    """A 2xx on /v1/models is not evidence the bot can paint: on 2026-12-05 a SearXNG container
+    published the host port first and answered the bot's image calls with HTML."""
+
+    def _probe(self, monkeypatch, answers: dict[str, Any]) -> Any:
+        monkeypatch.setattr(B.httpx, "AsyncClient", lambda **kw: _ProbeClient(answers))
+        return B.studio_probe
+
+    async def test_both_studio_surfaces_are_a_pass(self, monkeypatch):
+        probe = self._probe(monkeypatch, {
+            "/v1/models": Resp(200, {"object": "list", "data": [{"id": "unsloth/x"}]}),
+            "/api/inference/images/status": Resp(200, {"loaded": False, "resident_mib": None}),
+        })
+        ok, detail = await probe()
+        assert ok is True and "management API" in detail, detail
+
+    async def test_an_html_200_is_not_a_model_list(self, monkeypatch):
+        probe = self._probe(monkeypatch, {
+            "/v1/models": Resp(200, None, text="<!DOCTYPE html><html>SearXNG</html>"),
+            "/api/inference/images/status": Resp(404, {"detail": "Not Found"}),
+        })
+        ok, detail = await probe()
+        assert ok is False and "another service may own that host port" in detail, detail
+
+    async def test_models_without_the_management_api_is_not_studio(self, monkeypatch):
+        probe = self._probe(monkeypatch, {
+            "/v1/models": Resp(200, {"object": "list", "data": []}),
+            "/api/inference/images/status": Resp(404, {"detail": "Not Found"}),
+        })
+        ok, detail = await probe()
+        assert ok is False and "not Studio" in detail, detail
+
+    async def test_an_unreachable_backend_is_said_without_raising(self, monkeypatch):
+        probe = self._probe(monkeypatch, {
+            "/v1/models": httpx.ConnectError("connection refused"),
+        })
+        ok, detail = await probe()
+        assert ok is False and "unreachable" in detail, detail
+
+    async def test_a_refused_switch_names_what_the_backend_actually_answered(
+            self, monkeypatch, logs):
+        """The helper's refusal is about its own probe. The bot's probe runs in ITS container —
+        the only address that matters — and its answer goes into the error the user sees."""
+        monkeypatch.setattr(B, "_switcher_enabled", lambda: True)
+
+        async def helper(client, method, path, **kwargs):
+            return {"mode": "rag", "docker_ok": True}
+        monkeypatch.setattr(B, "_helper", helper)
+
+        async def refuse(mode):
+            raise B.ImageGenError("gpu-switch refused the switch to image: backend unreachable")
+        monkeypatch.setattr(B, "_switch_gpu_mode", refuse)
+
+        async def probe():
+            return False, "http://host.docker.internal:8888/v1/models -> HTTP 404 (text/html)"
+        monkeypatch.setattr(B, "studio_probe", probe)
+
+        with pytest.raises(B.ImageGenError) as exc:
+            await B.ensure_image_mode()
+        assert "backend unreachable" in str(exc.value)
+        assert "HTTP 404" in str(exc.value), "the refusal alone does not say what answered"
+        assert any("image switch refused" in r.getMessage() for r in logs)

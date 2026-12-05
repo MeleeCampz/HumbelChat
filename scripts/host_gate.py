@@ -706,6 +706,18 @@ def check_helper_mode(g: Gate) -> Result:
         return Result("helper_mode", "FAIL", "docker_ok=false — " + "; ".join(parts)
                       + " (P13 §B6: check the /var/run/docker.sock mount before reading anything else)",
                       "P14_live_checkpoint §2")
+    # The helper publishes its OWN verdict on the image backend (`image_status_error`, in its
+    # payload since the GPU-split helper was written) and until 2026-12-05 nothing read it: on
+    # that host the helper's Studio probe failed, it refused every image switch, and this row
+    # still printed PASS because mode=rag looked healthy — the card IS in rag mode; it simply
+    # cannot ever leave it. A check about the switcher has to read the switcher's own verdict.
+    if data.get("image_status_error"):
+        return Result("helper_mode", "FAIL", "; ".join(parts)
+                      + " — the helper cannot read Studio's status, so it REFUSES the image switch and "
+                        "/image cannot paint. Check the image backend from INSIDE the bot container "
+                        "(`studio` does exactly that); a port published by another service is the "
+                        "usual cause",
+                      "AGENTS.md image backend")
     if mode not in ("rag", "image"):
         return Result("helper_mode", "FAIL", f"mode={mode!r} is neither rag nor image — " + "; ".join(parts),
                       "P14_live_checkpoint §2")
@@ -757,43 +769,149 @@ def _studio_key(env: dict[str, str]) -> str:
     return env.get("IMAGE_INFER_API_KEY") or env.get("INFER_API_KEY") or ""
 
 
+#: The Studio probe, run INSIDE the bot container — the network namespace that actually paints.
+#: Measured 2026-12-05: the host's `host.docker.internal:8888` reached STUDIO while the SAME url from
+#: the bot container reached a SearXNG container that had published the host port 8888 first. The
+#: gate's studio check ran on the host, PASSed, and image generation was broken for every request
+#: the bot made. A reachability probe has to run on the side of Docker's NAT that does the work.
+_STUDIO_PROBE = r'''
+import json, os, urllib.error, urllib.request
+
+base = (os.environ.get("IMAGE_INFER_URL") or "").rstrip("/")
+root = base[:-3] if base.endswith("/v1") else base
+key = os.environ.get("IMAGE_INFER_API_KEY") or os.environ.get("INFER_API_KEY") or ""
+print("STUDIO_PROBE base", base or "(unset)", "key_present", bool(key))
+if base:
+    for path, url in (("models", base + "/models"),
+                      ("image_status", root + "/api/inference/images/status")):
+        req = urllib.request.Request(url)
+        if key:
+            req.add_header("Authorization", "Bearer " + key)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                body = r.read(4000).decode("utf-8", "replace")
+                print("STUDIO_PROBE", path, r.status,
+                      (r.headers.get("content-type") or "-").split(";")[0],
+                      body[:300].replace("\n", " "))
+        except urllib.error.HTTPError as e:
+            body = e.read(300).decode("utf-8", "replace").replace("\n", " ")
+            print("STUDIO_PROBE", path, e.code, "body", body)
+        except Exception as e:
+            print("STUDIO_PROBE", path, "ERR", type(e).__name__, str(e)[:160])
+'''
+
+
+def parse_studio_probe(text: str) -> dict[str, Any]:
+    """The container probe's own lines -> {base, key_present, models, status}.
+
+    Each `/path` answer is {code:int|None, ctype:str, body:str, error:str}. Pure, so the judge
+    below is testable without a network.
+    """
+    out: dict[str, Any] = {"base": "", "key_present": False, "models": None, "status": None}
+    for line in (text or "").splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 3 or parts[0] != "STUDIO_PROBE":
+            continue
+        if parts[1] == "base":
+            out["base"] = "" if parts[2] == "(unset)" else parts[2]
+            out["key_present"] = len(parts) > 4 and parts[4] == "True"
+            continue
+        slot = "models" if parts[1] == "models" else "status"
+        if parts[2] == "ERR":
+            out[slot] = {"code": None, "ctype": "", "body": "",
+                         "error": " ".join(parts[3:])[:200]}
+        else:
+            try:
+                code = int(parts[2])
+            except ValueError:
+                continue
+            rest = parts[3] if len(parts) > 3 else ""
+            # `200 application/json {body…}` — the content type is the 4th token
+            ctype = parts[3] if len(parts) > 3 and not rest.startswith("{") else ""
+            body = " ".join(parts[4:]) if ctype else " ".join(parts[3:])
+            out[slot] = {"code": code, "ctype": ctype, "body": body, "error": ""}
+    return out
+
+
+def judge_studio_probe(probe: dict[str, Any], key_var: str) -> tuple[str, str]:
+    """(status, detail) for the container-side Studio probe.
+
+    Two surfaces have to answer, because they prove different things: `/v1/models` proves an
+    OpenAI-shaped server is there, and `/api/inference/images/status` is Studio's OWN management
+    endpoint — a chat server or a search engine answers the first and 404s the second. A 2xx alone
+    is not evidence the bot can paint (2026-12-05: SearXNG answered the host port with HTML).
+    """
+    base = probe.get("base") or "IMAGE_INFER_URL"
+    models = probe.get("models")
+    status = probe.get("status")
+    said = f"with the key from {key_var}" if probe.get("key_present") else \
+        "with NO key (.env sets none of IMAGE_INFER_API_KEY/INFER_API_KEY)"
+    if models is None and status is None:
+        return "SKIP", ("the probe printed no answer from inside the container — cannot exec into "
+                         "the bot, so nothing about the bot's own network was measured")
+    if models and models.get("error"):
+        return "FAIL", (f"{base} is UNREACHABLE FROM THE BOT CONTAINER ({models['error']}) — the helper "
+                         "REFUSES an image switch while Studio is down, so /image cannot paint. "
+                         "(The host's own host.docker.internal is a different address: check from the "
+                         "container, and look for another service publishing that host port.)")[:600]
+    if models and models.get("code") in (401, 403):
+        if probe.get("key_present"):
+            return "FAIL", (f"{base}/models -> HTTP {models['code']} even though {key_var} was sent — "
+                             "Studio rejects the credential the bot's own image calls use")
+        return "INFO", (f"{base}/models -> HTTP {models['code']}: reachable and wants a key, but "
+                         f"{key_var} is empty in .env")
+    models_body = str((models or {}).get("body") or "")
+    looks_like_models = "\"object\"" in models_body and "\"data\"" in models_body
+    status_body = str((status or {}).get("body") or "")
+    looks_like_studio = (status or {}).get("code") == 200 and "\"loaded\"" in status_body
+    ctype = str((models or {}).get("ctype") or "").lower()
+    if (models or {}).get("code") == 200 and not looks_like_models:
+        return "FAIL", (f"{base}/models answered HTTP 200 but the body is not an OpenAI model list "
+                         f"(content-type {ctype or '?'}, opens {models_body[:90]!r}) — something else "
+                         "owns that port; the bot would send every image request to it")
+    if looks_like_models and not looks_like_studio:
+        return "FAIL", (f"{base}/models answers {said}, but Studio's management API "
+                         f"(/api/inference/images/status) answered "
+                         f"HTTP {(status or {}).get('code', 'nothing')} — not Studio: the helper's load "
+                         "and switch calls would fail even though /v1 looks healthy")
+    if looks_like_models and looks_like_studio:
+        return "PASS", (f"{base} -> model list + Studio status, from INSIDE the bot container, {said}")
+    code = (models or {}).get("code")
+    if code is not None and not 200 <= code < 300:
+        return "FAIL", (f"{base}/models -> HTTP {code} from inside the bot container — that is the "
+                         "answer the bot's own image calls get, so /image cannot paint. A non-Studio "
+                         "service publishing that host port answers exactly this way")
+    return "INFO", (f"{base} -> HTTP {code} on the models path with a body this probe does not "
+                     "recognise; read it rather than trusting a 2xx")
+
+
 def check_studio(g: Gate) -> Result:
-    """Is the image card on the network AND answerable with the credentials the bot uses?
+    """Can the BOT reach the image backend, and is the thing that answers really Studio?
 
     Measured on the host 2026-12-02: `GET http://host.docker.internal:8888/v1/models` answered
     **HTTP 401**. The gate had no way to say whether that meant "Studio wants a key" (it does) or
     "the key in .env is wrong", and reported INFO either way. It now sends the same header
-    `bot_core/image_backend.py` sends, because a card that answers 401 to the bot is a card `/image`
-    cannot paint with. The key itself is never printed.
+    `bot_core/image_backend.py` sends.
+
+    Measured 2026-12-05, and this is why the probe moved into the container: the host's
+    `host.docker.internal:8888` reached Studio (HTTP 200) while the bot container's SAME url reached
+    a SearXNG container that had published the host port first (HTTP 404 HTML). `studio` PASSed on
+    the host side while every image request the bot made was refused by the helper. A reachability
+    check has to run on the side that paints, and a 2xx alone is not identity evidence.
     """
     url = g.studio_url()
     if not url:
         return Result("studio", "SKIP", "IMAGE_INFER_URL is not in .env — the bot falls back to INFER_URL",
                       "AGENTS.md image backend")
     key_var = "IMAGE_INFER_API_KEY" if g.env.get("IMAGE_INFER_API_KEY") else "INFER_API_KEY"
-    key = _studio_key(g.env)
-    status, _body, err = g.http(url, headers={"Authorization": f"Bearer {key}"} if key else None)
-    if status is None:
-        return Result("studio", "FAIL", f"{url} unreachable ({err}) — the helper REFUSES an image switch "
-                      "while Studio is down, so /image cannot paint", "AGENTS.md image backend")
-    if 200 <= status < 300:
-        said = f"with the key from {key_var}" if key else "with no key (.env sets none)"
-        return Result("studio", "PASS", f"{url} -> HTTP {status} {said}", "AGENTS.md image backend")
-    if status in (401, 403):
-        if key:
-            return Result("studio", "FAIL", f"{url} -> HTTP {status} even with {key_var} sent — Studio is "
-                          "reachable but rejects the credential the bot's own image calls would use, so "
-                          "the helper's image switch and /image both fail at the first request",
-                          "AGENTS.md image backend")
-        return Result("studio", "INFO", f"{url} -> HTTP {status}: Studio is reachable and wants a key, "
-                      f"but {key_var} is empty in .env — set it to make this a real pass (a 401 here is "
-                      "also what /image would get)", "AGENTS.md image backend")
-    # An answer that is not 2xx and not an auth refusal is a REACHABLE Studio on a path this probe
-    # guessed wrong: Studio's management API is not an OpenAI-models listing. Reporting it beats a
-    # fake PASS.
-    return Result("studio", "INFO", f"{url} -> HTTP {status}: reachable, but this probe's path is not "
-                  "served — Studio answers its own API shape, so read this as 'the card is on the "
-                  "network', not 'the image model is loaded'", "AGENTS.md image backend")
+    rc, out, err = g.container_probe(_STUDIO_PROBE, timeout=120)
+    if rc == 127 or "no such service" in (out + err).lower() \
+            or "is not running" in (out + err).lower():
+        return Result("studio", "SKIP", "cannot exec into the bot container from here, and the HOST's "
+                      "own view of the image backend is not the bot's (Docker NAT) — start the stack to "
+                      "measure this", "AGENTS.md image backend")
+    status, detail = judge_studio_probe(parse_studio_probe(out), key_var)
+    return Result("studio", status, detail, "AGENTS.md image backend")
 
 
 def check_logs_quiet(g: Gate) -> Result:

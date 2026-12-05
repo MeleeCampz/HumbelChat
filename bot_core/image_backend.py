@@ -112,6 +112,56 @@ async def _image_status(client: httpx.AsyncClient) -> dict[str, Any]:
     return await _studio(client, "GET", "/api/inference/images/status")
 
 
+async def studio_probe(timeout: float = 15.0) -> tuple[bool, str]:
+    """Is the thing at IMAGE_INFER_URL *really Studio*, seen from THIS process?
+
+    Two surfaces answer for Studio, and neither alone is evidence: an OpenAI-shaped
+    `/models` proves *a* model server is there (a chat server, a proxy or an unrelated
+    container answers the same shape), while `/api/inference/images/status` is Studio's
+    own management endpoint — the one this module loads and unloads through. A check
+    that trusts a 2xx on `/models` alone reported "the image backend is up" on a host
+    where a SearXNG container had published port 8888 first and every image call was
+    answered with an HTML 404 (2026-12-05).
+
+    Never raises; returns ``(ok, detail)`` for a log line or a gate. The probe runs in
+    the process that will paint on purpose: `host.docker.internal` is a different
+    address inside a container than on the host, and the container's is the only one
+    that matters.
+    """
+    if not IMAGE_INFER_URL:
+        return False, "IMAGE_INFER_URL is unset — nothing to probe"
+    base = IMAGE_INFER_URL.rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            models = await client.get(f"{base}/models", headers=_STUDIO_HEADERS)
+            mgmt = await client.get(f"{root}/api/inference/images/status",
+                                    headers=_STUDIO_HEADERS)
+    except (httpx.HTTPError, OSError) as exc:
+        return False, f"{base} unreachable from this process ({type(exc).__name__}: {exc})"
+    try:
+        models_json = models.json()
+    except ValueError:
+        models_json = None
+    try:
+        mgmt_json = mgmt.json()
+    except ValueError:
+        mgmt_json = None
+    looks_like_models = (models.status_code == 200 and isinstance(models_json, dict)
+                         and isinstance(models_json.get("data"), list))
+    looks_like_studio = (mgmt.status_code == 200 and isinstance(mgmt_json, dict)
+                         and "loaded" in mgmt_json)
+    if looks_like_models and looks_like_studio:
+        return True, f"{base}: model list and Studio's management API both answer"
+    if not looks_like_models:
+        return False, (f"{base}/models -> HTTP {models.status_code} "
+                       f"({models.headers.get('content-type', '?')}) — not a model list; another "
+                       "service may own that host port")
+    return False, (f"{base}/models answers, but Studio's management API "
+                   f"(/api/inference/images/status) -> HTTP {mgmt.status_code} — not Studio, so a "
+                   "load or switch would fail even though /v1 looks healthy")
+
+
 async def _ensure_image_loaded() -> None:
     """Load the diffusion model on the image backend unless already resident.
 
@@ -449,11 +499,13 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
             raise ImageGenError(
                 f"image generation timed out after {IMAGE_GEN_TIMEOUT_S:.0f}s") from e
         except (APIStatusError, ImageGenError) as e:
-            transient = (
-                isinstance(e, APIStatusError) and e.status_code is not None
-                and e.status_code >= 500
-            ) or isinstance(e, ImageGenError)
-            if gen_attempt == 2 or not transient:
+            # Only a 5xx is worth a second call. Before 2026-12-05 EVERY ImageGenError was
+            # treated as transient, which is the opposite of what the rest of this function
+            # does with the same class: a timeout and a connection failure raise immediately
+            # ("a job that hung for the full timeout is not fixed by trying again"), while a
+            # 200 that arrived with an EMPTY payload was retried — the one case where the
+            # backend already answered and the answer was "nothing". One rule, said once.
+            if gen_attempt == 2 or not _retryable(e):
                 raise
             log.warning("image generation attempt 1 failed (%s: %s) — retrying",
                        e.__class__.__name__, str(e)[:120])
@@ -469,6 +521,19 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
     # Excluded from coverage (pyproject honours `# pragma: no cover` as of P14 §E):
     # a line no test can reach must not sit on a floor pretending to be a gap.
     raise ImageGenError("image generation produced no result")  # pragma: no cover
+
+
+def _retryable(exc: BaseException) -> bool:
+    """Is this failure the kind a second call can plausibly fix?
+
+    A 5xx from the backend is (observed live: Studio's 'Image generation failed' recovered on
+    the next attempt). A 4xx is a prompt/config rejection, a timeout held the card for the full
+    window already, and an empty payload is the backend answering "nothing" — none of those
+    are fixed by asking the same question again, and every retry keeps the 4070 out of rag
+    mode for another 5 s plus a residency check.
+    """
+    return (isinstance(exc, APIStatusError) and exc.status_code is not None
+            and exc.status_code >= 500)
 
 
 async def _reensure_before_retry() -> None:
@@ -522,7 +587,20 @@ async def ensure_image_mode(on_phase: Callable[[str], Any] | None = None) -> Non
             async with httpx.AsyncClient(timeout=30.0) as client:
                 need_load = not (await _image_status(client)).get("loaded")
         else:
-            await _switch_gpu_mode("image")
+            try:
+                await _switch_gpu_mode("image")
+            except ImageGenError as exc:
+                # The helper's refusal says WHAT ("image backend unreachable — check Studio").
+                # On 2026-12-05 every image call was answered by a SearXNG container that had
+                # published this host port first, and nothing said the two were related: the
+                # line below asks the backend itself, from this process (the container's
+                # host.docker.internal is a different address than the host's), and names the
+                # answer in a sentence a user can act on.
+                reachable, why = await studio_probe()
+                log.error("image switch refused (%s); backend probe: %s", exc, why)
+                if not reachable:
+                    raise ImageGenError(f"{exc} (backend probe: {why})") from exc
+                raise
     if need_load:
         await emit_phase(on_phase, "loading")
         await _ensure_image_loaded()
@@ -591,19 +669,28 @@ async def generate_image(
     generation in held image mode emits nothing until ``"painting"``). A
     callback error is logged and never fails the generation.
     """
-    side = size or IMAGE_DEFAULT_SIZE
-    global _bot_switched
-    async with _gen_lock:
-        _bot_switched = False
-        client = _image_client()
-        try:
-            await ensure_image_mode(on_phase)
-            await emit_phase(on_phase, "painting")
-            png = await _generate_one(client, prompt, side)
-            _stamp_painting_window()
-            return png
-        finally:
-            await _restore_rag_after_painting()
+    # The single-prompt case of generate_images, deliberately: the lock, the mode switch, the
+    # restore-in-finally and the load phase existed TWICE (once here, once in the batch), and
+    # the batch's per-image failure handling had to be added to the batch alone — the copy
+    # is how two windows end up disagreeing about what a failed moment means. One sequence,
+    # with the batch promising every prompt an entry and this function promising one PNG.
+    results = await generate_images(
+        [prompt], size=size,
+        on_phase=None if on_phase is None else _single_phase_callback(on_phase))
+    only = results[0] if results else None
+    if isinstance(only, Exception):
+        raise only                       # the caller's contract: fail loudly, not with a list
+    if not isinstance(only, bytes):
+        raise ImageGenError("image generation produced no result")  # pragma: no cover
+    return only
+
+
+def _single_phase_callback(cb: Callable[[str], Any]) -> Callable[[str], Any]:
+    """generate_images names its per-image phase ``painting i/n``; a single /image has always
+    reported plain ``painting`` (the progress text is built from it)."""
+    def _mapped(name: str) -> Any:
+        return cb("painting" if name == "painting 1/1" else name)
+    return _mapped
 
 
 async def generate_images(
