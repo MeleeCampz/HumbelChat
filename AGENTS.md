@@ -231,6 +231,13 @@ where the vault is silent the model's guess is painted, by ruling. What is still
 checked at all (§15–§16): nothing compares the actors the REQUEST names against the
 cast the plan paints.
 
+**The pipeline is UNFROZEN as of 2026-12-05** by the table owner, after the architecture
+review in `docs/internal/IMAGE_PIPELINE_ARCHITECTURE_REVIEW_2026-12.md`. Nothing below stops
+being true — it is *why* the code looks the way it does and what a rewrite must not forget —
+but the pipeline may now be restructured, and `IMAGE_CODE_CORRECTIONS`' fate is part of that
+work rather than a standing decision. Any change still gets a painted batch behind it before
+it is called better: the renderer is stochastic (AGENTS "single renders decide nothing").
+
 `IMAGE_CODE_CORRECTIONS` (analysis §24–§25) is **off in production since 2026-11-26**, by
 the table owner's decision after 10 requests were painted both arms: `off` disables every
 composer path that CORRECTS a plan (the foreground reorder, the sheet-spelling
