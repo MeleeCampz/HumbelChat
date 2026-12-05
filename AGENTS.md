@@ -7,7 +7,11 @@ Two physical cards, two backends — **never mix them up**:
   load onto it.
 - **Image generation: Unsloth Studio on the 4070 Ti SUPER (GPU 0)** —
   `IMAGE_INFER_URL` (default falls back to `INFER_URL`; production sets it to
-  `http://host.docker.internal:8888/v1`, Studio pinned to GPU 0 only).
+  `http://host.docker.internal:8889/v1` — Studio's loopback API port. NOT 8888: 8888 is
+  Studio's LAN-bound UI port, and a container publishing host port 8888 shadows it inside
+  every container (measured 2026-12-05, docs/docker.md; the gate's `studio` probe therefore
+  runs INSIDE the bot container and requires Studio's own management API), Studio pinned to
+  GPU 0 only). SearXNG (pi's web search) lives on 127.0.0.1:8887.)
   Image model: `unsloth/Qwen-Image-2.1-Turbo-GGUF` Q4_K_M, measured resident
   ~12.5 GiB (`resident_mib=12456` in dev.log).
 - **The 4070 runs ONE mode at a time**, owned by the `gpu-switch` compose

@@ -97,7 +97,7 @@ it does not need re-loading between images.
 ```python
 import base64, httpx, time
 
-BASE, KEY = "http://127.0.0.1:8888", "<key>"
+BASE, KEY = "http://127.0.0.1:8889", "<key>"   # Studio's loopback API port on this host
 MODEL, GGUF = "unsloth/Qwen-Image-2.1-Turbo-GGUF", "qwen-image-2.1-turbo-Q4_K_M.gguf"
 H = {"Authorization": f"Bearer {KEY}"}
 
@@ -122,6 +122,6 @@ curl equivalent, once a model is loaded:
 curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"model":"unsloth/Qwen-Image-2.1-Turbo-GGUF","prompt":"…","n":1,
        "size":"1024x1024","response_format":"b64_json"}' \
-  http://127.0.0.1:8888/v1/images/generations \
+  http://127.0.0.1:8889/v1/images/generations \
 | python3 -c 'import sys,base64,json;open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```

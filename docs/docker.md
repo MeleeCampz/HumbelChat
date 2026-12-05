@@ -154,40 +154,56 @@ manual override for exactly that case.
 
 ## The image backend and Docker's NAT (a measured trap)
 
-The image backend (Unsloth Studio) is a **host application**, reached through
-`IMAGE_INFER_URL` = `http://host.docker.internal:8888/v1`. That name means two
-different addresses depending on where you ask it:
+The image backend (Unsloth Studio) is a **host application**. On this host it listens on two
+sockets — its own loopback API on `127.0.0.1:8889` and its UI/API on the LAN interface
+(`192.168.x.x:8888`) — so the bot reaches it at
 
-- **on the host** it resolves to the machine's own interface, so port 8888 is
-  whatever listens there (Studio);
-- **inside a container** it is Docker Desktop's gateway, which forwards to the
-  host's *published* port 8888 — i.e. to any compose service that publishes
-  `8888:…` first.
+```
+IMAGE_INFER_URL=http://host.docker.internal:8889/v1
+```
 
-Measured 2026-12-05: the `searxng` container had published `127.0.0.1:8888`, Studio
-kept running on the LAN interface, and the two views disagreed. The host-side
-Studio probe answered **HTTP 200**; the *same URL* from inside the bot container
-answered **HTTP 404 (SearXNG HTML)**. The bot could not paint anything, the
-gpu-switch helper refused every image switch (`image_status_error: true` in
-`GET /mode`), and `/image` failed with "image backend unreachable". Nothing in
-the bot was misconfigured — the port was owned by another service.
+`host.docker.internal` from a container is Docker Desktop's gateway, and it forwards to **host
+services on loopback** (measured 2026-12-05: `host.docker.internal:8890` reached a host process
+bound to `127.0.0.1:8890` with HTTP 200). That is why 8889 works from inside the bot.
 
-How to see it:
+**But a published port on the same number wins.** The `searxng` container had published
+`127.0.0.1:8888`, and from that moment `host.docker.internal:8888` inside every container meant
+*SearXNG*, not Studio:
+
+| probe (same URL) | host | inside the bot container |
+|---|---|---|
+| `http://host.docker.internal:8888/v1/models` | **200** (Studio JSON) | **404** (SearXNG HTML) |
+
+The host-side answer came from the machine's own interface (where the LAN-bound Studio lives);
+the container's came from the published port. The bot could not paint anything, the gpu-switch
+helper refused every image switch (`image_status_error: true` in `GET /mode`), and `/image` said
+"image backend unreachable" — while `host_gate.py` printed two green rows. Both probes measured
+the wrong thing (host side / any 2xx) and were fixed 2026-12-05 (checkpoint §19).
+
+Current layout on this machine (keep the numbers straight):
+
+| service | host address | who uses it |
+|---|---|---|
+| Studio (image) | `127.0.0.1:8889` (loopback API) and `<lan-ip>:8888` (UI) | bot + gpu-switch via `IMAGE_INFER_URL` (8889), browser UI (8888) |
+| SearXNG (pi's web search) | `127.0.0.1:8887` | `~/.pi/agent/search.env` |
+| strata chat backend | `127.0.0.1:8890` | pi/Strata |
+
+How to check it — always from the container that paints:
 
 ```bash
-# from the container that paints — the only address that matters
+# model list + Studio's own management API, from INSIDE the bot (the side that paints)
 docker compose exec -T bot python -c "import os,urllib.request;print(urllib.request.urlopen(os.environ['IMAGE_INFER_URL']+'/models').status)"
 
-# or the two gate rows that check it (studio probes INSIDE the container and
-# verifies Studio's management API answers, helper_mode reads the helper's own verdict)
+# or the gate rows that do the same, plus the helper's own verdict
 .\.venv\Scripts\python.exe scripts\host_gate.py --fast --only compose_services,helper_mode,studio
 ```
 
-If those disagree with a host-side `curl`, it is the NAT: **check from the
-container**. Fixes are a port change (move SearXNG off 8888) or an
-`IMAGE_INFER_URL` that reaches Studio from containers (e.g. the host's LAN
-address, with Studio bound to it). Do not "fix" it by trusting the host-side
-probe — that is the measurement that lied.
+If those disagree with a host-side `curl`, it is the NAT: **check from the container**. Do not
+"fix" it by trusting the host-side probe — that is the measurement that lied. A busy port number
+(anything another container publishes) is the usual cause; free the number or point
+`IMAGE_INFER_URL` at a port that reaches Studio. If Studio is restarted and its bindings change,
+`netstat -ano | findstr :888` names the new one, and both the helper's `image_status_error` and
+the gate's `studio` row say so in plain words.
 
 ## Local development (no Docker)
 

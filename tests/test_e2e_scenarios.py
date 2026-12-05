@@ -89,3 +89,21 @@ def test_the_chat_and_image_tiers_spend_a_model_but_write_nothing():
     image = [s for s in sc.scenarios_for(("image",))]
     assert image and all(s.options.get("dry", "").lower() == "true" for s in image), \
         "the image tier must be dry runs only"
+
+async def test_the_mocks_send_something_you_can_edit():
+    """A command that says "post a progress message, then edit it" has TWO delivery paths,
+    and returning None from the mock silently measured the fallback one: on the host
+    2026-12-05 `/generate_image` logged `final in-place edit failed ('NoneType' object has
+    no attribute 'edit')` after a real 125 s generation. The mock returns a message now."""
+    from e2e_emulate import MockInteraction
+
+    ix = MockInteraction(object(), 1, 1)
+    msg = await ix.followup.send("🎨 Preparing prompt…")
+    assert msg is not None and hasattr(msg, "edit")
+    await msg.edit(content="🖌️ Painting… (1024 px)")
+    await msg.edit(content="🎨 done", attachments=[object()])
+    await msg.delete()
+    kinds = [e["kind"] for e in ix.sent]
+    assert kinds == ["followup", "followup-edit", "followup-edit", "followup-deleted"], kinds
+    assert ix.sent[1]["content"].startswith("🖌️")
+    assert ix.sent[2]["attachments"] == 1, "the in-place final edit carries the PNG"

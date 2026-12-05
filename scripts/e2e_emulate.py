@@ -129,6 +129,43 @@ def _make_entry(kind: str, content: str, kwargs: dict[str, Any]) -> dict[str, An
     return entry
 
 
+class _MockMessage:
+    """What discord.py returns from `send()`: something you can EDIT and DELETE.
+
+    Returning None — which these mocks did — is not a harmless simplification: it is the
+    difference between the command's real delivery path and its fallback. Measured on the
+    host 2026-12-05, `/generate_image` ran its full production sequence and then logged
+        final in-place edit failed ('NoneType' object has no attribute 'edit')
+    and posted through the expired-window fallback instead. The emulator was exercising
+    the wrong branch of every command that says "post a progress message, then edit it".
+    """
+
+    _next_id = 900000000
+
+    def __init__(self, sink: list[dict[str, Any]], kind: str) -> None:
+        _MockMessage._next_id += 1
+        self.id = _MockMessage._next_id
+        self.channel = None
+        self.edits = 0
+        self.deleted = False
+        self._sink = sink
+        self._kind = kind
+
+    async def edit(self, content: str = "", **kwargs: Any) -> "_MockMessage":
+        self.edits += 1
+        entry = _make_entry(f"{self._kind}-edit", content, kwargs)
+        entry["attachments"] = len(kwargs.get("attachments") or [])
+        self._sink.append(entry)
+        return self
+
+    async def delete(self) -> None:
+        self.deleted = True
+        self._sink.append({"kind": f"{self._kind}-deleted", "content": ""})
+
+    def __repr__(self) -> str:
+        return f"<mock message {self.id} {self._kind} edits={self.edits}>"
+
+
 class _Response:
     def __init__(self, sink: list[dict[str, Any]]) -> None:
         self._sink = sink
@@ -141,17 +178,19 @@ class _Response:
         self._done = True
         self._sink.append({"kind": "deferred", "ephemeral": kwargs.get("ephemeral", False)})
 
-    async def send_message(self, content: str = "", **kwargs: Any) -> None:
+    async def send_message(self, content: str = "", **kwargs: Any) -> _MockMessage:
         self._done = True
         self._sink.append(_make_entry("response", content, kwargs))
+        return _MockMessage(self._sink, "response")
 
 
 class _Followup:
     def __init__(self, sink: list[dict[str, Any]]) -> None:
         self._sink = sink
 
-    async def send(self, content: str = "", **kwargs: Any) -> None:
+    async def send(self, content: str = "", **kwargs: Any) -> _MockMessage:
         self._sink.append(_make_entry("followup", content, kwargs))
+        return _MockMessage(self._sink, "followup")
 
 
 class _Channel:
@@ -165,8 +204,9 @@ class _Channel:
         self.guild = None
         self._sink = sink
 
-    async def send(self, content: str = "", **kwargs: Any) -> None:
+    async def send(self, content: str = "", **kwargs: Any) -> _MockMessage:
         self._sink.append(_make_entry("channel", content, kwargs))
+        return _MockMessage(self._sink, "channel")
 
     def __str__(self) -> str:
         return f"#e2e-channel({self.id})"

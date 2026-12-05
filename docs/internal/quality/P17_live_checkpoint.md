@@ -772,7 +772,26 @@ scene, **94.5 s** for the party + unanchored-NPC request (one refinement turn, 6
 painting 13.6–41.4 s per frame; switch 33–54 s, restore 80.7–105.3 s. No figure was lost in any
 of the 7 frames — the §22.1 thin-block risk did not fire on this set.
 
-### 19.3 The code defects this audit fixed (all in the non-frozen backend/kit)
+### 19.3 The fix, as implemented and measured (2026-12-05, host)
+
+* **SearXNG moved off 8888** → `127.0.0.1:8887` (recreated from the same settings bind mount and
+  volumes; `~/.pi/agent/search.env` updated). The host's 8888 is left to Studio's LAN-bound UI.
+* **`IMAGE_INFER_URL=http://host.docker.internal:8889/v1`** for the bot and the gpu-switch helper
+  (`.env`; both services recreated). Measured from inside both containers: `/v1/models` and
+  `/api/inference/images/status` answer **HTTP 200** on 8889. `host.docker.internal` from a
+  container forwards to host **loopback** services — proved by `host.docker.internal:8890` reaching
+  the strata chat process bound to `127.0.0.1:8890` — so Studio's loopback API port is the one the
+  containers can use; a *published* port on the same number shadows it (that was 8888).
+* Gate after the change: `compose_services`, `helper_mode`, `rag_sidecars`, `studio` all **PASS**;
+  `studio` reports "model list + Studio status, from INSIDE the bot container, with the key from
+  `IMAGE_INFER_API_KEY`", and `GET /mode` no longer carries `image_status_error`.
+* **Production path painted with no overrides** (`docker compose exec bot python - …`, the audit
+  script): compose 3 595 chars / 1 495 chars; switch **32.7 s**, paints **18.7 s + 11.7 s**,
+  restore **50.3 s**; 7/7 party figures painted. Frames: `data/image_probes/2026-12-05_final/`.
+* pi's own configs followed the move: `~/.pi/agent/search.env` → 8887, and the `unsloth-studio`
+  provider in `~/.pi/agent/models.json` → `127.0.0.1:8889` (backup `models.json.bak-…-studio-port`).
+
+### 19.4 The code defects this audit fixed (all in the non-frozen backend/kit)
 
 * **`_generate_one` retried every `ImageGenError`** — including a 200 that arrived with an EMPTY
   payload ("no image data") — while a timeout and a connection failure were deliberately not
