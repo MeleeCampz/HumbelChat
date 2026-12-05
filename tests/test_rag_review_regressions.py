@@ -30,7 +30,13 @@ from unittest.mock import patch
 import kb.embedder as E
 import kb.reranker as RK
 import kb.retrievers as R
+import kb.tools as tools
 from config import settings
+
+
+async def _tool_text(name, args):
+    """The model-facing text of one tool call (the tool also returns evidence)."""
+    return (await tools.execute_tool(name, args)).text
 
 
 # ═══════════════════════════ R2a: embedder circuit breaker ════════════════
@@ -308,7 +314,6 @@ class TestDenseLegGate:
 
     @pytest.mark.asyncio
     async def test_tool_search_skips_dense_leg_when_off(self, monkeypatch):
-        from kb import tools
         monkeypatch.setattr(R, "_dense_leg_state", lambda: (True, "simulated off"))
         monkeypatch.setattr("config.settings.RAG_QUERY_REWRITER", False)
 
@@ -331,7 +336,7 @@ class TestDenseLegGate:
                                                   "witch hut details", 3.0)])
         monkeypatch.setattr(RK, "is_available", lambda: False)
 
-        out = await tools.execute_tool("search_kb", {"query": "witch hut"})
+        out = await _tool_text("search_kb", {"query": "witch hut"})
         assert "hit(s)" in out and "witch hut details" in out
         assert "SHOULD-NOT-APPEAR" not in out
 
@@ -471,7 +476,7 @@ class TestToolCallTelemetry:
         from bot_core import agent_loop
 
         async def _fake_execute(name, args):
-            return f"RESULT[{name} {args}]"
+            return tools.ToolResult(f"RESULT[{name} {args}]")
 
         monkeypatch.setattr(agent_loop, "execute_tool", _fake_execute)
 
@@ -552,29 +557,25 @@ class TestListSectionsRealIndex:
 
     @pytest.mark.asyncio
     async def test_dir_matches_nested_folder(self, real_idx):
-        from kb import tools
-        out = await tools.execute_tool(
+        out = await _tool_text(
             "list_sections", {"dir": "humblewood/HumbleWood/SessionLogs"})
         assert "2026-10-07_02" in out and "2026-10-20_02" in out
         assert "equipment.md" not in out
 
     @pytest.mark.asyncio
     async def test_dir_fuzzy_single_segment(self, real_idx):
-        from kb import tools
         # Case-insensitive single segment — strict pass misses, fuzzy rescues.
-        out = await tools.execute_tool("list_sections", {"dir": "sessionlogs"})
+        out = await _tool_text("list_sections", {"dir": "sessionlogs"})
         assert "2026-10-07_02" in out
 
     @pytest.mark.asyncio
     async def test_dir_no_match_gets_hint(self, real_idx):
-        from kb import tools
-        out = await tools.execute_tool("list_sections", {"dir": "nowhere/deep"})
+        out = await _tool_text("list_sections", {"dir": "nowhere/deep"})
         assert "nowhere" in out  # hint mentions the bad dir instead of silence
 
     @pytest.mark.asyncio
     async def test_find_in_kb_reports_retrieval_paths(self, real_idx):
-        from kb import tools
-        out = await tools.execute_tool("find_in_kb", {"term": "Alderheart"})
+        out = await _tool_text("find_in_kb", {"term": "Alderheart"})
         assert "SessionLogs/2026-10-20_02" in out
 
 

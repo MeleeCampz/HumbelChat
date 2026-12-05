@@ -45,6 +45,11 @@ from kb.vector_db import KBVectorIndex
 from tests.kb_mocks import DownEmbedder, FakeEmbedder
 
 
+async def _tool_text(name, args):
+    """The model-facing text of one tool call (the tool also returns evidence)."""
+    return (await T.execute_tool(name, args)).text
+
+
 def _dead_embedder():
     """The backend dies mid-request — what a stopped RAG sidecar looks like."""
     from kb.embedder import EmbeddingError
@@ -202,7 +207,7 @@ class TestScopedSearchCandidates:
         idx = _index(rows, query_vec=[1.0, 0.0])
         _install_store(monkeypatch, idx)
 
-        out = await T.execute_tool("search_kb",
+        out = await _tool_text("search_kb",
                                    {"query": "plate armor", "scope": "rules"})
         assert "No hits" not in out, out
         assert "DnDRules/books/Armor.md" in out, (
@@ -218,7 +223,7 @@ class TestScopedSearchCandidates:
                 ("DnDRules/books/Bestiary.md", "Owlbear", "owlbear AC 13", [0.9, 0.1])]
         idx = _index(rows)
         _install_store(monkeypatch, idx)
-        out = await T.execute_tool("search_kb", {"query": "owlbear", "scope": "lore"})
+        out = await _tool_text("search_kb", {"query": "owlbear", "scope": "lore"})
         assert "Lore/Beast.md" in out and "DnDRules" not in out
 
     @pytest.mark.asyncio
@@ -228,7 +233,7 @@ class TestScopedSearchCandidates:
         idx = _index([("Lore/A.md", "S", "owlbear", [1.0, 0.0])])
         _install_store(monkeypatch, idx)
         with pytest.raises(T.ToolCallParseError):
-            await T.execute_tool("search_kb", {"query": "owlbear", "scope": "bestiary"})
+            await _tool_text("search_kb", {"query": "owlbear", "scope": "bestiary"})
 
 
 # ═════════════════ §C: the strategy knob has one source ═════════════════
@@ -347,7 +352,7 @@ class TestToolResultBudgetIsOneNumber:
     ) -> None:
         idx = _index(_SHEET_ROWS)
         _install_store(monkeypatch, idx, sheet_kb)
-        out = await T.execute_tool("read_section", {"file": "Player Characters"})
+        out = await _tool_text("read_section", {"file": "Player Characters"})
         assert len(out) <= T.TOOL_RESULT_CAP, (
             f"read_section returned {len(out)} chars, the loop slices at "
             f"{T.TOOL_RESULT_CAP} — the model silently gets a prefix")
@@ -358,7 +363,7 @@ class TestToolResultBudgetIsOneNumber:
     ) -> None:
         idx = _index(_SHEET_ROWS)
         _install_store(monkeypatch, idx, sheet_kb)
-        out = await T.execute_tool("read_section", {"file": "Player Characters"})
+        out = await _tool_text("read_section", {"file": "Player Characters"})
         shown = out.count("### ")
         assert 0 < shown < 12, out[:200]
         assert "not shown" in out and "section" in out, (
@@ -378,7 +383,7 @@ class TestToolResultBudgetIsOneNumber:
             for i in range(4)])
         _install_store(monkeypatch, idx, sheet_kb)
         (sheet_kb / "Sheet.md").write_text("# s\n", encoding="utf-8")
-        out = await T.execute_tool("read_section", {"file": "Sheet"})
+        out = await _tool_text("read_section", {"file": "Sheet"})
         assert out.count("### ") == 4 and "not shown" not in out
 
     @pytest.mark.asyncio
@@ -392,7 +397,7 @@ class TestToolResultBudgetIsOneNumber:
         monkeypatch.setattr(AL, "TOOL_RESULT_CAP", 1200)
         monkeypatch.setattr(
             AL, "execute_tool",
-            AsyncMock(return_value="x" * 9000))
+            AsyncMock(return_value=AL.ToolResult("x" * 9000)))
         turns = ['{"tool": "read_section", "args": {"file": "X"}}', "answer"]
 
         seen: list[dict] = []
@@ -542,7 +547,7 @@ async def test_roster_order_survives_a_missing_started_line(tmp_path, monkeypatc
         ("SESSION_03_Alderheart", "- Started: 2026-10-20\nBandits at the gates."),
     ])
     monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
-    out = await T.execute_tool("list_sessions", {})
+    out = await _tool_text("list_sessions", {})
 
     assert "3 campaign session(s)" in out
     i1, i2, i3 = out.index("Session 1"), out.index("Session 2"), out.index("Session 3")
@@ -562,7 +567,7 @@ async def test_roster_numbers_are_the_positions_session_file_matches(tmp_path, m
         ("SESSION_05_E", "- Started: 2026-10-09\nfifth"),
     ])
     monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
-    out = await T.execute_tool("list_sessions", {})
+    out = await _tool_text("list_sessions", {})
     assert "Session 1 · 2026-09-09 · A" in out
     assert "Session 2 · 2026-10-09 · E" in out
     assert "SESSION_05_E" in out  # the exact folder name is always on the line
@@ -582,7 +587,7 @@ async def test_capped_roster_keeps_the_newest_sessions(tmp_path, monkeypatch):
         for i in range(1, n + 1)
     ])
     monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
-    out = await T.execute_tool("list_sessions", {})
+    out = await _tool_text("list_sessions", {})
 
     assert len(out) <= T.TOOL_RESULT_CAP
     assert f"{n} campaign session(s)" in out          # the count is the true count
@@ -609,7 +614,7 @@ async def test_search_kb_logs_a_dense_leg_that_raised(
     _install_store(monkeypatch, idx)
 
     with caplog.at_level(logging.WARNING, logger="kb.tools"):
-        out = await T.execute_tool("search_kb", {"query": "toll bridge"})
+        out = await _tool_text("search_kb", {"query": "toll bridge"})
 
     assert "No hits" not in out, out          # the lexical leg still answered
     assert "Lore/Bridge.md" in out

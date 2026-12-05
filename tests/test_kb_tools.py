@@ -11,6 +11,11 @@ from kb import tools
 from kb.tools import ToolCallParseError, parse_tool_call
 
 
+async def _text(name, args=None, **kwargs):
+    """The model-facing text of one tool call (the tool also returns evidence)."""
+    return (await tools.execute_tool(name, args if args is not None else kwargs)).text
+
+
 # ── Parsing ────────────────────────────────────────────────────────────────
 
 class TestParseToolCall:
@@ -187,7 +192,7 @@ def fake_store(monkeypatch):
 @pytest.mark.asyncio
 async def test_search_kb_returns_snippets(fake_store, monkeypatch):
     monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
-    out = await tools.execute_tool(
+    out = await _text(
         "search_kb", {"query": "plate armor AC", "scope": "rules"})
     assert "hit(s)" in out
     hits = json.loads(out.split("\n", 1)[1])
@@ -202,7 +207,7 @@ async def test_search_kb_unrelated_query_still_returns_candidates(fake_store, mo
     """No hard score threshold: the model judges relevance from snippets.
     An unrelated query still surfaces the nearest candidates (dense order)."""
     monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
-    out = await tools.execute_tool(
+    out = await _text(
         "search_kb", {"query": "quantum flux capacitor", "scope": "rules"})
     assert "hit(s)" in out
 
@@ -217,14 +222,14 @@ async def test_search_kb_empty_index_reports_no_hits(fake_store, monkeypatch):
 
     import kb.retrievers as R
     monkeypatch.setattr(R, "_ensure_index_store", _empty_ensure)
-    out = await tools.execute_tool(
+    out = await _text(
         "search_kb", {"query": "anything", "scope": "rules"})
     assert out.startswith("No hits")
 
 
 @pytest.mark.asyncio
 async def test_read_section_full_text(fake_store):
-    out = await tools.execute_tool(
+    out = await _text(
         "read_section",
         {"file": "equipment.md", "section": "Armor"})
     assert "Full entry text here." in out   # the FULL chunk, not a snippet
@@ -244,19 +249,19 @@ async def test_read_section_path_style_arg_matches_bare_name(fake_store, monkeyp
     monkeypatch.setattr(R, "_ensure_index_store", _bare_ensure)
     for arg in ("humblewood/HumbleWood/HumbleWood/Humblewood_Backgrounds.md",
                 "HUMBLEWOOD_BACKGROUNDS.MD"):
-        out = await tools.execute_tool("read_section", {"file": arg})
+        out = await _text("read_section", {"file": arg})
         assert "Bare-name body text here." in out, arg
 
 
 @pytest.mark.asyncio
 async def test_read_section_missing(fake_store):
-    out = await tools.execute_tool("read_section", {"file": "nope.md"})
+    out = await _text("read_section", {"file": "nope.md"})
     assert out.startswith("No chunk found")
 
 
 @pytest.mark.asyncio
 async def test_list_sections_file(fake_store):
-    out = await tools.execute_tool(
+    out = await _text(
         "list_sections", {"file": "equipment.md"})
     assert "Equipment -> Armor" in out
     assert "Equipment -> Weapons" in out
@@ -265,7 +270,7 @@ async def test_list_sections_file(fake_store):
 
 @pytest.mark.asyncio
 async def test_list_sections_dir(fake_store):
-    out = await tools.execute_tool(
+    out = await _text(
         "list_sections", {"dir": "HumbleWood"})
     assert "Humblewood_Backgrounds.md" in out
     assert "equipment.md" not in out
@@ -274,7 +279,7 @@ async def test_list_sections_dir(fake_store):
 @pytest.mark.asyncio
 async def test_list_sections_needs_arg(fake_store):
     with pytest.raises(ToolCallParseError, match="give 'file' or 'dir'"):
-        await tools.execute_tool("list_sections", {})
+        await _text("list_sections", {})
 
 
 # ── list_sessions + session-folder reads (date-named folders) ─────────────
@@ -296,7 +301,7 @@ def _make_session_kb(tmp_path):
 async def test_list_sessions_chronological_roster(fake_store, tmp_path, monkeypatch):
     kb_root = _make_session_kb(tmp_path)
     monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
-    out = await tools.execute_tool("list_sessions", {})
+    out = await _text("list_sessions", {})
     assert "3 campaign session(s)" in out
     # Ordinals follow CHRONOLOGICAL order, not folder names.
     i1 = out.index("Session 1")
@@ -313,7 +318,7 @@ async def test_list_sessions_chronological_roster(fake_store, tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_list_sessions_none_found(fake_store, tmp_path, monkeypatch):
     monkeypatch.setattr("config.settings.KB_PATH", str(tmp_path))
-    out = await tools.execute_tool("list_sessions", {})
+    out = await _text("list_sessions", {})
     assert "No session logs" in out
 
 
@@ -335,7 +340,7 @@ async def test_list_sessions_numbered_folders_date_from_file(fake_store, tmp_pat
         d.mkdir(parents=True)
         (d / "notes.md").write_text(body, encoding="utf-8")
     monkeypatch.setattr("config.settings.KB_PATH", str(tmp_path))
-    out = await tools.execute_tool("list_sessions", {})
+    out = await _text("list_sessions", {})
     assert "3 campaign session(s)" in out
     assert "Session 1 · 2026-09-09 · DerAnfang" in out
     assert "Session 2 · 2026-10-07" in out
@@ -367,7 +372,7 @@ async def test_read_section_session_folder_fallback(tmp_path, monkeypatch):
 
     import kb.retrievers as R
     monkeypatch.setattr(R, "_ensure_index_store", _ensure)
-    out = await tools.execute_tool(
+    out = await _text(
         "read_section", {"file": "2026-10-07_02"})
     assert "witch's hut" in out and "indexed chunk" not in out
 
@@ -376,7 +381,7 @@ async def test_read_section_session_folder_fallback(tmp_path, monkeypatch):
 async def test_read_section_unknown_folder_falls_back_to_chunks(fake_store, tmp_path, monkeypatch):
     """No matching session folder → the old chunk-matching behavior."""
     monkeypatch.setattr("config.settings.KB_PATH", str(tmp_path))
-    out = await tools.execute_tool("read_section", {"file": "no_such_folder"})
+    out = await _text("read_section", {"file": "no_such_folder"})
     assert "No chunk found" in out
 
 
@@ -414,7 +419,7 @@ async def test_search_kb_lexical_leg_surfaces_exact_term(fake_store, monkeypatch
         return _FakeStore(_FixedIdx(fake_store._idx._chunks))
 
     monkeypatch.setattr(R, "_ensure_index_store", _fixed_ensure)
-    out = await tools.execute_tool("search_kb", {"query": "fireball"})
+    out = await _text("search_kb", {"query": "fireball"})
     hits = json.loads(out.split("\n", 1)[1])
     assert "Fireball deals 8d6" in hits[0]["snippet"]
 
@@ -429,7 +434,7 @@ async def test_search_kb_lexical_failure_degrades_to_dense(fake_store, monkeypat
 
     monkeypatch.setattr(R, "_lexical_ranking", _broken)
     monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
-    out = await tools.execute_tool(
+    out = await _text(
         "search_kb", {"query": "plate armor AC", "scope": "rules"})
     assert "hit(s)" in out
 
@@ -446,7 +451,7 @@ async def test_search_kb_never_emits_truncated_json(fake_store, monkeypatch):
     monkeypatch.setattr(R, "_lexical_ranking", _no_lex)
     monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
     monkeypatch.setattr(tools, "TOOL_RESULT_CAP", 400)
-    out = await tools.execute_tool(
+    out = await _text(
         "search_kb", {"query": "plate armor AC", "scope": "rules"})
     assert "hit(s):" in out and "[truncated]" not in out
     hits = json.loads(out[out.index("["):out.rindex("]") + 1])
@@ -472,7 +477,7 @@ async def test_find_in_kb_complete_presence_list(fake_store, monkeypatch):
         ]))
 
     monkeypatch.setattr(R, "_ensure_index_store", _ensure)
-    out = await tools.execute_tool("find_in_kb", {"term": "alderheart"})
+    out = await _text("find_in_kb", {"term": "alderheart"})
     assert "2 location(s)" in out
     assert "×2" in out  # per-location occurrence count
     assert "city.md" in out and "a.md" in out
@@ -488,7 +493,7 @@ async def test_find_in_kb_no_match(fake_store, monkeypatch):
             [("humblewood/x.md [Full Document]", "nothing relevant")]))
 
     monkeypatch.setattr(R, "_ensure_index_store", _ensure)
-    out = await tools.execute_tool("find_in_kb", {"term": "Alderheart"})
+    out = await _text("find_in_kb", {"term": "Alderheart"})
     assert "No chunk contains" in out
 
 
@@ -503,7 +508,7 @@ async def test_find_in_kb_caps_locations(fake_store, monkeypatch):
 
     monkeypatch.setattr(R, "_ensure_index_store", _ensure)
     monkeypatch.setattr(tools, "_FIND_MAX_LOCATIONS", 3)
-    out = await tools.execute_tool("find_in_kb", {"term": "Alderheart"})
+    out = await _text("find_in_kb", {"term": "Alderheart"})
     assert "5 location(s)" in out          # the TRUE total is reported…
     assert "2 more location(s)" in out     # …beyond the shown cap
 
@@ -511,7 +516,7 @@ async def test_find_in_kb_caps_locations(fake_store, monkeypatch):
 @pytest.mark.asyncio
 async def test_find_in_kb_requires_term():
     with pytest.raises(ToolCallParseError, match="term"):
-        await tools.execute_tool("find_in_kb", {})
+        await _text("find_in_kb", {})
 
 
 # ── Fuzzy filename resolution + full-file reads (#42 handoff fix A) ────────
@@ -595,7 +600,7 @@ async def test_read_section_bare_stem_matches_path_shaped_names(
     for arg in ("Player Characters", "player characters",
                 "Characters/Player Characters",
                 "humblewood/HumbleWood/Characters/Player Characters.md"):
-        out = await tools.execute_tool("read_section", {"file": arg})
+        out = await _text("read_section", {"file": arg})
         for char in _PARTY:
             assert f"> {char} visual anchor text." in out, arg
 
@@ -606,7 +611,7 @@ async def test_read_section_no_match_names_the_real_files(
     """A dead end used to send the model off to improvise from snippets; the
     error now names the indexed files it most likely meant."""
     _point_at_party(monkeypatch, tmp_path, _party_path_index())
-    out = await tools.execute_tool("read_section", {"file": "Player Character"})
+    out = await _text("read_section", {"file": "Player Character"})
     assert out.startswith("No chunk found")
     assert "closest indexed files" in out
     assert "humblewood/HumbleWood/Characters/Player Characters.md" in out
@@ -617,7 +622,7 @@ async def test_read_section_directory_argument_is_not_a_file(
         fake_store, tmp_path, monkeypatch):
     """'Characters' is a folder, never the sheet."""
     _point_at_party(monkeypatch, tmp_path, _party_path_index())
-    out = await tools.execute_tool("read_section", {"file": "Characters"})
+    out = await _text("read_section", {"file": "Characters"})
     assert out.startswith("No chunk found")
 
 
@@ -641,7 +646,7 @@ async def test_read_section_bare_stem_fuzzy_match(fake_store, tmp_path, monkeypa
         str(_kb_root_with(tmp_path, "Player Characters.md")))
     for arg in ("Player Characters", "player characters",
                 "PLAYER CHARACTERS.MD"):
-        out = await tools.execute_tool("read_section", {"file": arg})
+        out = await _text("read_section", {"file": arg})
         for char in _PARTY:  # EVERY section of the sheet, one shot
             assert f"> {char} visual anchor text." in out, arg
 
@@ -659,7 +664,7 @@ async def test_read_section_full_file_not_capped_at_three(
     monkeypatch.setattr(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
-    out = await tools.execute_tool("read_section", {"file": "Player Characters"})
+    out = await _text("read_section", {"file": "Player Characters"})
     first = out.index("Column Bidae: species")
     last = out.index("Trixy Smoldersome: species")
     assert first < last  # document order preserved
@@ -678,7 +683,7 @@ async def test_read_section_full_file_section_filter(
     monkeypatch.setattr(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
-    out = await tools.execute_tool(
+    out = await _text(
         "read_section", {"file": "Player Characters", "section": "Visual Anchor"})
     assert out.count("visual anchor text.") == 5
     assert "species line" not in out
@@ -696,7 +701,7 @@ async def test_read_section_no_false_match_similar_names(
     monkeypatch.setattr(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
-    out = await tools.execute_tool("read_section", {"file": "Player Character"})
+    out = await _text("read_section", {"file": "Player Character"})
     assert out.startswith("No chunk found")
 
 
@@ -716,7 +721,7 @@ async def test_read_section_ambiguous_bare_name_keeps_legacy_cap(
     import kb.retrievers as R
     monkeypatch.setattr(R, "_ensure_index_store", _ensure)
     monkeypatch.setattr("config.settings.KB_PATH", str(kb_root))
-    out = await tools.execute_tool("read_section", {"file": "notes.md"})
+    out = await _text("read_section", {"file": "notes.md"})
     assert out.count("### notes.md") <= 3
 
 
@@ -735,7 +740,7 @@ async def test_read_section_full_file_cap_truncates_with_hint(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
     monkeypatch.setattr(tools, "TOOL_RESULT_CAP", 200)
-    out = await tools.execute_tool("read_section", {"file": "Player Characters"})
+    out = await _text("read_section", {"file": "Player Characters"})
     assert len(out) <= 200, len(out)
     assert "not shown" in out and "read_section(file=" in out, out
 
@@ -751,6 +756,34 @@ async def test_list_sections_bare_stem_fuzzy_match(fake_store, tmp_path, monkeyp
     monkeypatch.setattr(
         "config.settings.KB_PATH",
         str(_kb_root_with(tmp_path, "Player Characters.md")))
-    out = await tools.execute_tool("list_sections", {"file": "Player Characters"})
+    out = await _text("list_sections", {"file": "Player Characters"})
     assert "Visual Anchor" in out
     assert "Romi Stachelpfote" in out
+
+@pytest.mark.asyncio
+async def test_search_kb_returns_evidence_not_a_transcript(fake_store, monkeypatch):
+    """Provenance is DATA (v2 step 5): the tool returns what it retrieved.
+
+    The composer used to rebuild this by scraping the agent loop's transcript, which
+    is how the MODEL'S OWN QUERY ("is Frey a lizard?") read back as a campaign
+    statement (§19). Evidence has a file and a snippet — never the query line.
+    """
+    monkeypatch.setattr("config.settings.RAG_DENSE_TOP_K", 10)
+    result = await tools.execute_tool(
+        "search_kb", {"query": "Frey species lizard rat", "scope": "rules"})
+    assert result.evidence, "a search that returned hits must carry evidence"
+    assert all(e.kind == "hit" for e in result.evidence)
+    assert all(e.file.endswith("equipment.md") for e in result.evidence)
+    joined = "\n".join(e.text for e in result.evidence)
+    assert "Plate Armor" in joined
+    assert "lizard" not in joined.lower(), "the query became evidence again"
+
+
+@pytest.mark.asyncio
+async def test_read_section_returns_read_evidence(fake_store):
+    result = await tools.execute_tool(
+        "read_section", {"file": "equipment.md", "section": "Armor"})
+    assert result.evidence and all(e.kind == "read" for e in result.evidence)
+    opened = result.evidence[0]
+    assert opened.file.endswith("equipment.md")
+    assert "Full entry text here." in opened.text

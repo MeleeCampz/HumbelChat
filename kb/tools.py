@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     # annotation only: kb.tools reaches the index through the store, and importing the
     # class at runtime here is the edge the import-cycle guard counts (P14 §A)
     from kb.vector_db import KBVectorIndex
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
@@ -115,6 +115,33 @@ _SNIPPET_CHARS = 300                # per-hit snippet size (§3.2)
 # (there), so the tool layer built a 30 370-char answer the loop cut to 4000
 # mid-sentence, and the model was never told the rest existed.
 TOOL_RESULT_CAP = 4000
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One retrieved unit, as DATA — not a formatted line to be re-parsed.
+
+    The image rewrite used to rebuild "which files did this model actually read, and
+    what did it see" by scraping the agent loop's transcript (`[tool {json}]` lines and
+    `hit(s):[…]` JSON), which is how a search QUERY became "vault evidence" about a
+    character (analysis §19: Boss Frey's species came out as owl, reh and tit). A tool
+    knows exactly what it returned; this is that answer, in the tool's own terms.
+
+    ``kind`` is the distinction the composer needs:
+      * ``"read"`` — the file/section was OPENED; a description may paraphrase it.
+      * ``"hit"``  — it came back as a search match; wording must be traceable to it.
+    """
+    file: str
+    text: str = ""
+    kind: str = "hit"          # "hit" | "read"
+    section: str = ""
+
+
+@dataclass
+class ToolResult:
+    """What one tool call returns: the text the MODEL sees, plus the evidence it carries."""
+    text: str
+    evidence: list[Evidence] = field(default_factory=list)
 _SECTION_NOTE_RESERVE = 400         # room kept for the "not shown" note
 _MIN_PARTIAL_SECTION = 400          # a section head shorter than this is not worth splitting
 
@@ -295,18 +322,18 @@ def _scope_filter(scope: str | None) -> Callable[[str], bool] | None:
     return lambda n: _RULES_MARKER not in n  # lore: campaign + session notes
 
 
-async def execute_tool(name: str, args: dict[str, Any]) -> str:
-    """Run a validated tool call; returns model-readable text (capped)."""
+async def execute_tool(name: str, args: dict[str, Any]) -> ToolResult:
+    """Run a validated tool call: model-readable text (capped) + structured evidence."""
     if name == "search_kb":
         return await _tool_search_kb(args["query"], args.get("scope"))
     if name == "read_section":
         return await _tool_read_section(args["file"], args.get("section"))
     if name == "list_sections":
-        return await _tool_list_sections(args.get("file"), args.get("dir"))
+        return ToolResult(await _tool_list_sections(args.get("file"), args.get("dir")))
     if name == "list_sessions":
-        return await _tool_list_sessions()
+        return ToolResult(await _tool_list_sessions())
     if name == "find_in_kb":
-        return await _tool_find_in_kb(args.get("term", ""))
+        return ToolResult(await _tool_find_in_kb(args.get("term", "")))
     raise ToolCallParseError(f"unknown tool {name!r}")  # defensive
 
 
@@ -332,8 +359,12 @@ def _corpus_size(idx: object) -> int:
     return len(getattr(idx, "_docs", ()) or ())
 
 
-async def _tool_search_kb(query: str, scope: str | None = None) -> str:
-    """Dense top-k → rerank (when available) → compact hit list."""
+async def _tool_search_kb(query: str, scope: str | None = None) -> ToolResult:
+    """Dense top-k → rerank (when available) → compact hit list.
+
+    The hits are also returned as `Evidence(kind="hit")` — each with the file and the
+    snippet the model actually saw. A search QUERY is not evidence, by construction:
+    only the returned rows become Evidence (analysis §19's retag bug)."""
     from config.settings import RAG_AGENT_SEARCH_TOP_K
     from kb.retrievers import _ensure_index_store
     from kb.reranker import rerank, is_available as _rerank_ok
@@ -341,7 +372,7 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
     store = await _ensure_index_store(_kb_path())
     idx = store.get_index() if store is not None else None
     if idx is None or idx.is_empty():
-        return "The knowledge base index is unavailable right now."
+        return ToolResult("The knowledge base index is unavailable right now.")
 
     keep = _scope_filter(scope)
     top_k = RAG_AGENT_SEARCH_TOP_K
@@ -427,7 +458,8 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
         hits.append({"file": file_part, "section": section, "snippet": snippet})
 
     if not hits:
-        return f"No hits for {query!r}" + (f" in scope '{scope}'" if scope else "")
+        return ToolResult(f"No hits for {query!r}"
+                          + (f" in scope '{scope}'" if scope else ""))
 
     # Never emit a truncated JSON array — the model must always get valid
     # JSON. If the full hit list exceeds the tool-output cap, drop hits from
@@ -438,9 +470,11 @@ async def _tool_search_kb(query: str, scope: str | None = None) -> str:
     while hits and len(_render(hits)) > TOOL_RESULT_CAP:
         hits.pop()
     if not hits:
-        return (f"No usable hits for {query!r} — results exceeded the tool "
-                f"output limit; try a narrower query or scope.")
-    return _render(hits)
+        return ToolResult(f"No usable hits for {query!r} — results exceeded the tool "
+                          f"output limit; try a narrower query or scope.")
+    evidence = [Evidence(file=h["file"], section=h["section"],
+                         text=h["snippet"], kind="hit") for h in hits]
+    return ToolResult(_render(hits), evidence)
 
 
 def _kb_path() -> pathlib.Path:
@@ -620,7 +654,7 @@ def _kb_root_name() -> str:
     return _ROOT_NAME
 
 
-async def _tool_read_section(file: str, section: str | None = None) -> str:
+async def _tool_read_section(file: str, section: str | None = None) -> ToolResult:
     """Full chunk text for (file[, section fragment]).
 
     A bare stem ('Player Characters') resolves to the whole file when its
@@ -637,7 +671,7 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
     store = await _ensure_index_store(_kb_path())
     idx = store.get_index() if store is not None else None
     if idx is None or idx.is_empty():
-        return "The knowledge base index is unavailable right now."
+        return ToolResult("The knowledge base index is unavailable right now.")
 
     matches: list[tuple[str, str]] = []
     seen_parts: set[str] = set()   # file parts seen, used by the no-match hint
@@ -658,7 +692,9 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
                       for n, _c in matches}
     if (matches and len(distinct_parts) == 1
             and _single_file_on_disk(next(iter(distinct_parts)))):
-        return _whole_file_read(file, matches)
+        text = _whole_file_read(file, matches)
+        opened = matches[0][0].split(" [", 1)[0]
+        return ToolResult(text, [Evidence(file=opened, text=text, kind="read")])
 
     # Every session folder's notes is indexed under the SAME bare name
     # ('notes.md'), so a bare-name hit set is ambiguous across sessions —
@@ -667,7 +703,8 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
     if len(matches) != 1:
         folder_text = _session_folder_text(file)
         if folder_text is not None:
-            return _cap(folder_text)
+            text = _cap(folder_text)
+            return ToolResult(text, [Evidence(file=file, text=text, kind="read")])
 
     if not matches:
         # A dead end here costs the whole request. The policy names sheets by
@@ -676,12 +713,17 @@ async def _tool_read_section(file: str, section: str | None = None) -> str:
         near = _near_file_names(file, seen_parts)
         hint = (" — closest indexed files; re-read with one of these EXACT "
                 "names: " + ", ".join(near)) if near else ""
-        return f"No chunk found for file={file!r}" + hint + (
-            f" section~{section!r}" if section else "")
+        return ToolResult(f"No chunk found for file={file!r}" + hint + (
+            f" section~{section!r}" if section else ""))
     parts = []
+    evidence: list[Evidence] = []
     for name, content in matches[:3]:
         parts.append(f"### {name}\n{content}")
-    return _cap("\n\n".join(parts))
+        file_part = name.split(" [", 1)[0]
+        evidence.append(Evidence(file=file_part,
+                                 section=name[len(file_part):].strip(" []"),
+                                 text=content, kind="read"))
+    return ToolResult(_cap("\n\n".join(parts)), evidence)
 
 
 def _section_label(name: str) -> str:

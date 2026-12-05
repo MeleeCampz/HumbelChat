@@ -23,7 +23,6 @@ docs/internal/IMAGE_PROMPT_PIPELINE_ANALYSIS_2026-11.md):
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
@@ -207,6 +206,8 @@ def _record_turn(rec: image_records.ImageRecord, out: str,
         "fallback_reason": meta.fallback_reason,
         "iterations": meta.iterations,
     })
+    # Structured evidence (v2 step 5): file/section/text/kind, as the tools returned it.
+    rec.evidence.extend(image_records._jsonable(e) for e in (meta.evidence or []))
     gathered = meta.gathered_context or ""
     if gathered:
         joined = (rec.gathered_context + "\n\n" + gathered).strip()
@@ -428,122 +429,20 @@ def _load_plan_system() -> str:
              .strip())
 
 
-_READ_ARG_KEYS = ("path", "paths", "relPath", "relPaths", "file", "files",
-                  "folder", "dir")
-_FILE_IN_RESULTS = re.compile(r'"(?:file|relPath|path)"\s*:\s*"([^"]+\.(?:md|txt))"')
 
 
-def _read_paths_from(detail: list[dict[str, Any]]) -> list[str]:
-    """Files this rewrite OPENED (kb_read_section and friends).
-
-    `read_section` is called with a folder name rather than a vault path, which
-    is why `source_matches` compares path segments instead of whole strings.
-    """
-    out: list[str] = []
-    for d in detail or []:
-        args = d.get("args")
-        if not isinstance(args, dict):
-            continue
-        for key in _READ_ARG_KEYS:
-            v = args.get(key)
-            if isinstance(v, str) and v.strip():
-                out.append(v)
-            elif isinstance(v, (list, tuple)):
-                out.extend(x for x in v if isinstance(x, str) and x.strip())
-    return out
 
 
-def _snippet_paths_from(gathered: str, opened: Sequence[str]) -> list[str]:
-    """Files that came back as search HITS — seen, but only as a snippet.
-
-    Every kb_search hit carries its file, so a description taken from a hit is
-    grounded in the vault; what it is not is fully read. The composer accepts
-    such a `look` only when its wording is traceable to the retrieved text
-    (image_prompt.verify_look), which is the difference between reading a note
-    and pattern-matching a headline.
-    """
-    opened_last = {o.strip().rstrip("/").rsplit("/", 1)[-1].lower()
-                   for o in opened if o.strip()}
-    out: list[str] = []
-    for hit in _FILE_IN_RESULTS.findall(gathered or ""):
-        last = hit.rsplit("/", 1)[-1].lower()
-        if any(last == o or last in o or o in last for o in opened_last):
-            continue                      # counted as a read already
-        out.append(hit)
-    return out
 
 
-_CALL_ECHO = re.compile(
-    r"^\[(search_kb|find_in_kb|read_section|read_file|list_files|update_kb|"
-    r"delete_kb|kb_stats|kb_permissions)\s+\{")
 
 #: A tool-call echo line, and the file it asked to open (for read_section).
-_CALL_FILE = re.compile(r'''\[\w+\s+\{.*?"file"\s*:\s*"([^"]+)"''', re.DOTALL)
 
 
-def _vault_evidence(gathered: str) -> str:
-    """The material the loop READ, without the questions it asked.
-
-    The agent's gathered context records each call as `[search_kb {"query": …}]`
-    followed by the hits. The query line is the model's own words, and the species
-    gate reads evidence as a statement about the campaign — so a model that searched
-    "Frey species beast-folk badger rat lizard" had, a second later, "vault
-    evidence" that Boss Frey is a lizard. Round 8 of the evaluation run (§17) caught
-    exactly that: the retag fired on a string no campaign file contains.
-    """
-    kept: list[str] = []
-    skip_read = False
-    for line in (gathered or "").splitlines():
-        st = line.strip()
-        if _CALL_ECHO.match(st):
-            # Reading the party sheet is not evidence about anybody else in the
-            # frame: the whole line after it is a player character's own species.
-            hit = _CALL_FILE.search(st)
-            skip_read = bool(hit and _is_sheet(hit.group(1)))
-            continue
-        if skip_read:
-            continue
-        if '"file"' in st and "hit" in st:
-            trimmed = _drop_sheet_hits(st)
-            if trimmed:
-                kept.append(trimmed)
-            continue
-        kept.append(line)
-    return "\n".join(kept)
 
 
-def _is_sheet(path: str) -> bool:
-    """Is this the party roster sheet (the one whose species lines are OURS)?"""
-    sheet = _party_sheet_file()
-    if not sheet or not path:
-        return False
-    tail = sheet.name.lower()
-    return path.rstrip("/").rsplit("/", 1)[-1].lower() == tail
 
 
-def _drop_sheet_hits(line: str) -> str:
-    """Rebuild a search-hit line without the party sheet among its hits.
-
-    A hit list is JSON, so this is parsing, not interpretation. When it cannot be
-    parsed the line is kept as-is — dropping evidence the bot did read is the more
-    expensive mistake.
-    """
-    head, _, payload = line.partition("hit(s):")
-    if not payload.strip():
-        return line
-    try:
-        hits = json.loads(payload.strip())
-    except Exception:
-        return line
-    if not isinstance(hits, list):
-        return line
-    left = [h for h in hits
-            if not _is_sheet(str((h or {}).get("file") or ""))]
-    if len(left) == len(hits):
-        return line
-    if not left:
-        return ""
-    return f"{head}hit(s):{json.dumps(left, ensure_ascii=False)}"
 
 
 def compose_from_plan(plan: image_prompt.ImagePlan,
@@ -571,6 +470,25 @@ def compose_from_plan(plan: image_prompt.ImagePlan,
         world_rule=profile.world_rule,
         max_clauses_per_figure=profile.clauses_per_figure,
         enforce=IMAGE_CODE_CORRECTIONS)
+
+
+def _evidence_text(evidence: Sequence[Any]) -> str:
+    """The retrieved text the composer's wording checks read.
+
+    `Evidence` carries file/section/text/kind; the composer still takes one string for
+    its word-overlap check (a typed contradiction check is step 8 of the rewrite). What
+    changed is where the string comes from: the tools' own returns, not a re-parse of
+    the agent loop's transcript.
+    """
+    return "\n\n".join(e.text for e in evidence if getattr(e, "text", ""))
+
+
+def _read_paths(evidence: Sequence[Any]) -> list[str]:
+    return [e.file for e in evidence if getattr(e, "kind", "") == "read"]
+
+
+def _snippet_paths(evidence: Sequence[Any]) -> list[str]:
+    return [e.file for e in evidence if getattr(e, "kind", "") == "hit"]
 
 
 def _budget_kwargs(profile: prompt_profile.Profile | None = None) -> dict[str, int]:
@@ -628,16 +546,12 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
         log.warning("rewrite: the lookup pass returned no plan — keeping "
                     "the first (%s painted by name)", ", ".join(worth))
         return composed, plan
-    opened = (_read_paths_from(meta.tool_calls_detail)
-              + _read_paths_from(retry_meta.tool_calls_detail))
-    gathered = "\n\n".join(g for g in
-                           (meta.gathered_context,
-                            retry_meta.gathered_context) if g)
+    evidence = list(meta.evidence) + list(retry_meta.evidence)
     revised = compose_from_plan(
         retry, anchors, profile, request_text=text,
-        read_paths=opened,
-        snippet_paths=_snippet_paths_from(gathered, opened),
-        retrieved=_vault_evidence(gathered))
+        read_paths=_read_paths(evidence),
+        snippet_paths=_snippet_paths(evidence),
+        retrieved=_evidence_text(evidence))
     for w in revised.warnings:
         if w.startswith("budget "):
             log.warning("composer budget: %s", w)
@@ -748,10 +662,9 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
             # the vault has no appearance notes for — after making no tool call at
             # all. Verification against the files actually read is the only rule
             # that holds when the model skips the lookup.
-            read_paths=_read_paths_from(meta.tool_calls_detail),
-            snippet_paths=_snippet_paths_from(
-                meta.gathered_context, _read_paths_from(meta.tool_calls_detail)),
-            retrieved=_vault_evidence(meta.gathered_context))
+            read_paths=_read_paths(meta.evidence),
+            snippet_paths=_snippet_paths(meta.evidence),
+            retrieved=_evidence_text(meta.evidence))
         for w in composed.warnings:
             if w.startswith("budget "):
                 log.warning("composer budget: %s", w)

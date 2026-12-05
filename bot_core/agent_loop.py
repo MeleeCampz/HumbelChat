@@ -38,7 +38,9 @@ from typing import Any, Awaitable, Protocol
 
 from kb.tools import (
     TOOL_RESULT_CAP,
+    Evidence,
     ToolCallParseError,
+    ToolResult,
     execute_tool,
     parse_tool_call,
     parse_tool_calls,
@@ -151,6 +153,10 @@ class AgentTurnMeta:
     fallback: bool = False
     fallback_reason: str = ""
     gathered_context: str = ""   # best-so-far context (search + reads)
+    #: What the tools actually RETURNED, as data (file/section/text/kind). The image
+    #: composer used to rebuild this by scraping `gathered_context` — the mechanism
+    #: that let a search QUERY read as evidence about a character (analysis §19).
+    evidence: list[Evidence] = field(default_factory=list)
     # (name, canonical-args) of every call already run in THIS loop. A repeat
     # costs a full model turn and returns content the model already has — see
     # the refusal below.
@@ -438,36 +444,38 @@ async def run_agent_loop(
             # data for the model, never fatal.
             async def _run_one(
                 pair: tuple[str, dict[str, Any]],
-            ) -> str:
+            ) -> ToolResult:
                 cname, cargs = pair
                 try:
                     return await execute_tool(cname, cargs)
                 except ToolCallParseError as exc:
-                    return f"Tool error: {exc}"
+                    return ToolResult(f"Tool error: {exc}")
                 except Exception as exc:  # noqa: BLE001 — tool failure is data
                     log.warning("agent tool %s failed: %s", cname, exc)
-                    return f"Tool error: {type(exc).__name__}: {exc}"
+                    return ToolResult(f"Tool error: {type(exc).__name__}: {exc}")
 
             results = await asyncio.gather(*(_run_one(c) for c in batch))
             for (cname, cargs), result in zip(batch, results):
                 seen.add((cname, json.dumps(cargs, sort_keys=True,
                                            ensure_ascii=False)))
+                text = result.text
+                meta.evidence.extend(result.evidence or [])
                 # One number for one budget (P7 §E): the tool layer guarantees
                 # TOOL_RESULT_CAP, so this slice is a belt, not a second cap.
                 # The turn log records the length the MODEL received — the old
                 # pair (30 370 recorded / 4 000 delivered) made a truncated read
                 # look complete in every log written afterwards.
-                content = result[:TOOL_RESULT_CAP]
+                content = text[:TOOL_RESULT_CAP]
                 detail: dict[str, Any] = {
                     "tool": cname,
                     "args": cargs,
                     "result_chars": len(content),
-                    "tool_error": result.startswith("Tool error:"),
+                    "tool_error": text.startswith("Tool error:"),
                 }
-                if len(result) != len(content):
+                if len(text) != len(content):
                     # A tool that overshot its own cap: name it instead of
                     # hiding the difference in a silent slice.
-                    detail["result_chars_from_tool"] = len(result)
+                    detail["result_chars_from_tool"] = len(text)
                 meta.tool_calls.append(cname)
                 meta.tool_calls_detail.append(detail)
                 _note_gathered(

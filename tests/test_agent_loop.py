@@ -8,7 +8,7 @@ import asyncio
 import pytest
 
 from bot_core import agent_loop
-from kb.tools import ToolCallParseError
+from kb.tools import ToolCallParseError, ToolResult
 
 
 class _ScriptedComplete:
@@ -33,7 +33,7 @@ class _ScriptedComplete:
 def _no_real_tools(monkeypatch):
     """execute_tool never touches the index in these tests."""
     async def _fake_execute(name, args):
-        return f"RESULT[{name} {args}]"
+        return ToolResult(f"RESULT[{name} {args}]")
 
     monkeypatch.setattr(agent_loop, "execute_tool", _fake_execute)
 
@@ -312,7 +312,7 @@ async def test_batch_truncated_to_remaining_cap_reports_skipped(monkeypatch):
 
     async def _fake_execute(name, args):
         executed.append(name)
-        return f"RESULT[{name} {args}]"
+        return ToolResult(f"RESULT[{name} {args}]")
 
     monkeypatch.setattr(agent_loop, "execute_tool", _fake_execute)
     monkeypatch.setattr(S, "RAG_AGENT_MAX_TOOL_CALLS", 1)
@@ -433,7 +433,7 @@ async def test_batch_runs_calls_concurrently(monkeypatch):
     async def _fake_execute(name, args):
         started.append(args["file"])
         await asyncio.sleep(0.05)
-        return f"RESULT[{name} {args}]"
+        return ToolResult(f"RESULT[{name} {args}]")
 
     monkeypatch.setattr(agent_loop, "execute_tool", _fake_execute)
     t0 = asyncio.get_event_loop().time()
@@ -466,7 +466,7 @@ def test_a_repeated_identical_tool_call_is_refused_not_re_run():
         return "answered"
 
     async def execute(name, args):
-        return "Boss Frey: bandit boss of the Clearwater pass"
+        return ToolResult("Boss Frey: bandit boss of the Clearwater pass")
 
     old_exec = al.execute_tool
     al.execute_tool = execute
