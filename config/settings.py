@@ -305,18 +305,6 @@ IMAGE_PROMPT_MIN_FIGURE_CHARS: int = _safe_int(
 IMAGE_PROMPT_FRAME_SPLIT_AT: int = _safe_int(
     os.getenv("IMAGE_PROMPT_FRAME_SPLIT_AT"), 0)
 
-# Correction switch (analysis §24–§25). SHIPPED DEFAULT: OFF — decided 2026-11-26 after
-# 10 requests were rewritten and painted both ways: the corrected arm painted 38 of its 41
-# cast, the uncorrected arm 36 of 39, and the same figure was absent in each, so composition
-# corrections bought no figure presence. OFF switches off every composer path that CORRECTS
-# the model's plan — the plan keeps its own name spellings and its own figure order, sheet
-# field labels and negations survive, and the refinement turn's answer is painted without a
-# plan-vs-plan comparison. What stays on regardless: the SIZE limits (budget ladder, the
-# contract's scene word cap), the findings report (in this configuration the refinement turn
-# is the only corrector), and the appearance ruling's contradiction cut — clauses that the
-# notes about THAT character deny are the ruling's data rule, not a composition correction
-# (§24), so they are cut in both settings. Set 1 to restore the correcting composer.
-IMAGE_CODE_CORRECTIONS: bool = _safe_bool(os.getenv("IMAGE_CODE_CORRECTIONS"), False)
 # ── Per-request record (pipeline v2, step 2) ───────────────────────
 # Every image request writes two JSON lines (a "rewrite" and a "paint" stage, same
 # request_id) with the plan, the tool turns, the evidence, the findings and the final

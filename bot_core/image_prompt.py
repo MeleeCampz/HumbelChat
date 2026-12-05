@@ -153,7 +153,6 @@ NO_LETTERING_TAIL = "No text, lettering, logos or watermarks."
 # for it.
 _MAX_SCENE_WORDS = 45
 _MAX_POSE_WORDS = 12      # the plan contract's own numbers, now checked here too
-_MAX_LOOK_WORDS = 25
 
 # The budget scales with the cast, because the anchors ARE the content: six full
 # Visual Anchors plus a scene line measure 3,566 chars, and the repo's own policy
@@ -1237,16 +1236,55 @@ _META_COMMENT = re.compile(
     r"notes?|assumption|assumed|unclear|unknown|speculation|presumably)\b[^()]*)\)",
     re.IGNORECASE)
 
-#: Findings the rewrite model can act on. The rest are facts about the frame
-#: (a figure with no anchor, a budget cut) that no amount of rewording changes.
-FIXABLE_CODES = frozenset({
-    "meta_comment", "collective_subject", "collective_in_figure",
-    "collective_in_entity", "duplicate_mention", "name_spelling",
-    "negation_clause", "entity_named_not_painted", "figure_ungrounded",
-    "identity_left_in_scene", "name_form",
-    "same_person_listed_twice", "scene_dangling_name",
-    "look_contradicted", "name_ambiguous",
-})
+#: WHO ACTS ON A FINDING — one table, no switch (v2 step 8).
+#:
+#:   "renderer" — the composer already handled it structurally and the finding is a
+#:                record of the cut (nothing for the model to do, nothing to report
+#:                twice);
+#:   "model"    — the rewrite model can fix it by rewording its own plan, so the one
+#:                correction turn is shown it (`finding_feedback`);
+#:   "report"   — a fact about the frame that no rewording changes (a figure with no
+#:                anchor at all, an ambiguous name, a budget cut): logged and recorded
+#:                for the next measurement, never sent back as an instruction.
+#:
+#: The shipped configuration is one behaviour, not two: `IMAGE_CODE_CORRECTIONS` (and
+#: its 18 `enforce` branch sites) is gone, and what it switched off is what this table
+#: says — the composer no longer substitutes, reorders or scrubs, so no finding can be
+#: "already fixed" by anything but the renderer's structure (analysis §24–§25: on 20
+#: live compositions the correcting configuration's whole footprint was 3 foreground
+#: reorders, and the reorder changed content).
+FINDING_POLICY: dict[str, str] = {
+    # The model can fix these by saying it differently.
+    "meta_comment": "model",
+    "collective_subject": "model",
+    "collective_in_figure": "model",
+    "collective_in_entity": "model",
+    "duplicate_mention": "model",
+    "name_spelling": "model",
+    "negation_clause": "model",
+    "name_form": "model",
+    "same_person_listed_twice": "model",
+    "scene_dangling_name": "model",
+    "entity_named_not_painted": "model",
+    # A lookup the model skipped: the fix is reading the vault, which is a tool
+    # turn, so the correction pass carries this one (with the lookup nudge).
+    "figure_ungrounded": "model",
+    "identity_left_in_scene": "model",
+    "name_ambiguous": "model",
+    # The appearance ruling's ONE semantic cut: the vault disagrees with the look, so
+    # the clauses carrying that animal are cut before painting. The cut itself is the
+    # renderer's (it is a rule about the vault's data, not a composition choice), and
+    # the model is TOLD, because the only fix is opening the file and restating.
+    "look_contradicted": "model",
+    # A fact about the frame; the renderer's structure already did what it could.
+    "look_invented": "report",
+    "figure_thin_line": "report",
+    "scene_over_long": "renderer",
+}
+
+#: Back-compat name kept for callers that ask "can the model act on this?".
+FIXABLE_CODES = frozenset(code for code, owner in FINDING_POLICY.items()
+                          if owner == "model")
 
 
 @dataclass(frozen=True)
@@ -1261,8 +1299,13 @@ class Finding:
         return f"{self.code} [{self.subject}]: {self.detail}"
 
     @property
+    def owner(self) -> str:
+        """Who acts on this: "renderer", "model" or "report" (see FINDING_POLICY)."""
+        return FINDING_POLICY.get(self.code, "report")
+
+    @property
     def fixable(self) -> bool:
-        return self.code in FIXABLE_CODES
+        return self.owner == "model"
 
 
 def _meta_comments(text: str) -> list[str]:
@@ -1680,25 +1723,6 @@ def finding_feedback(findings: Sequence[Finding]) -> str:
             "OPENING a file you cited without opening.\n\n" + "\n".join(lines))
 
 
-def refinement_request(findings: Sequence["Finding"], prompt: str) -> str:
-    """The refinement turn when the correction paths are off (analysis §24–§25).
-
-    The correcting configuration sends the fixable findings; this one sends the assembled
-    PROMPT verbatim plus EVERYTHING that was noticed, fixable or not. No look was verified,
-    nothing was reordered, relabelled or scrubbed and no clause was re-allocated, so the model
-    is looking at what the renderer would have been given and is the only layer left that can
-    change it — the only cuts it will see already made are the ones a finding names.
-    """
-    lines = [f"- {f.as_line()}" for f in findings]
-    return ("Your plan was assembled into this prompt exactly as you wrote it — nothing was "
-            "verified, reordered, relabelled or scrubbed, and the only things missing are the "
-            "ones a finding below says were cut:\n\n```\n" + prompt + "\n```\n\n"
-            + (("What was noticed in it:\n" + "\n".join(lines) + "\n\n") if lines else "")
-            + "Answer with the WHOLE refined <image_plan> you would rather have painted "
-              "— same JSON shape, same rules. Do not describe the picture in prose and do "
-              "not explain your changes.")
-
-
 @dataclass
 class _FigureRender:
     name: str
@@ -1711,7 +1735,7 @@ class _FigureRender:
 @dataclass
 class _Render:
     """The parts of a render, so a budget trim REMOVES a part instead of
-    mutating a sentence — the old failure was the model improvising its own
+    mutating a sentence â€” the old failure was the model improvising its own
     cuts when it ran out of room."""
     scene_line: str
     entity_line: str
@@ -1738,38 +1762,28 @@ class Composed:
     # the prompt text.
     cast: list["Figure"] = field(default_factory=list)
     #: What the composer noticed and did NOT fix. `images.py` gives the fixable
-    #: ones back to the rewrite model once (analysis §17.3).
+    #: ones back to the rewrite model once (analysis Â§17.3).
     findings: list["Finding"] = field(default_factory=list)
-    # Names painted by name alone — no anchor, no verified appearance. The
+    # Names painted by name alone â€” no anchor, no verified appearance. The
     # caller (images.py) uses this to run one lookup pass instead of trusting a
     # rule the model may simply not have followed.
     ungrounded: list[str] = field(default_factory=list)
-    #: Names painted with a description the vault neither backs nor contradicts — the bot's
-    #: own guess, said out loud (§24's ruling). Kept apart from `ungrounded` (a figure with no
+    #: Names painted with a description the vault neither backs nor contradicts â€” the bot's
+    #: own guess, said out loud (Â§24's ruling). Kept apart from `ungrounded` (a figure with no
     #: appearance at all, which the caller chases with a lookup) because a guess is not a gap:
     #: it must not stall the card.
     invented: list[str] = field(default_factory=list)
-    #: Character count of each painted figure block, in prompt order — the number
-    #: §22.1 measures against absence, exposed so a caller can compare two candidate
+    #: Character count of each painted figure block, in prompt order â€” the number
+    #: Â§22.1 measures against absence, exposed so a caller can compare two candidate
     #: plans without re-parsing the prompt.
     block_chars: tuple[int, ...] = ()
-
-
-def thinnest_block(c: "Composed") -> int:
-    """The smallest figure block in a composed prompt (a huge number if none).
-
-    `images.py` compares two candidate plans with it: §22.1 measures the thin block as
-    the one the renderer leaves out, so a correction that does not reduce the finding
-    count must not be allowed to make a figure thinner than the plan it replaced.
-    """
-    return min(c.block_chars) if c.block_chars else 1 << 30
 
 
 def _protect_names(anchors: dict[str, Anchor], figures: list[Figure]) -> set[str]:
     """Tokens a clause must not be lowercased when it lands mid-sentence."""
     out: set[str] = set()
     for name in list(anchors) + [f.name for f in figures]:
-        for w in re.findall(r"[A-ZÄÖÜ][A-Za-zäöü]+", name):
+        for w in re.findall(r"[A-ZÃ„Ã–Ãœ][A-Za-zÃ¤Ã¶Ã¼]+", name):
             out.add(w.lower())
     return out
 
@@ -1779,7 +1793,7 @@ def _join(clauses: list[str], protect: set[str]) -> str:
     out: list[str] = []
     for i, c in enumerate(c for c in clauses if c):
         if i and c[0].isupper():
-            first = re.match(r"[A-ZÄÖÜ][A-Za-zäöü]*", c)
+            first = re.match(r"[A-ZÃ„Ã–Ãœ][A-Za-zÃ¤Ã¶Ã¼]*", c)
             if first and first.group(0).lower() not in protect:
                 c = c[0].lower() + c[1:]
         out.append(c)
@@ -1787,7 +1801,7 @@ def _join(clauses: list[str], protect: set[str]) -> str:
 
 
 def _scene_units(text: str) -> list[tuple[str, str]]:
-    """(clause, following separator) at TOP level — the separators kept.
+    """(clause, following separator) at TOP level â€” the separators kept.
 
     `_split` throws the punctuation away, which is fine for a Visual Anchor field
     and not fine here: a scene sentence is the model's own prose and a trim has to
@@ -1816,7 +1830,7 @@ def _scene_units(text: str) -> list[tuple[str, str]]:
 def _names_in(text: str, names: Iterable[str]) -> int:
     """How many cast names appear in this clause (word boundaries, any case)."""
     return sum(1 for n in names
-               if re.search(r"(?<![\wÄÖÜäöüß])" + re.escape(n) + r"(?![\wÄÖÜäöüß])",
+               if re.search(r"(?<![\wÃ„Ã–ÃœÃ¤Ã¶Ã¼ÃŸ])" + re.escape(n) + r"(?![\wÃ„Ã–ÃœÃ¤Ã¶Ã¼ÃŸ])",
                             text, re.I))
 
 
@@ -1830,18 +1844,18 @@ def _trim_scene(scene: str, names: Iterable[str], limit: int) -> tuple[str, list
     """Cut a too-long scene sentence at CLAUSE boundaries, never mid-clause.
 
     The old cut kept the first `limit` words, and that is how a live prompt on
-    2026-11-24 ended `"…while Trixy Smoldersome grips a gear, Marvin"`: the cut
+    2026-11-24 ended `"â€¦while Trixy Smoldersome grips a gear, Marvin"`: the cut
     landed inside a clause, the verb went and the NAME stayed. A cast name with no
-    action is the shape the renderer skips (§17/§18), so a budget trim must never
+    action is the shape the renderer skips (Â§17/Â§18), so a budget trim must never
     create one. Whole clauses go instead, from the tail inwards, and two kinds of
     clause are never taken:
 
-    - the OPENING clause, which is the setting — the figure lines repeat the cast,
+    - the OPENING clause, which is the setting â€” the figure lines repeat the cast,
       they never repeat where the shot is; measured live, the old cut deleted
       "stands at the far end of the old wooden bridge" and kept three figures'
       actions, which are already in their own lines;
-    - an APPOSITION hanging off a cast name — for a character with no Visual Anchor
-      that phrase is the only appearance the image has (§22: Boss Grey).
+    - an APPOSITION hanging off a cast name â€” for a character with no Visual Anchor
+      that phrase is the only appearance the image has (Â§22: Boss Grey).
 
     Cutting a figure's action out of the scene costs nothing it does not already
     say: every figure in the plan gets its own line, and the ceiling ladder's clean
@@ -1880,8 +1894,8 @@ def _trim_scene(scene: str, names: Iterable[str], limit: int) -> tuple[str, list
 def _dangling_tail_names(scene: str, names: Iterable[str]) -> list[str]:
     """Cast names in the scene sentence's FINAL clause and nowhere else in it.
 
-    The live 2026-11-24 prompt ended its scene sentence `"…while Trixy Smoldersome
-    grips a gear, Marvin."` — a name with no verb anywhere near it. §17 measured a
+    The live 2026-11-24 prompt ended its scene sentence `"â€¦while Trixy Smoldersome
+    grips a gear, Marvin."` â€” a name with no verb anywhere near it. Â§17 measured a
     dangling name as a strong predictor of a figure the renderer leaves out, and the
     ceiling ladder's clean runs had none. This is the model's own sentence, so it is
     REPORTED (the correction pass can rewrite it) and never rewritten here.
@@ -1904,7 +1918,7 @@ def _dangling_tail_names(scene: str, names: Iterable[str]) -> list[str]:
 
 
 # A Visual Anchor label the composer does not know is kept verbatim (a sheet edit in
-# Obsidian must never lose content) — EXCEPT the pipeline's own field names. A sheet
+# Obsidian must never lose content) â€” EXCEPT the pipeline's own field names. A sheet
 # that writes `> look: scarred snout` puts the word "look:" into an image prompt, and
 # a renderer paints words it is shown; `look` is also the name the plan JSON uses for
 # the same thing, so it is the label a vault author reaches for. The content stays;
@@ -1920,7 +1934,7 @@ def _strip_pipeline_label(clause: str, who: str, warnings: list[str]) -> str:
     if not m or _norm(m.group(1)) not in _PIPELINE_LABELS:
         return clause
     warnings.append(f"{who}: sheet field {m.group(1)!r} is the pipeline's own word, "
-                    f"not a description — its text is painted without the label")
+                    f"not a description â€” its text is painted without the label")
     return m.group(2).strip()
 
 
@@ -1928,18 +1942,20 @@ def _strip_pipeline_label(clause: str, who: str, warnings: list[str]) -> str:
 # median block in the SAME image, and only once there are enough figures for a
 # comparison to mean anything (two characters is not a crowd).
 #
-# Where the number comes from (analysis §22.1, painted batch of 2026-11-25): the figure
+# Where the number comes from (analysis Â§22.1, painted batch of 2026-11-25): the figure
 # the renderer left out was 43 tokens against a 99-token median and was the only such
 # figure in the batch, while a prompt of the same total length that had no thin block
-# lost nothing — prompt LENGTH is not the variable, and the clause cap that thins every
+# lost nothing â€” prompt LENGTH is not the variable, and the clause cap that thins every
 # block made a figure vanish.
 #
-# Reporting it is not a fix. Four further arms of that same prompt — a line enriched by
+# Reporting it is not a fix. Four further arms of that same prompt â€” a line enriched by
 # the correction turn, the block moved to the front row, the block moved to LEAD, and the
-# block rewritten with the identity opener every painted figure here carries — all still
+# block rewritten with the identity opener every painted figure here carries â€” all still
 # lost the character. What the batch did paint was an antagonist the vault describes as a
 # BODY, against one it describes only as clothing. This report names the figure at risk;
 # only the notes can save it.
+
+
 def _figure_text(fr: _FigureRender, protect: set[str]) -> str:
     """One figure's block: what it IS, then what it is DOING, then the rest.
 
@@ -2076,8 +2092,6 @@ def compose_prompt(
     retrieved: str = "",
     request_text: str = "",
     world_rule: str = "",
-
-    enforce: bool = True,
 ) -> Composed:
     """Assemble the final prompt from the plan + the vault anchors.
 
@@ -2088,13 +2102,14 @@ def compose_prompt(
     and a hard character budget trimmed in a declared order that reports every
     cut.
 
-    `enforce=False` (the shipped configuration since 2026-11-26, analysis §24–§25) turns
-    off every path in this function that CORRECTS the model's plan — the plan keeps its own
-    name spellings and its own figure order, sheet field labels and negations survive — while
-    keeping everything that is a SIZE limit (the budget ladder, the contract's scene word cap)
-    and keeping every `findings` report, so the rewrite model is the layer that fixes what it
-    wrote. The ONE cut that runs in both settings is `look_contradiction`: the appearance
-    ruling's data rule about what the notes say about a character, not a composition choice.
+    This function does NOT correct the model's plan (v2 step 8, analysis §24–§25): the plan
+    keeps its own name spellings and its own figure order, sheet field labels and negations
+    survive, and every `findings` report is addressed to the rewrite model, which is the only
+    layer that fixes what it wrote (`FINDING_POLICY` owns that split — there is no switch).
+    What this function still enforces is SIZE (the budget ladder and its per-figure floor, the
+    contract's scene word cap) plus the ONE semantic cut the appearance ruling owns:
+    `look_contradiction`, where the notes about a character describe an animal the look names
+    differently.
     """
     warnings: list[str] = []
     # What the composer notices about the plan. Reported, never edited: the model
@@ -2134,19 +2149,15 @@ def compose_prompt(
             warnings.append(f"{f.name}: pose is {len(f.pose.split())} words, over the "
                             f"contract's {_MAX_POSE_WORDS} — kept whole, because the "
                             "composer only spends a pose, it never rewrites one")
-        if len(f.look.split()) > _MAX_LOOK_WORDS:
-            warnings.append(f"{f.name}: look is {len(f.look.split())} words, over the "
-                            f"contract's {_MAX_LOOK_WORDS} — a look is not cut, so "
-                            "shorten it in the plan")
         ok, why, backed = verify_look(f, read_paths, snippet_paths, retrieved,
                                       request_text)
         clash, bad = look_contradiction(f, retrieved)
         if clash:
             # The ONLY appearance claim the composer still refuses: the one the notes
             # about THIS character contradict. Everything else about an NPC is the bot's
-            # own description and gets painted (§24's ruling). This cut is NOT switched off
-            # by `enforce` — it is the ruling's rule about the vault's data, and both arms
-            # of the correction switch paint a description the notes deny otherwise.
+            # own description and gets painted (§24's ruling). This cut is the ruling's
+            # rule about the vault's data, not a composition correction: it runs for every
+            # request, and a description the notes deny is painted in no configuration.
             left = [c for c in _clauses(f.look) if c not in bad]
             warnings.append(f"{f.name}: {clash} — {len(bad)} clause(s) cut "
                             f"({'; '.join(bad)}); the rest is painted "
@@ -2160,14 +2171,14 @@ def compose_prompt(
             ungrounded.append(f.name)
             keep.append((replace(f, look="; ".join(left)), None))
             continue
-        if not enforce:
-            # Corrections off: paint what the model wrote, report what backs it
-            # and what does not, and let the refinement turn decide (analysis §24).
-            if why:
-                warnings.append(f"{f.name}: {why} — painted as written "
-                                "(corrections off: nothing else is verified here)")
-                findings.append(Finding("look_invented", f.name, f"{why} — painted "
-                                "as written, and nothing you retrieved backs it"))
+        if why:
+            # Nothing else is verified here: paint what the model wrote and report
+            # whether anything backs it (analysis §24: a refused look does not remove
+            # the invention, it moves it into the renderer).
+            warnings.append(f"{f.name}: {why} — painted as the bot's own "
+                            "description, and said so in the log")
+            findings.append(Finding("look_invented", f.name, f"{why} — painted "
+                            "as written, and nothing you retrieved backs it"))
             if not ok:
                 invented.append(f.name)
             keep.append((f, a))
@@ -2184,7 +2195,7 @@ def compose_prompt(
         # remove the invention — it moved it into the renderer, which filled the gap from the
         # only word it had ("Boss Grey" name-only → a grey-furred wolf with a pistol), and the
         # cut is what made the figure thin enough for the renderer to skip.
-        detail = why
+        detail: str = why
         if backed:
             all_c = _clauses(f.look)
             rest = [c for c in all_c if c not in backed]
@@ -2207,32 +2218,24 @@ def compose_prompt(
     # Stachelpfote" while the same prompt's sentence said "Romi".)
     relabelled = {f.name: a.name for f, a in resolved
                   if a is not None and a.name != f.name}
-    if relabelled and not enforce:
-        warnings.append("plan wrote " + ", ".join(
-            f"{o!r} for {n!r}" for o, n in sorted(relabelled.items()))
-            + " — kept as written (enforce off: the sheet's spelling is not substituted)")
-        relabelled = {}
     if relabelled:
-        resolved = [(replace(f, name=a.name), a) if a is not None else (f, a)
-                    for f, a in resolved]
+        # Reported, not substituted (v2 step 8; the substitution was one of the
+        # `IMAGE_CODE_CORRECTIONS` paths). Two spellings of one name is a finding the
+        # model fixes by writing the campaign's form — it is the layer that read the
+        # request and the sheet, and a silently rewritten name is a name that does not
+        # appear in the log as the plan wrote it.
         warnings.append("plan wrote " + ", ".join(
             f"{o!r} for {n!r}" for o, n in sorted(relabelled.items()))
-            + " — the figure lines use the sheet's spelling")
+            + " — kept as written; the sheet spells it differently")
 
     # The foreground is for the characters the party actually plays. A plan that
     # listed bandits before the party (measured in the live dry run) would otherwise
     # paint the monsters large and the player characters "smaller and softer".
     anchored = [p for p in resolved if p[1] is not None]
     unanchored = [p for p in resolved if p[1] is None]
-    if not enforce:
-        if anchored and unanchored and resolved != anchored + unanchored:
-            warnings.append("plan listed " + ", ".join(f.name for f, _ in unanchored)
-                            + " ahead of the party — order kept as written (enforce off)")
-    elif anchored and unanchored and resolved != anchored + unanchored:
-        moved = [f.name for f, _ in unanchored]
-        resolved = anchored + unanchored
-        warnings.append(f"plan listed {', '.join(moved)} ahead of the party — "
-                        "reordered so the player characters hold the foreground")
+    if anchored and unanchored and resolved != anchored + unanchored:
+        warnings.append("plan listed " + ", ".join(f.name for f, _ in unanchored)
+                        + " ahead of the party — order kept as written")
 
     budget = max_chars if max_chars is not None else prompt_budget(
         len(resolved), **(budget_kwargs or {}))
@@ -2297,7 +2300,7 @@ def compose_prompt(
                 warnings.append(f"{f.name}: override names unknown field(s) "
                                 f"{', '.join(unknown)} — ignored (the fields are "
                                 f"{', '.join(ANCHOR_FIELDS)})")
-            raw_fields, dropped = a.clauses_for(f.modify, scrub=enforce)
+            raw_fields, dropped = a.clauses_for(f.modify, scrub=False)
             if f.modify and not a.typed:
                 warnings.append(f"{f.name}: legacy anchor has no fields to "
                                 "replace — the override filtered the clauses that "
@@ -2309,21 +2312,18 @@ def compose_prompt(
                                 "the prompt; a removal is painted by omission")
             for name, clauses in raw_fields.items():
                 fields[name] = _unique_first(clauses, shared)
-            extra = ([_strip_pipeline_label(x, f.name, warnings) for x in a.extra]
-                     if enforce else list(a.extra))
+            extra = list(a.extra)
         else:
             for negated in (c for c in _split(f.look) if has_negation(c)):
                 warnings.append(f"{f.name}: negation in its look ({negated!r}) — "
-                                + ("not written into the prompt" if enforce else
-                                   "kept as written (enforce off)"))
+                                "kept as written, and reported to the model")
             fields["look"] = _unique_first(
-                _clauses(f.look) if enforce else [p for p in _split(f.look) if p],
-                shared)
+                [p for p in _split(f.look) if p], shared)
         renders.append(_FigureRender(
             # The vault spelling of the name, when an anchor matched: it is the
             # name the sheet and every earlier image used, and a plan abbreviation
             # ("Seta") must not drift into a different character.
-            name=(a.name if (a is not None and enforce) else f.name),
+            name=f.name,
             prefix="Behind them, smaller and softer, " if i >= front_n else "",
             pose=pose, fields=fields, extra=extra))
 

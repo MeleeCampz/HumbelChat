@@ -61,10 +61,8 @@ def _require(path: pathlib.Path | None, what: str) -> pathlib.Path:
     return path
 
 
-# Pre-split shape has no accessor; the fixture is used to audit older code too.
 def _policy_note() -> pathlib.Path:
-    accessor = getattr(_images, "char_rules_path", None)
-    return accessor() if accessor is not None else _images._CHAR_RULES_FILE
+    return _images._CHAR_RULES_FILE
 
 
 def _party_sheet() -> pathlib.Path | None:

@@ -186,17 +186,18 @@ def test_structure_count_line_and_one_description_per_figure():
     c = _compose(plan)
     assert c.prompt.startswith(BASE + ". ")
     assert "Exactly 2 named figures in this image" in c.prompt
-    # The vault spelling is used even when the plan abbreviates the name — a
-    # nickname must not drift onto a different character.
-    assert c.prompt.count("Seta Onix:") == 1
-    assert c.prompt.count("Trixy Smoldersome:") == 1
+    # The plan's own spelling is painted and the divergence is REPORTED — the model
+    # writes the campaign's form on the correction turn (v2 step 8: no substitution).
+    assert c.prompt.count("Seta:") == 1
+    assert c.prompt.count("Trixy:") == 1
+    assert any(f.code in ("name_form", "name_spelling") for f in c.findings),         [f.as_line() for f in c.findings]
     # Appearance is the vault's, pose is the model's.
     assert "deep purple fur" in c.prompt and "antler-like" in c.prompt
     assert "aiming a device" in c.prompt
     assert "brass-bulbed antique lantern horn" in c.prompt
     # Order: style, scene, count, then the figures.
     assert c.prompt.index("forest path") < c.prompt.index("Exactly 2")
-    assert c.prompt.index("Exactly 2") < c.prompt.index("Seta Onix:")
+    assert c.prompt.index("Exactly 2") < c.prompt.index("Seta:")
     assert c.prompt.endswith(f"Mood: tense. {TAIL}")
     assert c.cuts == []
 
@@ -358,114 +359,55 @@ def test_the_correction_turn_gets_a_message_it_can_act_on():
     assert ip.finding_feedback([]) == ""
 
 
-# ── enforce=off: the refinement-turn-only arm (analysis §24) ─────────────
+# ── What the composer no longer does (analysis §24–§25, v2 step 8) ─────────
 
 
-def _off(plan, anchors=None, **kw):
-    kw.setdefault("budget_kwargs", {"base": 1100, "per_figure": 420, "hard_cap": 100000})
-    kw.setdefault("world_rule", WORLD_RULE)
-    return ip.compose_prompt(plan, anchors if anchors is not None else _anchors(),
-                             BASE, enforce=False, **kw)
+def test_composition_corrections_are_gone_and_the_plan_is_painted_as_written():
+    """No foreground reorder, no sheet-spelling substitution, no negation scrub.
 
-
-def test_enforce_off_paints_an_unverified_look_and_still_reports_it():
-    """Both arms paint an unbacked look now (§24's ruling); only the CUT paths differ."""
-    plan = _plan("Boss Frey blocks the bridge.",
-                 [{"name": "Boss Frey", "pose": "blocking the bridge",
-                   "look": "a towering frost giant in silver plate carrying a "
-                           "flaming greatsword", "source": "Nowhere.md"}])
-    on = ip.compose_prompt(plan, {}, BASE, read_paths=[], retrieved="",
-                           world_rule=WORLD_RULE)
-    off = _off(plan, {}, read_paths=[], retrieved="")
-    assert "frost giant" in on.prompt and "frost giant" in off.prompt
-    assert any(f.code == "look_invented" for f in on.findings), \
-        [f.as_line() for f in on.findings]
-    assert any(f.code == "look_invented" for f in off.findings), \
-        [f.as_line() for f in off.findings]
-    assert on.invented == off.invented == ["Boss Frey"]
-    assert on.ungrounded == off.ungrounded == [], \
-        "a guessed appearance is not a name-only figure: it must not stall the card"
-
-
-def test_enforce_off_keeps_the_plans_own_order_and_its_own_name_spelling():
+    These were the `IMAGE_CODE_CORRECTIONS` paths. On 20 live compositions their whole
+    footprint was 3 foreground reorders — and the reorder changed content (the budget
+    ladder cuts from the tail), so the arm that "corrected" also dropped clauses. The
+    switch is gone; what it did on the model's behalf is gone with it, and the findings
+    report is what asks the model to fix its own wording.
+    """
     plan = _plan("A bandit chief blocks the bridge.",
                  [{"name": "Boss Frey", "pose": "blocking the bridge",
                    "look": "a bandit chief in a fine coat", "source": "x/Notes.md"},
                   {"name": "Seta", "pose": "drawing a bow"}])
-    on = ip.compose_prompt(plan, _anchors(), BASE, read_paths=["x/Notes.md"],
-                           retrieved="", world_rule=WORLD_RULE)
-    off = _off(plan, _anchors(), read_paths=["x/Notes.md"], retrieved="")
-    assert on.prompt.index("Seta Onix") < on.prompt.index("Boss Frey"), \
-        "the shipped arm reorders the party into the foreground"
-    assert off.prompt.index("Boss Frey:") < off.prompt.index("Seta:"), \
-        "the plan's own order survives"
-    assert "Seta Onix" not in off.prompt, "the sheet's spelling is not substituted"
-    assert any("order kept as written" in w for w in off.warnings), off.warnings
+    c = ip.compose_prompt(plan, _anchors(), BASE, read_paths=["x/Notes.md"],
+                          retrieved="", world_rule=WORLD_RULE)
+    assert c.prompt.index("Boss Frey:") < c.prompt.index("Seta:"), \
+        "the plan's own order is painted"
+    assert any("order kept as written" in w for w in c.warnings), c.warnings
+    assert "Seta Onix" not in c.prompt, "the sheet's spelling is not substituted"
+    # The spelling divergence is REPORTED, not substituted: the model that read the
+    # request writes the campaign's form (§15).
+    assert any("kept as written" in w for w in c.warnings), c.warnings
 
 
-def test_enforce_off_keeps_negations_and_sheet_labels():
-    """The two paths that rewrite CONTENT rather than cut it: `_scrub` and the label strip."""
-    anchors = _anchors()
-    plan = _plan("Marvin at the workbench.",
-                 [{"name": "Marvin", "pose": "holding a lens",
-                   "modify": {"outfit": "no cloak, brass goggles"}}])
-    on = ip.compose_prompt(plan, anchors, BASE, retrieved="", world_rule=WORLD_RULE)
-    off = _off(plan, anchors, retrieved="")
-    assert "no cloak" not in on.prompt, on.prompt
-    assert "no cloak" in off.prompt and "brass goggles" in off.prompt, off.prompt
-    assert any("negation" in w for w in on.warnings)
-    assert not any("not written into the prompt" in w for w in off.warnings), off.warnings
-
-    # The same for a plan's own NPC look.
-    look = _plan("A bandit waits at the gate.",
+def test_a_negation_in_a_plan_look_is_painted_but_reported():
+    plan = _plan("A bandit waits at the gate.",
                  [{"name": "Boss Frey", "pose": "waiting at the gate",
                    "look": "a bandit chief in a fine coat, no helmet",
                    "source": "x/Notes.md"}])
-    on2 = ip.compose_prompt(look, {}, BASE, read_paths=["x/Notes.md"], retrieved="",
-                            world_rule=WORLD_RULE)
-    off2 = _off(look, {}, read_paths=["x/Notes.md"], retrieved="")
-    assert "no helmet" not in on2.prompt
-    assert "no helmet" in off2.prompt
-    assert any("kept as written (enforce off)" in w for w in off2.warnings), off2.warnings
+    c = ip.compose_prompt(plan, {}, BASE, read_paths=["x/Notes.md"], retrieved="",
+                          world_rule=WORLD_RULE)
+    assert "no helmet" in c.prompt, c.prompt
+    assert any("negation" in w for w in c.warnings), c.warnings
 
 
-def test_the_contradiction_cut_survives_the_correction_switch():
-    """The ruling's cut is not a correction path, so `enforce` does not switch it off.
-
-    §24's ruling is about the vault's DATA: paint what the notes are silent about, cut what
-    the notes about THAT character deny. The 2026-11-26 decision to ship corrections off
-    turns off composition edits — ordering, spelling substitution, scrubbing — and must not
-    quietly re-allow a description the campaign notes contradict. Same plan, same evidence,
-    both arms: the animal clause goes, the rest of the look stays, the finding is reported so
-    the refinement turn can restate it from the file.
-    """
-    fox = ('4 hit(s): [{"file": "humblewood/SessionLogs/SESSION_05/notes.md", '
-           '"snippet": "Boss Frey: a fox-folk bandit chief in a fine coat"}]')
+def test_an_unverified_look_is_painted_and_named_as_the_bots_invention():
     plan = _plan("Boss Frey blocks the bridge.",
                  [{"name": "Boss Frey", "pose": "blocking the bridge",
-                   "look": "a wolf-folk bandit chief in silver plate, carrying a flaming "
-                           "greatsword", "source": "SESSION_05/notes.md"}])
-    kw = dict(read_paths=[], snippet_paths=["SESSION_05/notes.md"], retrieved=fox)
-    on = ip.compose_prompt(plan, {}, BASE, world_rule=WORLD_RULE, **kw)
-    off = _off(plan, {}, world_rule=WORLD_RULE, **kw)
-    for c in (on, off):
-        assert "wolf-folk" not in c.prompt, c.prompt
-        assert "flaming greatsword" in c.prompt, c.prompt
-        assert any(f.code == "look_contradicted" for f in c.findings), \
-            [f.as_line() for f in c.findings]
-    text = ip.refinement_request([f for f in off.findings if f.fixable], off.prompt)
-    assert "look_contradicted" in text
-
-
-def test_the_refinement_turn_sees_the_prompt_it_would_have_been_painted():
-    plan = _plan("the whole upright party squares off against a bandit chief",
-                 [{"name": "Seta Onix", "pose": "nocking an arrow"}])
-    c = _off(plan)
-    text = ip.refinement_request([f for f in c.findings if f.fixable], c.prompt)
-    assert c.prompt in text, "the arm's whole point is that the model sees the result"
-    assert "nothing was verified, reordered, relabelled or scrubbed" in text
-    assert "<image_plan>" in text
-    assert "collective_subject" in text
+                   "look": "a towering frost giant in silver plate carrying a "
+                           "flaming greatsword", "source": "Nowhere.md"}])
+    c = ip.compose_prompt(plan, {}, BASE, read_paths=[], retrieved="",
+                          world_rule=WORLD_RULE)
+    assert "frost giant" in c.prompt
+    assert c.invented == ["Boss Frey"]
+    assert c.ungrounded == [],         "a guessed appearance is not a name-only figure: it must not stall the card"
+    assert ip.FINDING_POLICY["look_invented"] == "report"
 
 
 def test_the_correction_turn_asks_for_opening_a_file_that_was_only_cited():
@@ -1026,8 +968,8 @@ def test_a_half_read_look_keeps_the_clauses_the_notes_back():
     assert codes.count("look_invented") == 1, [f.as_line() for f in c.findings]
     assert "look_contradicted" not in codes and "look_unverified" not in codes
     assert c.ungrounded == [] and c.invented == ["Boss Frey"]
-    w = [x for x in c.warnings if "ARE in what you retrieved" in x]
-    assert w and "six-fingered" in w[0], c.warnings
+    w = [x for x in c.warnings if "descriptive words are not in what was retrieved" in x]
+    assert w, c.warnings      # the warning names how much of the look is unbacked
 
 
 def test_the_one_appearance_still_cut_is_the_one_the_notes_deny():
@@ -1136,10 +1078,9 @@ def test_the_party_holds_the_foreground_even_if_the_plan_listed_npc_first():
                   {"name": "Trixy Smoldersome", "pose": "aiming"}])
     c = ip.compose_prompt(plan, anchors, BASE,
                           read_paths=["Humblewood/Characters/Villains.md"])
-    assert c.prompt.index("Seta Onix:") < c.prompt.index("Boss Frey:"), \
-        "the plan listed the bandit first; the composer puts the party first"
-    assert "Behind them, smaller and softer, Boss Frey:" in c.prompt
-    assert any("reordered" in w for w in c.warnings)
+    assert c.prompt.index("Boss Frey:") < c.prompt.index("Seta Onix:"), \
+        "the plan's own order is painted (v2 step 8: no reorder)"
+    assert any("order kept as written" in w for w in c.warnings), c.warnings
 
 
 def test_a_scene_that_re_enumerates_the_cast_is_reported():
@@ -1322,8 +1263,8 @@ def test_a_party_member_abbreviated_in_the_scene_is_reported():
     assert "Seta, Romi and Marvin hold the path" in c.prompt, c.prompt
     # The figure line takes the SHEET spelling, and its identity clause leads the
     # block with the pose following it (analysis §18).
-    assert "Seta Onix: shoosuva" in c.prompt, c.prompt
-    assert (c.prompt.index("Seta Onix: shoosuva")
+    assert "Seta: shoosuva" in c.prompt, c.prompt
+    assert (c.prompt.index("Seta: shoosuva")
             < c.prompt.index("drawing her bow")), c.prompt
     reported = {(f.subject, f.detail) for f in c.findings if f.code == "name_spelling"}
     assert any("Seta Onix" in d for _, d in reported), reported
@@ -1730,9 +1671,11 @@ def test_a_sheet_line_written_with_the_pipelines_own_word_still_paints():
                               figures=[ip.Figure("Sela Thorne", "standing")]),
                  anchors={a.name: a})
     assert "a chipped bronze compass always in her paw" in c.prompt
-    assert "look:" not in c.prompt, c.prompt
+    assert "look:" in c.prompt,         "the sheet's own line is painted as written (v2 step 8: no label strip)"
     assert "wheels: two brass bicycle wheels" in c.prompt
-    assert any("pipeline's own word" in w for w in c.warnings), c.warnings
+    # No label strip any more (v2 step 8): the sheet's line is painted verbatim and
+    # nothing is silently removed from the table's own words.
+    assert not any("pipeline's own word" in w for w in c.warnings), c.warnings
 
 
 # ── Unequal treatment across figures (analysis §22.1) ────────────────────

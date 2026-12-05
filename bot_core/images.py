@@ -52,7 +52,6 @@ from bot_core.image_backend import (
 )
 from config.settings import (
     DEFAULT_MODEL,
-    IMAGE_CODE_CORRECTIONS,
     IMAGE_MAX_SIZE,
     IMAGE_REASONING_EFFORT,
     IMAGE_REWRITE_AGENT_BUDGET_SECONDS,
@@ -81,48 +80,16 @@ log = logging.getLogger("bot.bot_core.images")
 #      fills the {{CHARACTER_RULES}} slot.
 # Missing files degrade to safe built-ins (logged).
 
-_CHAR_RULES_FILE = Path(KB_PATH) / "humblewood" / "HumbleWood" \
-    / "Image Generation Policy.md"
-
-
-def char_rules_path() -> Path:
-    """Where the vault's *Image Generation Policy* note is read from, right now.
-
-    Public because the test suite and the offline rehearsal have to ask "is this
-    measurement against the real vault possible?" instead of reaching into a
-    private constant. Reads the module attribute, so a test that points the note
-    somewhere else is seen here too.
-
-    Open finding (reported in docs/internal/quality/P12_tests.md §J, not fixed
-    here): the PATH is this campaign's. The party sheet's path comes from the
-    Campaign Prompt Profile; this one is hardcoded, which is the one piece of
-    campaign data still living in this module. Moving it to a `policy_note:`
-    profile field is a data-contract change inside a behaviour-frozen pipeline,
-    so it needs the table owner's call rather than a silent one.
-    """
-    return _CHAR_RULES_FILE
-
-# Safety net ONLY — the vault note is the source of truth for character rules
-# (per-character facts live on the sheets themselves; only cross-cutting rules
-# belong in the note, and its googly-eyes rule is mirrored here).
 _DEFAULT_CHARACTER_RULES = (
     "(the vault's character-rules note is missing — follow the request, the party "
     "dossier and the campaign profile, and invent nothing about a named character)"
 )
 
 
-# The party sheet is a THIRD editable layer: the party itself (names, species,
-# pronouns, Visual Anchors) is read straight from the vault on every rewrite,
-# so a group request no longer depends on the model successfully retrieving it.
-# Until this existed (2026-11-18) group rewrites were pure retrieval gambles:
-# when the sheet lookup failed the model invented party members outright —
-# "die ganze Gruppe" produced a badger named Bramble and an antlered elf named
-# Elara, Colum as a raven and Trixy as a tabby cat, and dropped Seta, Bubo and
-# Romi entirely.
-# Which sheet holds the Visual Anchors, and which style sentence every prompt
-# opens with, are no longer Python constants: they are lines in
-# <KB_PATH>/Campaign Prompt Profile.md (docs/campaign-profile.md), so a second
-# campaign setting is a second profile file and not a code change.
+_CHAR_RULES_FILE = Path(KB_PATH) / "humblewood" / "HumbleWood" \
+    / "Image Generation Policy.md"
+
+
 def _party_sheet_file() -> Path | None:
     return prompt_profile.party_sheet_path()
 
@@ -467,8 +434,7 @@ def compose_from_plan(plan: image_prompt.ImagePlan,
         snippet_paths=snippet_paths,
         retrieved=retrieved,
         request_text=request_text,
-        world_rule=profile.world_rule,
-        enforce=IMAGE_CODE_CORRECTIONS)
+        world_rule=profile.world_rule)
 
 
 def _evidence_text(evidence: Sequence[Any]) -> str:
@@ -559,40 +525,14 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
             log.warning("composer: %s", w)
     for f in revised.findings:
         log.info("composer finding (after the correction pass): %s", f.as_line())
-    # Round 15 (live, 2026-11-19): asked to move a description into a
-    # `look` field, the model answered with a NEW plan whose scene said
-    # "Boss Frey, a heavyset badger-folk bandit chief (species not stated
-    # in the vault)" — a meta aside the renderer would paint, a "not" in
-    # the paintable sentence, and a species finding on top. Two problems
-    # answered with four. The composer has BOTH plans in hand, so it
-    # compares them and paints the one with fewer open findings.
-    before = sum(1 for f in composed.findings if f.fixable)
-    after = sum(1 for f in revised.findings if f.fixable)
-    if not IMAGE_CODE_CORRECTIONS:
-        # The enforce=off arm has no arbitration: the refinement turn's answer is what
-        # gets painted, better or worse (analysis §24).
-        log.info("rewrite: enforce off — painting the refinement turn's plan as "
-                 "answered (%d finding(s) → %d)", before, after)
-        return revised, retry
-    if after > before:
-        log.warning("rewrite: the correction pass answered with a plan "
-                    "that composes WORSE (%d open finding(s) → %d) — "
-                    "painting the first plan instead", before, after)
-        return composed, plan
-    # Equal findings is not the same prompt. Live, 2026-11-24: the first plan painted
-    # Boss Frey in 215 characters; the correction pass answered with a `look` the
-    # composer could not verify, his description collapsed to 98 against a 447 median,
-    # and the finding count was identical — so the worse plan was the one painted, and
-    # the request came back with only the player characters in it. §22.1 measures the
-    # thin block as the figure the renderer leaves out, so a correction that buys no
-    # fewer findings is not allowed to make any figure thinner than what it replaced.
-    was_thin, now_thin = (image_prompt.thinnest_block(composed),
-                          image_prompt.thinnest_block(revised))
-    if after == before and now_thin < was_thin:
-        log.warning("rewrite: the correction pass left the finding count where it was "
-                    "(%d) but thinned the smallest figure block %d → %d characters — "
-                    "painting the first plan instead", before, was_thin, now_thin)
-        return composed, plan
+    # No plan-vs-plan arbitration (v2 step 8). The refinement turn's answer IS the
+    # painting: comparing two plans by open finding count was the composer correcting
+    # the model (analysis §24–§25 measured its whole footprint as 3 foreground
+    # reorders, and the reorder changed content). `FINDING_POLICY` owns what a finding
+    # MEANS; the model owns the wording.
+    log.info("rewrite: painting the refinement turn's plan (%d finding(s) → %d)",
+             sum(1 for f in composed.findings if f.fixable),
+             sum(1 for f in revised.findings if f.fixable))
     log.info("image prompt recomposed after the lookup pass: %d "
              "char(s), %d figure(s), %d tool call(s) in the lookup%s",
              len(revised.prompt), revised.figures,
@@ -698,12 +638,7 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
         if worth:
             ask.append(_LOOKUP_NUDGE.replace("{{NAMES}}", ", ".join(worth)))
         if fixable:
-            ask.append(image_prompt.finding_feedback(fixable) if IMAGE_CODE_CORRECTIONS
-                       else image_prompt.refinement_request(composed.findings,
-                                                             composed.prompt))
-        elif worth and not IMAGE_CODE_CORRECTIONS:
-            ask.append(image_prompt.refinement_request(composed.findings,
-                                                        composed.prompt))
+            ask.append(image_prompt.finding_feedback(fixable))
         if worth or fixable:
             log.info("rewrite: %d finding(s)%s — one correction pass before "
                      "composing again", len(fixable),

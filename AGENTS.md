@@ -235,19 +235,21 @@ cast the plan paints.
 **The pipeline is UNFROZEN as of 2026-12-05** by the table owner, after the architecture
 review in `docs/internal/IMAGE_PIPELINE_ARCHITECTURE_REVIEW_2026-12.md`. Nothing below stops
 being true — it is *why* the code looks the way it does and what a rewrite must not forget —
-but the pipeline may now be restructured, and `IMAGE_CODE_CORRECTIONS`' fate is part of that
-work rather than a standing decision. Any change still gets a painted batch behind it before
+and the rewrite is under way (`docs/internal/IMAGE_PIPELINE_ARCHITECTURE_REVIEW_2026-12.md`,
+backlog #108). Any change still gets a painted batch behind it before
 it is called better: the renderer is stochastic (AGENTS "single renders decide nothing").
 
-`IMAGE_CODE_CORRECTIONS` (analysis §24–§25) is **off in production since 2026-11-26**, by
-the table owner's decision after 10 requests were painted both arms: `off` disables every
-composer path that CORRECTS a plan (the foreground reorder, the sheet-spelling
-substitution, negation scrubbing, the label strip) and the plan-vs-plan arbitration in
-`_correction_pass`. What stays on in both settings: the SIZE limits (budget ladder, scene
-word cap), the findings report — which is the only corrector left, so the refinement turn
-must stay — and `look_contradiction`, because that cut is the appearance ruling's rule
-about the vault's data, not a composition choice. `1` restores the correcting composer;
-do not describe it as a feature either way.
+`IMAGE_CODE_CORRECTIONS` and its 18 `enforce` branch sites are **deleted** (v2 step 8).
+It was off in production since 2026-11-26, by the table owner's decision after 10 requests
+were painted both arms, and the shipped behaviour is now the only behaviour: the composer
+does NOT correct a plan — no foreground reorder, no sheet-spelling substitution, no negation
+scrub, no label strip, no plan-vs-plan arbitration. What it still enforces is SIZE (the
+budget ladder with its per-figure floor, the scene word cap) and the appearance ruling's
+`look_contradiction` cut. `image_prompt.FINDING_POLICY` owns what a finding MEANS
+(`renderer` = the cut is structural and recorded; `model` = the correction turn is shown it;
+`report` = a fact about the frame, logged for the next measurement) — there is no switch to
+flip and no second dialect to keep in sync. The refinement turn stays: it is the only
+corrector left.
 What §24–§25 measured and what must be remembered when touching this code: on 20 live
 compositions the correcting configuration's entire footprint was **3 foreground reorders**
 — no refusal, no substitution, no label strip, no negation scrub had anything to do — and

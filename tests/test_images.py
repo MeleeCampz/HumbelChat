@@ -24,9 +24,8 @@ import pytest
 
 import bot_core.image_backend as backend
 import bot_core.images as images
-from bot_core import prompt_profile
 from commands.generate_image_command import handle_generate_image_command
-from kb.tools import Evidence, ToolResult
+from kb.tools import ToolResult
 
 
 _PNG = b"\x89PNG\r\n\x1a\nfake-png-bytes"
@@ -348,42 +347,6 @@ class TestRewritePrompt:
         assert "Seta Onix and Marvin stand against Boss Frey" in out, out
         assert "Exactly 3 named figures" in out, out
 
-    async def test_a_correction_that_makes_the_plan_worse_is_not_painted(self,
-                                                                         monkeypatch):
-        """Live 2026-11-19, round 15: the first plan said "Boss Frey, a bandit chief,
-        stands alone in a moonlit clearing" — one open finding, the description sitting
-        in the scene instead of in the figure's `look`. It was asked to move it.
-
-        The plan that came back fixed that and said, in the sentence the renderer
-        paints: "Boss Frey stands alone in a moonlit clearing (species unknown to the
-        vault) holding no weapon" — a meta aside the model would paint as text, a
-        negation (which paints the thing it names), and a figure with no description
-        left at all. Two problems answered with three.
-
-        The composer has both plans composed. It paints the one with fewer open
-        findings, and says so in the log. (That comparison belongs to the CORRECTING
-        configuration — `IMAGE_CODE_CORRECTIONS` on — so this test turns it on; the
-        shipped default is off, analysis §25.)
-        """
-        client = MagicMock()
-        monkeypatch.setattr(images, "IMAGE_CODE_CORRECTIONS", True)
-        client.chat.completions.create = AsyncMock(side_effect=[
-            self._resp('<image_plan>\n{"scene": "Boss Frey, a bandit chief, stands '
-                       'alone in a moonlit clearing", "figures": [{"name": "Boss Frey", '
-                       '"pose": "gripping a heavy axe"}], "lighting": "cold moonlight"}'
-                       '\n</image_plan>'),
-            self._resp('<image_plan>\n{"scene": "Boss Frey stands alone in a moonlit '
-                       'clearing (species unknown to the vault) holding no weapon", '
-                       '"figures": [{"name": "Boss Frey", "pose": "standing"}], '
-                       '"lighting": "cold moonlight"}\n</image_plan>'),
-        ])
-        monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await _one("Boss Frey allein im Mondlicht")
-        assert client.chat.completions.create.call_count == 2
-        assert "a bandit chief" in out, out          # the FIRST plan is what got painted
-        assert "unknown to the vault" not in out, out
-        assert "no weapon" not in out, out
-        assert "Exactly 1 named figure" in out, out
 
     async def test_a_lookup_that_finds_nothing_still_paints_the_name(self, monkeypatch):
         """One corrective pass, then the policy's fallback: name + pose."""
@@ -1831,140 +1794,6 @@ class TestRewriteLoopCaps:
 
 
 
-class TestCorrectionKeepsTheFatterPlan:
-    """A correction that fixes nothing may not make a figure thinner (§22.1).
-
-    Live 2026-11-24, "Die Gruppe wird von Banditen überfallen, die die Old Bridge
-    kontrollieren": the first composition painted Boss Frey in 215 characters; the
-    correction pass answered with a plan whose description of him the composer could
-    not verify, his block collapsed to 98 characters against a 447-character median,
-    and the FIXABLE FINDING COUNT WAS IDENTICAL (2 → 2) — so the comparison that
-    existed called the two plans equal and painted the worse one. The image came back
-    with only the player characters in it, which is the thin-block shape §22.1 measures
-    as the figure the renderer leaves out.
-    """
-
-    _SHEET = """# Colum Bidae
-Birdfolk (blue tit), Warlock.
-
-## Visual Anchor (group images — reuse VERBATIM for named appearances)
-
-> species: Birdfolk (blue tit)
-> body: small and plump, short clipped tail
-> outfit: moss-green cloak, small round spectacles
-> signature: golden rose carried in both claws
-
-# Romi Stachelpfote
-Hedge (hedgehog), Monk.
-
-## Visual Anchor (group images — reuse VERBATIM for named appearances)
-
-> species: Hedge (hedgehog)
-> body: taupe quills, low wide stance
-> outfit: ochre monk's robe
-> quirks: thick padded fists held ready
-"""
-
-    _OPENED = "humblewood/SessionLogs/SESSION_05/notes.md"
-
-    def _anchors(self, monkeypatch, tmp_path):
-        sheet = tmp_path / "Player Characters.md"
-        sheet.write_text(self._SHEET, encoding="utf-8")
-        monkeypatch.setattr(images, "_party_sheet_file", lambda: sheet)
-        return images._load_anchors()
-
-    def _meta(self):
-        from types import SimpleNamespace
-        return SimpleNamespace(
-            tool_calls=[{"tool": "kb_read_section"}], iterations=1,
-            answer_truncated=False, degraded=False,
-            tool_calls_detail=[{"tool": "kb_read_section",
-                                "args": {"path": self._OPENED}}],
-            # v2 step 5: provenance comes from the tool's Evidence, not from a
-            # transcript line the composer re-parses.
-            evidence=[Evidence(file=self._OPENED, kind="read",
-                               text="Boss Frey: a bandit chief of the Old Bridge toll crew.")],
-            gathered_context="Boss Frey: a bandit chief of the Old Bridge toll crew.")
-
-    def _compose(self, anchors, look):
-        from bot_core import image_prompt
-        plan = image_prompt.extract_plan("<image_plan>\n" + json.dumps({
-            "scene": "Boss Frey blocks the torch-lit Old Bridge opposite Colum "
-                     "Bidae and Romi Stachelpfote",
-            "figures": [
-                {"name": "Boss Frey", "pose": "blocking the bridge with an axe",
-                 "look": look, "source": "SESSION_05/notes.md"},
-                {"name": "Colum Bidae", "pose": "perched on the railing"},
-                {"name": "Romi Stachelpfote", "pose": "crouched in front"},
-            ],
-            "lighting": "torch light", "palette": "amber", "mood": "tense"})
-            + "\n</image_plan>")
-        profile = prompt_profile.load()
-        composed = image_prompt.compose_prompt(
-            plan, anchors, "cinematic fantasy illustration",
-            foreground=profile.foreground_figures,
-            budget_kwargs=images._budget_kwargs(profile),
-            world_rule=profile.world_rule, read_paths=[self._OPENED],
-            retrieved="", request_text="boss frey blocks the old bridge")
-        return plan, composed
-
-    def _answer(self, look):
-        data = {
-            "scene": "Boss Frey blocks the torch-lit Old Bridge opposite Colum "
-                     "Bidae and Romi Stachelpfote",
-            "figures": [
-                {"name": "Boss Frey", "pose": "blocking the bridge with an axe",
-                 "look": look, "source": "SESSION_05/notes.md"},
-                {"name": "Colum Bidae", "pose": "perched on the railing"},
-                {"name": "Romi Stachelpfote", "pose": "crouched in front"}]}
-        return "<image_plan>\n" + json.dumps(data) + "\n</image_plan>"
-
-    async def _correct(self, monkeypatch, tmp_path, composed, plan, revised_text):
-        async def fake_loop(**kw):
-            return revised_text, self._meta()
-        monkeypatch.setattr(images, "run_agent_loop", fake_loop)
-        return await images._correction_pass(
-            complete=AsyncMock(), system="sys", msg="user",
-            out="<image_plan>original</image_plan>", ask=[], worth=[],
-            meta=self._meta(), composed=composed, plan=plan,
-            anchors=self._anchors(monkeypatch, tmp_path),
-            profile=prompt_profile.load(), text="boss frey blocks the bridge")
-
-
-    async def test_a_correction_that_actually_thickens_the_thin_figure_wins(
-            self, monkeypatch, tmp_path):
-        monkeypatch.setattr(images, "IMAGE_CODE_CORRECTIONS", True)   # the arbitration
-        anchors = self._anchors(monkeypatch, tmp_path)
-        plan, composed = self._compose(anchors, "a bandit chief in a coat")
-        out, _ = await self._correct(
-            monkeypatch, tmp_path, composed, plan,
-            self._answer("a heavy-set bandit chief in a patched coat with an iron "
-                         "hook hand, a battered buckler and a crooked silver crown"))
-        assert "crooked silver crown" in out.prompt
-
-    async def test_enforce_off_paints_the_refinement_answer_with_no_arbitration(
-            self, monkeypatch, tmp_path, caplog):
-        """With the corrections off there is no plan-vs-plan comparison (analysis §24–§25).
-
-        Same setup as the tie test above: the refinement answer says LESS about the thin
-        figure. In the correcting configuration the first plan wins; with the corrections off
-        — the shipped configuration since 2026-11-26 — the answer is painted exactly as
-        answered, which is what the switch exists to be able to measure.
-        """
-        anchors = self._anchors(monkeypatch, tmp_path)
-        plan, composed = self._compose(anchors, "a bandit chief in a coat")
-        monkeypatch.setattr(images, "IMAGE_CODE_CORRECTIONS", False)
-        caplog.set_level(logging.INFO)
-        out, _ = await self._correct(monkeypatch, tmp_path, composed, plan,
-                                     self._answer("a bandit"))
-        assert "bandit chief in a coat" not in out.prompt
-        assert any("off — painting the refinement turn's plan" in m
-                   for m in caplog.messages), caplog.messages
-
-    def test_the_enforce_switch_defaults_to_the_shipped_behaviour(self):
-        from config.settings import IMAGE_CODE_CORRECTIONS
-        assert IMAGE_CODE_CORRECTIONS is False, \
-            "corrections off is the shipped configuration after the 20-image A/B (§25)"
 
 
 

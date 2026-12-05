@@ -77,9 +77,11 @@ class TestAmbiguousNameIsReported:
         plan = ip.ImagePlan(scene="a clerk counts coins",
                             figures=[ip.Figure(name="Diamond", pose="counting coins")])
         got = _compose(plan, TWO_COLUMS)
-        assert [f.name for f in got.cast] == ["Colum Diamond"]
+        # The composer resolves the anchor for the APPEARANCE (a unique prefix is
+        # enough) while the figure line keeps the plan's own spelling (v2 step 8).
+        assert [f.name for f in got.cast] == ["Diamond"]
         assert not [f for f in got.findings if f.code == "name_ambiguous"]
-        assert "a silver hand-mirror" in got.prompt
+        assert "a silver hand-mirror" in got.prompt, got.prompt
 
     def test_an_unanchored_name_with_no_look_is_still_reported(self):
         plan = ip.ImagePlan(scene="a stranger waits",
