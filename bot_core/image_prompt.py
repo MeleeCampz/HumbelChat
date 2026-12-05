@@ -2238,7 +2238,8 @@ def _setting_for_prompt(plan: ImagePlan,
             dropped)
 
 
-def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]]:
+def _scene_for_prompt(plan: ImagePlan, names: list[str],
+                      scene_words: int | None = None) -> tuple[str, list[str]]:
     """The scene sentence plus the cuts it needed, as `cuts` entries.
 
     Typed plans cut from the TAIL OF THE BEAT LIST — a whole beat, never a clause,
@@ -2260,6 +2261,8 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
     if plan.setting.typed() or plan.beats:
         limit = _MAX_SCENE_WORDS + _SCENE_WORDS_PER_EXTRA_FIGURE * max(
             0, len(plan.figures) - 3)
+    if scene_words is not None:
+        limit = max(1, scene_words)
     # PROPS ARE NOT COUNTED against the scene cap (v2 E, measured 2026-12-05 twice):
     # the cap protects the renderer from long prose, and a prop is a short concrete
     # noun ("a toppled bollard"). Counting them made a six-figure town-square scene
@@ -2328,6 +2331,8 @@ def compose_prompt(
     retrieved: str = "",
     request_text: str = "",
     world_rule: str = "",
+    order: str = "style-first",       # measurement hook (see scene_line below)
+    scene_words: int | None = None,   # measurement hook: override the typed scene cap
 ) -> Composed:
     """Assemble the final prompt from the plan + the vault anchors.
 
@@ -2504,7 +2509,8 @@ def compose_prompt(
     prop_cuts = [f"scene: dropped the prop {p!r} — a figure in this frame already "
                  f"carries it, and a repeated prop paints a second copy"
                  for p in dropped_props]
-    scene, scene_cuts = _scene_for_prompt(plan, [f.name for f, _ in resolved])
+    scene, scene_cuts = _scene_for_prompt(
+        plan, [f.name for f, _ in resolved], scene_words)
     for scene_cut in scene_cuts + prop_cuts:
         warnings.append(scene_cut.split(": ", 1)[-1])
     # A LEGACY scene sentence is the model's sentence: everything the composer
@@ -2529,8 +2535,15 @@ def compose_prompt(
     # code is the same either way (retired species logic, analysis §20).
     if world_rule:
         style = f"{style}. {world_rule.rstrip('. ')}"
-    scene_line = (f"{style}. {scene}. {count_line}." if scene
-                  else f"{style}. {count_line}.")
+    # ORDER hook for the Qwen-Image guide question ("describe the main subject first,
+    # then style"): `order="scene-first"` puts the scene sentence in front and the style
+    # + world rule behind it. The live path uses "style-first" (the default) until a
+    # seeded A/B says otherwise — the guide is advice, the batch is evidence.
+    if order == "scene-first" and scene:
+        scene_line = f"{scene}. {style}. {count_line}."
+    else:
+        scene_line = (f"{style}. {scene}. {count_line}." if scene
+                      else f"{style}. {count_line}.")
 
     entity_line = ""
     entity_entries: list[str] = []
@@ -2604,21 +2617,16 @@ def compose_prompt(
             fr.fields.pop("quirks", None)
             fr.extra = []
         cut(f"budget {budget}: quirks and extra-label clauses dropped")
+    # An ENTITY is never dropped by the budget (v2 E, measured 2026-12-05): "die ganze
+    # Gruppe kämpft gegen ein Rudel Wölfe" composed a snow scene with six party members
+    # and NO WOLVES, because the entity line was the first thing the ladder removed —
+    # `_named_in_request` compares the plan's English entry with a German request and
+    # finds no shared word. The antagonist of the frame is not decoration, and a prompt
+    # that names it can be a little longer: `Composed.crowded` already reports a frame
+    # that no longer fits, so the cut says WHY it did not happen instead of deleting him.
     if len(prompt) > budget and r.entity_line:
-        # "Paint Boss Frey und seinen Banditen" and the budget deletes the bandits:
-        # the user's own crowd is the least cuttable thing in the image. Entries
-        # that share a content word with the request survive; the rest go first.
-        keep_ents = [e for e in entity_entries if _named_in_request(e, request_text)]
-        dropped = [e for e in entity_entries if e not in keep_ents]
-        if keep_ents:
-            r.entity_line = f"Also in the scene: {', '.join(keep_ents)}."
-            cut(f"budget {budget}: entity line trimmed to what the request named "
-                f"({', '.join(dropped)}) — the user's own crowd is not what the "
-                "budget cuts")
-        else:
-            r.entity_line = ""
-            cut(f"budget {budget}: entity line dropped — a creature the scene "
-                "names belongs in the scene sentence")
+        cut(f"budget {budget}: the entity line is kept ({len(entity_entries)} "
+            "entr(ies)) — the creature the frame is about is not what the budget cuts")
 
     # Clause-by-clause compression: the LEAST distinctive clause of the whole
     # image goes first, one at a time. Distinctiveness = colours this figure

@@ -629,7 +629,7 @@ class TestTheSingleImageIsTheBatchOfOne:
     rest. The single path is now the batch of one, and these pin what that must not change."""
 
     async def test_the_single_path_still_raises_instead_of_returning_a_list(self, monkeypatch):
-        async def boom(prompts, size=None, on_phase=None, records=None):
+        async def boom(prompts, size=None, on_phase=None, records=None, seeds=None):
             return [B.ImageGenError("the switch refused") for _ in prompts]
         monkeypatch.setattr(B, "generate_images", boom)
         with pytest.raises(B.ImageGenError, match="the switch refused"):
@@ -640,7 +640,7 @@ class TestTheSingleImageIsTheBatchOfOne:
         pixel size; a batch name ("painting 1/1") would silently lose that line."""
         seen: list[str] = []
 
-        async def fake(prompts, size=None, on_phase=None, records=None):
+        async def fake(prompts, size=None, on_phase=None, records=None, seeds=None):
             await B.emit_phase(on_phase, "painting 1/1")
             await B.emit_phase(on_phase, "loading")
             return [_PNG]
@@ -656,7 +656,7 @@ class TestTheSingleImageIsTheBatchOfOne:
     async def test_the_batch_phase_names_reach_the_caller_unchanged(self, monkeypatch):
         seen: list[str] = []
 
-        async def fake(prompts, size=None, on_phase=None, records=None):
+        async def fake(prompts, size=None, on_phase=None, records=None, seeds=None):
             await B.emit_phase(on_phase, "painting 2/3")
             return [_PNG for _ in prompts]
 

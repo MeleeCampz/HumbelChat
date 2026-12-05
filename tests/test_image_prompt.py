@@ -1373,9 +1373,12 @@ def test_the_budget_never_cuts_a_crowd_the_request_itself_named():
                           budget_kwargs={"base": 300, "per_figure": 120,
                                          "hard_cap": 1000},
                           request_text="Boss Frey und seinen Banditen")
-    assert "bandit" in c.prompt, c.prompt
-    assert "mossy old bridge" not in c.prompt, c.prompt
-    assert any("trimmed to what the request named" in w for w in c.warnings), c.warnings
+    # An entity is never cut by the budget at all (v2 E, measured: a German request for
+    # wolves composed a wolf-less scene because the English entry shared no word with it).
+    # The frame keeps BOTH — an antagonist is not decoration — and says it kept them.
+    assert "two rat-folk bandits with crude axes" in c.prompt, c.prompt
+    assert "mossy old bridge" in c.prompt, c.prompt
+    assert any("the entity line is kept" in w for w in c.warnings), c.warnings
 
 
 def test_a_pose_carrying_a_collective_object_is_reported():

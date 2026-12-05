@@ -492,7 +492,8 @@ def _image_client() -> AsyncOpenAI:
 # ── Generation (the image-mode window) ─────────────────────────────────────────
 _gen_lock = asyncio.Lock()  # one generation at a time (mode switches +
                           # diffusion jobs are card-global state)
-async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
+async def _generate_one(client: AsyncOpenAI, prompt: str, side: int,
+                        seed: int | None = None) -> bytes:
     """One ``images.generate`` call with one retry on transient 5xx.
 
     Observed live: Studio 'Image generation failed' (HTTP 500) mid-run,
@@ -506,6 +507,17 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
     if IMAGE_NEGATIVE_PROMPT:
         log.debug("image negative prompt: %s", IMAGE_NEGATIVE_PROMPT)
     log.info("generating image (%dx%d): %s", side, side, prompt[:80])
+    # Studio's own generation record for this stack (2026-12-05, read back from
+    # /api/inference/images/gallery): steps 8, guidance 1.0, negative_prompt None —
+    # i.e. the Turbo checkpoint samples at exactly CFG 1.0, where a negative prompt is
+    # IGNORED by the model. That is why the composer is positive-only by design; the
+    # env var is still forwarded for a future non-Turbo checkpoint, and `extra_body`
+    # carries `seed` because this SDK version has no native kwarg for either.
+    extra: dict[str, Any] = {}
+    if IMAGE_NEGATIVE_PROMPT:
+        extra["negative_prompt"] = IMAGE_NEGATIVE_PROMPT
+    if seed is not None:
+        extra["seed"] = int(seed)
     t0 = time.monotonic()
     for gen_attempt in (1, 2):
         try:
@@ -516,12 +528,7 @@ async def _generate_one(client: AsyncOpenAI, prompt: str, side: int) -> bytes:
                     n=1,
                     size=f"{side}x{side}",  # SDK maps this to width/height
                     response_format="b64_json",
-                    # Studio's /v1 spec accepts negative_prompt; this
-                    # openai SDK version has no native kwarg for it →
-                    # extra_body passthrough.
-                    extra_body={"negative_prompt": IMAGE_NEGATIVE_PROMPT}
-                    if IMAGE_NEGATIVE_PROMPT
-                    else None,
+                    extra_body=extra or None,
                 ),
                 timeout=IMAGE_GEN_TIMEOUT_S,
             )
@@ -712,6 +719,7 @@ async def generate_image(
     size: int | None = None,
     on_phase: Callable[[str], Any] | None = None,
     record: image_records.ImageRecord | None = None,
+    seed: int | None = None,
 ) -> bytes:
     """Generate one image and return PNG bytes.
 
@@ -733,7 +741,8 @@ async def generate_image(
     results = await generate_images(
         [prompt], size=size,
         on_phase=None if on_phase is None else _single_phase_callback(on_phase),
-        records=[record] if record is not None else None)
+        records=[record] if record is not None else None,
+        seeds=[seed])
     only = results[0] if results else None
     if isinstance(only, Exception):
         raise only                       # the caller's contract: fail loudly, not with a list
@@ -755,6 +764,7 @@ async def generate_images(
     size: int | None = None,
     on_phase: Callable[[str], Any] | None = None,
     records: list["image_records.ImageRecord | None"] | None = None,
+    seeds: list[int | None] | None = None,
 ) -> list[bytes | Exception]:
     """Batch variant of :func:`generate_image` (#69): paint every prompt in
     ONE image-mode window — switch + load once, paint all while the image
@@ -772,12 +782,23 @@ async def generate_images(
     the batch and every image that did paint is still delivered.
 
     An EMPTY batch is a true no-op — no mode switch is paid for nothing.
+
+    ``seeds`` (optional, one per prompt) pins the sampler. On this checkpoint
+    (8 steps, CFG 1.0) the seed is the ONLY variable left inside the renderer, so a
+    seeded pair of arms differs only by what the PROMPT says — which is what makes a
+    prompt-shape comparison a measurement instead of a coin toss. The seed used is
+    written onto each request's record (`paint.seed`).
     """
     side = size or IMAGE_DEFAULT_SIZE
     total = len(prompts)
     results: list[bytes | Exception] = []
     if not prompts:
         return results
+
+    def _seed_for(index: int) -> int | None:
+        if not seeds or index >= len(seeds):
+            return None
+        return seeds[index]
 
     def _paint_record(index: int, *, seconds: float, png: bytes | None = None,
                       error: BaseException | None = None) -> None:
@@ -790,9 +811,11 @@ async def generate_images(
         rec.stage = "paint"
         rec.timings["paint_s"] = round(seconds, 1)
         if error is not None:
-            rec.paint = {"seconds": round(seconds, 1), "error": str(error)[:300]}
+            rec.paint = {"seconds": round(seconds, 1), "error": str(error)[:300],
+                         "seed": _seed_for(index)}
         else:
-            rec.paint = {"seconds": round(seconds, 1), "bytes": len(png or b""), "size": side}
+            rec.paint = {"seconds": round(seconds, 1), "bytes": len(png or b""),
+                         "size": side, "seed": _seed_for(index)}
         image_records.write(rec)
 
     async with _gen_lock:
@@ -811,7 +834,7 @@ async def generate_images(
                 await emit_phase(on_phase, f"painting {i}/{total}")
                 started = time.monotonic()
                 try:
-                    png = await _generate_one(client, prompt, side)
+                    png = await _generate_one(client, prompt, side, _seed_for(i - 1))
                     results.append(png)
                     _paint_record(i - 1, seconds=time.monotonic() - started, png=png)
                 except Exception as exc:  # noqa: BLE001 — the per-image promise

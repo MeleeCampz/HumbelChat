@@ -134,7 +134,7 @@ class TestThePaintStageIsWrittenByTheBackend:
         async def fake_restore():
             return None
 
-        async def fake_one(client, prompt, side):
+        async def fake_one(client, prompt, side, seed=None):
             return b"png-bytes"
 
         monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
@@ -214,7 +214,7 @@ class TestTheBackendWithoutRecords:
         async def fake_restore():
             return None
 
-        async def fake_one(client, prompt, side):
+        async def fake_one(client, prompt, side, seed=None):
             return b"png"
 
         monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
@@ -231,7 +231,7 @@ class TestTheBackendWithoutRecords:
         async def fake_restore():
             return None
 
-        async def fake_one(client, prompt, side):
+        async def fake_one(client, prompt, side, seed=None):
             return b"png"
 
         monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
