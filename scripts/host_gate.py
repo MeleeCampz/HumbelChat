@@ -251,7 +251,7 @@ class Gate:
         cmd = list(argv)
         _refuse_mutating_docker(cmd, self.opts)
         try:
-            started = time.monotonic()
+            started = time.perf_counter()
             proc = subprocess.run(
                 cmd, cwd=str(self.root), capture_output=True, text=True, timeout=timeout,
                 encoding="utf-8", errors="backslashreplace",
@@ -269,7 +269,7 @@ class Gate:
         """--verbose: every subprocess the gate ran, with its exit code and cost. The answer to
         "that finished instantly, did it do ANYTHING?" — a real host run is dozens of seconds."""
         if self.opts.verbose:
-            print(f"    $ {' '.join(cmd)}  ->  exit {rc} in {time.monotonic() - started:.1f}s",
+            print(f"    $ {' '.join(cmd)}  ->  exit {rc} in {time.perf_counter() - started:.1f}s",
                   file=sys.stderr, flush=True)
 
     def python_probe(self, source: str, *, timeout: int = 120) -> tuple[int, str, str]:
@@ -1072,10 +1072,14 @@ def run_checks(g: Gate, only: Sequence[str] = (), *, with_suite: bool = True) ->
         if chk.name == "suite" and not with_suite:
             results.append(Result("suite", "SKIP", "skipped by --fast", chk.doc))
             continue
-        started = time.monotonic()
+        # perf_counter(), not monotonic(): on Windows `time.monotonic()` is GetTickCount64 with a
+        # ~15.6 ms tick, so two reads around a sub-tick check are EQUAL and `res.secs` is 0.0 — the
+        # row then printed no cost at all and `test_the_banner_says_what_interpreter_and_how_long`
+        # failed on the host (suite312b.log, P18). perf_counter is QueryPerformanceCounter there.
+        started = time.perf_counter()
         try:
             res = chk.fn(g)
-            res.secs = time.monotonic() - started
+            res.secs = time.perf_counter() - started
             results.append(res)
         except PermissionError as exc:          # noqa: BLE001 — a refusal is a RESULT, not a crash
             results.append(Result(chk.name, "SKIP", str(exc), chk.doc))
@@ -1227,9 +1231,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     gate = Gate(opts)
     only = [s.strip() for s in args.only.split(",") if s.strip()]
-    started = time.monotonic()
+    started = time.perf_counter()
     results = run_checks(gate, only, with_suite=opts.suite)
-    notes = _run_notes(gate, results, time.monotonic() - started)
+    notes = _run_notes(gate, results, time.perf_counter() - started)
     counts = tally(results)
     counts_line = (f"PASS {counts.get('PASS', 0)}   FAIL {counts.get('FAIL', 0)}   "
                    f"SKIP {counts.get('SKIP', 0)}   INFO {counts.get('INFO', 0)}")

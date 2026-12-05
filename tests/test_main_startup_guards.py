@@ -176,6 +176,11 @@ class TestThePidLivenessProbeIsNotDestructive:
 
     def test_posix_answers_are_still_posix_answers(self, monkeypatch):
         import main
+        # The function branches on `os.name` BEFORE it ever reaches `os.kill`, so on a Windows
+        # checkout this test has to name the platform it is measuring — otherwise it exercises
+        # the Windows probe and fails for a reason that is not about the POSIX branch at all
+        # (suite312b.log, P18). The nt half is named that way in the test above.
+        monkeypatch.setattr(main.os, "name", "posix")
         assert main._pid_is_alive(0) is False
         assert main._pid_is_alive(-1) is False
         monkeypatch.setattr(main.os, "kill", lambda pid, sig: (_ for _ in ()).throw(

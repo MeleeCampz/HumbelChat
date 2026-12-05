@@ -32,7 +32,9 @@ docs/internal/quality/P6_kb_index.md.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import time
 from typing import Any
 import pathlib
@@ -760,7 +762,11 @@ class TestListingSurvivesARacingDelete:
 
         def flaky_stat(self, *_a, **_k):
             if self.name == "gone.md":
-                raise FileNotFoundError(self)   # deleted between glob() and stat()
+                # A REAL vanished file raises FileNotFoundError with errno=ENOENT, which pathlib's
+                # `is_file()` tolerates. A bare FileNotFoundError(self) carries errno=None, which
+                # 3.12's `is_file()` RE-RAISES — so the old test failed on the host for a shape the
+                # filesystem never produces (suite312b.log, P18).
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self)
             return real_stat(self, *_a, **_k)
 
         with patch.object(pathlib.Path, "stat", flaky_stat):
@@ -771,6 +777,34 @@ class TestListingSurvivesARacingDelete:
             "one vanished file aborted the whole scan: /list_kb_docs answered with "
             "an error instead of the documents that were there"
         )
+
+    def test_the_second_stat_is_the_guard_a_real_race_needs(self, tmp_path):
+        """`Path.is_file()` stats the entry itself on 3.12, so the race a listing must survive is
+        the second `entry.stat()` further down. Force `is_file()` True for the victim and let only
+        the guarded stat fail — the shape the P6 #10 fix actually added."""
+        from kb.storage import list_kb_files
+
+        kb = tmp_path / "kb"
+        kb.mkdir()
+        for n in ("a.md", "b.md", "gone.md"):
+            _write(kb, n, f"{n} content")
+
+        real_stat = pathlib.Path.stat
+        real_is_file = pathlib.Path.is_file
+
+        def flaky_stat(self, *_a, **_k):
+            if self.name == "gone.md":
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self)
+            return real_stat(self, *_a, **_k)
+
+        def flaky_is_file(self, *_a, **_k):
+            return True if self.name == "gone.md" else real_is_file(self, *_a, **_k)
+
+        with patch.object(pathlib.Path, "stat", flaky_stat), \
+                patch.object(pathlib.Path, "is_file", flaky_is_file):
+            docs = list_kb_files(kb)
+
+        assert {d["filename"] for d in docs} == {"a.md", "b.md"}
 
     def test_unreadable_file_is_still_reported_as_unreadable(self, tmp_path):
         """The read guard already degraded per file; the fix must not remove it."""

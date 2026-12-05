@@ -16,6 +16,7 @@ outside the scratch directory (it never touches data/knowledge or data/kb_cache)
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import pathlib
 import shutil
@@ -264,7 +265,11 @@ async def main() -> int:
 
     def flaky(self, *_a, **_k):
         if self == victim:
-            raise FileNotFoundError(self)
+            # errno=ENOENT: what a real vanished file raises, and what pathlib's `is_file()`
+            # tolerates. A bare FileNotFoundError carries errno=None and 3.12's `is_file()`
+            # re-raises it, so this rehearsal reported a defect that was not there on the host
+            # (suite312b.log, P18).
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", self)
         return real_stat(self, *_a, **_k)
 
     with patch.object(pathlib.Path, "stat", flaky):

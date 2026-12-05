@@ -92,6 +92,22 @@ class TestChunkerStrip:
         assert not any(seg.strip() == "Notes"
                        for c in chunks for seg in c.section_path.split(" -> "))
 
+    def test_a_crlf_file_is_stripped_too(self, tmp_path):
+        """A vault note edited on Windows is CRLF on disk (`Path.write_text` translates
+        `\n` -> `\r\n` there). `## Notes[ \t]*$` never matched `## Notes\r`, so the strip
+        silently no-op'd and the raw notes stayed indexed beside the merged log — the host
+        failure in suite312b.log. Written as bytes so this measures the same thing on every
+        platform rather than only where the filesystem happens to translate newlines.
+        """
+        d = tmp_path / "SessionLogs" / "s3"
+        d.mkdir(parents=True)
+        (d / "notes.md").write_bytes(MERGED_SESSION.replace("\n", "\r\n").encode("utf-8"))
+        chunks = C.Chunker.split_file_sync(d / "notes.md")
+        joined = "\n".join(c.content for c in chunks)
+        assert "live scratch notes" not in joined and "Rohit said hello" not in joined
+        assert "The party met Barlin" in joined and "merged canonical log" in joined
+        assert "\r" not in joined, "chunk content must not carry Windows carriage returns"
+
     def test_unmerged_and_non_session_files_keep_their_notes(self, tmp_path):
         d = tmp_path / "SessionLogs" / "s2"
         d.mkdir(parents=True)

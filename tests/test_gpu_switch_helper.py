@@ -845,16 +845,27 @@ class TestTheServiceItselfStarts:
         socket's own timeout — so the handler thread sits and no status line ever arrives. The
         docker half is now a TCP endpoint that refuses instantly on every platform, which is what
         "pointed at things that refuse instantly" was always supposed to mean.
+
+        The host run of 2026-12-04 (`suite312b.log`) then failed it the honest way: the helper DID
+        answer, but not before the 2 s client timeout. It was handed `:1` as the refusing endpoint —
+        a low port that can sit in a Windows TCP exclusion/retry path — and `state()` makes three
+        refused probes before it replies. The offline endpoints now come from `_free_loopback_port()`
+        (a port the OS just released, refused at once), and the client timeout is wider than one
+        answer so a slow-but-real reply still lands instead of being retried forever.
         """
         import http.client
         import subprocess
 
         port = _free_loopback_port()
+        offline = _free_loopback_port()
+        while offline == port:                      # must not be the helper's own listener
+            offline = _free_loopback_port()
         absent = str(tmp_path / "absent.sock")
         env = {**os.environ, "PORT": str(port),
                "DOCKER_SOCKET": absent,
-               "DOCKER_HOST": f"unix://{absent}" if os.name == "posix" else "http://127.0.0.1:1",
-               "STUDIO_URL": "http://127.0.0.1:1",
+               "DOCKER_HOST": f"unix://{absent}" if os.name == "posix"
+               else f"http://127.0.0.1:{offline}",
+               "STUDIO_URL": f"http://127.0.0.1:{offline}",
                "IMAGE_MODEL": ""}
         proc = subprocess.Popen([sys.executable, "scripts/gpu_switch_helper.py"],
                                 cwd=REPO, env=env, stdout=subprocess.PIPE,
@@ -867,7 +878,7 @@ class TestTheServiceItselfStarts:
                     pytest.fail(f"the helper exited before it answered (code {proc.returncode}):\n"
                                 f"{_last_words(proc)}")
                 try:
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                     conn.request("GET", "/mode")
                     resp = conn.getresponse()
                     body = json.loads(resp.read().decode())

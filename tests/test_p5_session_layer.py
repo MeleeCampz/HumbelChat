@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
 import shutil
 import time
@@ -724,6 +725,25 @@ class TestVaultAdoption:
         assert await vs.ensure_cloned(str(remote), vault, two_way=True) is None
         assert await vs._unpushed_commits(vault, "nosuchbranch") == 0
         assert await vs._unpushed_commits(vault, "main") == 0
+
+
+class TestTheAdoptionRollbackToleratesReadOnlyGitObjects:
+    """`_rollback` removes the `.git` an aborted adoption created. On Windows a denied unlink of
+    git's 0444 object files made `shutil.rmtree(..., ignore_errors=True)` leave that `.git` behind,
+    `ensure_cloned` then read the next tick as "already cloned", and the vault was stuck on a repo
+    with no remote — the three `TestVaultAdoption` failures on the host (suite312b.log, 2026-12-04)."""
+
+    def test_a_read_only_tree_is_still_removed(self, tmp_path):
+        tree = tmp_path / ".git" / "objects" / "09"
+        tree.mkdir(parents=True)
+        blob = tree / "903581ad2d76b7db4dd2cf58d37ed7fe361772"
+        blob.write_text("x", encoding="utf-8")
+        if os.name == "nt":
+            blob.chmod(0o400)      # Windows: a read-only FILE is what rmtree cannot unlink
+        else:
+            tree.chmod(0o500)      # POSIX: a directory without write permission denies the unlink
+        vs._remove_tree_tolerantly(tmp_path / ".git")
+        assert not (tmp_path / ".git").exists()
 
 
 # ── §11 — the bot writes in TWO vault folders; the sync knew only one ──────

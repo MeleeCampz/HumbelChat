@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import pathlib
 import re
 import shutil
 import subprocess
-from typing import Sequence
+import sys
+from typing import Any, Sequence
 
 log = logging.getLogger("bot.vault_sync")
 
@@ -46,6 +48,44 @@ _CREDENTIAL_RE = re.compile(r"(?<=://)[^@/\s]+@")
 def _redact(text: str) -> str:
     """Mask embedded credentials (``https://user:TOKEN@…``) for safe logging."""
     return _CREDENTIAL_RE.sub("***@", text)
+
+
+def _remove_tree_tolerantly(path: pathlib.Path) -> None:
+    """``shutil.rmtree`` that survives a read-only git object on Windows.
+
+    git writes its object files 0444 and Windows refuses to unlink those; with
+    ``ignore_errors=True`` the half-made ``.git`` then stayed behind, ``ensure_cloned`` saw
+    ``.git`` on the next tick and returned "already cloned", and the vault was stuck on a repo
+    with no remote — the exact failure the adoption rollback exists to prevent. Opening the
+    refused path (the file, then its directory) and retrying the one removal is the repair;
+    ``scripts/_rehearsal_space.remove_tree`` carries the same shape for the rehearsals' scratch
+    trees. Kept local because production must not import from ``scripts/``.
+    """
+    if not path.exists():
+        return
+
+    def _retry(func: Any, failed: str) -> None:
+        if func not in (os.unlink, os.rmdir):   # shutil also reports os.close/os.lstat here
+            return
+        target = pathlib.Path(failed)
+        for p in (target, target.parent):
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+        try:
+            func(failed)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        def onexc(func: Any, failed: str, exc: BaseException) -> None:
+            _retry(func, failed)
+        shutil.rmtree(path, onexc=onexc)
+    else:  # pragma: no cover - dev/ship is 3.12; kept so 3.10/3.11 still adopt
+        def onerror(func: Any, failed: str, exc_info: Any) -> None:
+            _retry(func, failed)
+        shutil.rmtree(path, onerror=onerror)
 
 #: Wall-clock cap for any single git call (clone/fetch/pull/push).
 GIT_TIMEOUT = 120.0
@@ -241,7 +281,7 @@ async def _adopt_existing_dir(
     def _rollback() -> None:
         # A half-adopted checkout makes every later tick fail the same way; only
         # the .git this function created is removed.
-        shutil.rmtree(dir_path / ".git", ignore_errors=True)
+        _remove_tree_tolerantly(dir_path / ".git")
 
     rc, err = await _git(["remote", "add", "origin", url], dir_path)
     if rc != 0:

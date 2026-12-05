@@ -200,6 +200,14 @@ class Chunker:
         content_text = root.read_bytes().decode("utf-8", errors="replace")
         if not content_text:
             return []
+        # A vault file edited on Windows arrives with CRLF line endings. Every `^...$`
+        # anchor below then misses: `$` matches only before `\n`, never before `\r`. The
+        # session-note strip (below) silently no-op'd on such a file — measured on the host
+        # 2026-12-04, `test_merged_file_drops_the_superseded_notes_region` (suite312b.log):
+        # `## Notes[ \t]*$` never matched `## Notes\r`, so the superseded notes region stayed
+        # and reached RAG twice, which is the whole duplication #75 exists to stop. Normalise
+        # once, here, so every downstream line anchor sees the line the author wrote.
+        content_text = content_text.replace("\r\n", "\n").replace("\r", "\n")
 
         # Convert HTML tables to plain text before any splitting strategy runs,
         # so every chunk (header/paragraph/adaptive) embeds clean item data.

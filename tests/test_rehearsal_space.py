@@ -85,7 +85,13 @@ class TestRemoveTree:
         tree.mkdir(parents=True)
         blob = tree / "903581ad2d76b7db4dd2cf58d37ed7fe361772"
         blob.write_text("x", encoding="utf-8")
-        tree.chmod(0o500)  # r-x: listing allowed, unlink denied -> EACCES
+        if os.name == "nt":
+            # Windows denies the unlink of a read-only FILE (git's 0444 objects); a directory's
+            # mode bits do not deny anything there, so the POSIX shape below never refuses and
+            # the rescue goes untested — which is how this test failed on the host (suite312b.log).
+            blob.chmod(0o400)
+        else:
+            tree.chmod(0o500)  # r-x: listing allowed, unlink denied -> EACCES
 
         seen = []
         real_chmod = os.chmod

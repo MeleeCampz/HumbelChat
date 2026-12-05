@@ -354,3 +354,117 @@ planted offender), and a named `pytest.skip` for the AF_UNIX arms instead of a f
 
 Measured with the whole suite here: **2585 passed**, all 12 coverage floors held (swept source 90.03 %),
 `ruff` clean, `type_gate` clean on both platform readings.
+
+## 15. The fourth host run (2026-12-04 13:47–14:29) — the second host run finally happened, and it found ten
+
+The run P17's "Next item" asked for was executed: the repo's own `.venv` (rebuilt as decided in
+§4), dev extras installed, helper and Studio **down**. Artifacts on the mount: `gate2.log`
+(21 checks), `typegate312b.log`, `suite312b.log`.
+
+```
+host gate — C:\Repos\GitHub_Me\HumbelChat
+  python 3.12.3  C:\Repos\GitHub_Me\HumbelChat\.venv\Scripts\python.exe
+  repo C:\Repos\GitHub_Me\HumbelChat  checks 21  wall 442.8s
+  `docker compose ps` exit 0: 4 container(s)
+  PASS dev_tools · PASS type_gate (verdict: clean) · PASS lint
+  FAIL suite — 2567 passed, 8 skipped, 10 FAILED
+  FAIL rehearsals — scripts/qa_p6_kb_index_rehearsal.py: exit 1
+  FAIL helper_mode · FAIL studio   (both containers were down: refused on :8082 / :8888)
+  INFO compose_services — sidecars up, bot=exited, gpu-switch=exited (mid-switch is cosmetic)
+  SKIP rag_sidecars · logs_* · perms_table · anchor_shape · helper_malformed · emulated · restart_shutdown
+```
+
+### What this settles — the four 3.12 type errors are gone
+
+`typegate312b.log` is the §11 question answered on the machine it was about:
+
+```
+read as: python 3.12.3 on win32, mypy 2.3.1, numpy 1.26.4, discord.py 2.7.1
+Success: no issues found in 66 source files
+verdict: clean
+```
+
+The `main.py` ignore and the three `NDArray[np.float32]/[np.float64]` arms from P18 §3 hold on
+3.12.3 + numpy **1.26.4** (the deployment pin, which the sandbox cannot read). The sweep's "0 errors"
+and the host's "4 errors" were statements about two machines; on the deployment's own dependency set
+the tree is clean. `dev_tools` PASS and `lint` PASS also confirm the `.venv` rebuild took.
+
+### The ten suite failures — every one Windows-only: two real bugs, eight platform/kit shapes
+
+None reproduce on the sandbox (all ten pass there) because every one is a platform property the
+3.14/Linux dev box does not have. Root causes and disposition:
+
+| # | test | root cause | kind | disposition |
+|---|---|---|---|---|
+| 1 | `test_gpu_switch_helper.py::TestTheServiceItselfStarts::test_the_script_boots_and_answers_mode` | the helper **did** answer, after the 2 s client bound; `state()` makes three refused probes, and `:1` is not a fast-refusing endpoint on Windows | test timing | widened: `_free_loopback_port()` offline endpoint + 10 s per-attempt; re-run on host |
+| 2 | `test_host_gate.py::…test_the_banner_says_what_interpreter_and_how_long` | `time.monotonic()` on Windows is GetTickCount64 (~15.6 ms tick); a sub-tick check measured `secs = 0.0`, `if self.secs:` omitted the cost | **kit** | **fixed**: `time.perf_counter()` |
+| 3 | `test_images.py::TestHoldEventuallyExpires::…test_second_deferred_check_restores_when_no_new_painting` | two `time.monotonic()` reads inside one tick compare **equal**, so `_mode_switched_at > _hold_started_at` reads "no new painting" and rag is restored early | test timing | **fixed**: a 0.05 s sleep before the re-stamp |
+| 4 | `test_main_startup_guards.py::…test_posix_answers_are_still_posix_answers` | `_pid_is_alive` branches on `os.name` **before** `os.kill`; the test never named the platform it measured | test shape | **fixed**: patch `os.name="posix"` |
+| 5–7 | `test_p5_session_layer.py::TestVaultAdoption[commit/fetch/reset]` | `_rollback`'s `shutil.rmtree(…, ignore_errors=True)` cannot unlink git's 0444 objects on Windows, so the half-made `.git` stays and `ensure_cloned` reads it as "already cloned" **forever** | **production bug** | **fixed**: tolerant removal |
+| 8 | `test_p6_kb_index.py::…test_vanished_file_is_skipped_not_fatal` | a bare `FileNotFoundError(self)` carries `errno=None`, which 3.12's `is_file()` **re-raises**; a real ENOENT is swallowed — the test measured a shape the filesystem never produces | 3.12-vs-3.14 | **fixed**: `errno=ENOENT` + a forced-guard arm |
+| 9 | `test_rehearsal_space.py::…test_a_denied_unlink_is_rescued_by_opening_the_path` | `chmod(dir, 0o500)` denies nothing on Windows (mode bits do not gate unlink there), so the rescue was never exercised | test shape | **fixed**: read-only FILE on Windows, read-only DIR on POSIX |
+| 10 | `test_session_notes_dedup.py::TestChunkerStrip::…test_merged_file_drops_the_superseded_notes_region` | CRLF: `## Notes[ \t]*$` never matches `## Notes\r`, so the superseded-notes strip **silently no-ops** and the raw notes stay indexed beside the merged log | **production bug** | **fixed**: normalise CRLF at read |
+
+`rehearsals` was the same #8 shape inside `scripts/qa_p6_kb_index_rehearsal.py` (an errno-less
+`FileNotFoundError` re-raised by 3.12's `is_file()`), not a defect in the KB index — fixed with the
+same realistic `errno.ENOENT`.
+
+### The two real Windows bugs, and why they matter
+
+* **CRLF session notes.** A vault note edited on Windows is CRLF on disk. `kb.chunker.split_file_sync`
+  decodes UTF-8 and then applies `^…$` anchors; `$` matches only before `\n`, never before `\r`, so
+  `SESSION_NOTES_HEADER_RE` missed and `strip_merged_session_notes` returned the text unchanged. The
+  raw `## Notes` region then reached RAG next to the canonical merged log — the exact duplication
+  backlog #75 exists to stop. Fix: `content_text.replace("\r\n","\n").replace("\r","\n")` once, right
+  after the read. `HEADER_RE`'s `(.+)$` was the second victim (trailing `\r` in every `section_path`);
+  the same normalisation covers it. `tests/test_session_notes_dedup.py` now writes a CRLF file as
+  **bytes**, so it pins this on every platform rather than only where the filesystem translates.
+* **Half-made `.git` after a failed adoption.** `_adopt_existing_dir._rollback` removed the `.git` it
+  created with `ignore_errors=True`; Windows refuses to unlink git's read-only objects, so the `.git`
+  survived and `ensure_cloned`'s first line (`if (dir_path/".git").exists(): return None`) then treated
+  the vault as cloned on every later tick — a repo that may have no remote, and no way back. Fix:
+  `bot_core/vault_sync._remove_tree_tolerantly` (open the refused path — file then directory — and
+  retry the one removal), the same repair `scripts/_rehearsal_space.remove_tree` already carried.
+  One of those two should eventually become the shared implementation; they are kept apart because
+  production must not import from `scripts/`.
+
+### What changed in the tree (working tree, this pass)
+
+`kb/chunker.py` (CRLF) · `bot_core/vault_sync.py` (rollback) · `scripts/host_gate.py`
+(perf_counter) · `scripts/qa_p6_kb_index_rehearsal.py` (errno) · `tests/test_session_notes_dedup.py`,
+`tests/test_p6_kb_index.py`, `tests/test_main_startup_guards.py`, `tests/test_images.py`,
+`tests/test_rehearsal_space.py`, `tests/test_p5_session_layer.py`, `tests/test_gpu_switch_helper.py`.
+Measured here: **2588 passed**, `ruff` clean, `type_gate` clean (66 files). The three new tests are
+the CRLF arm, the forced guarded-stat arm, and the read-only-tree rollback arm.
+
+### What the fourth run did NOT measure, and the next commands
+
+The stack half was down, so `helper_mode`, `studio`, `rag_sidecars` and every log check SKIPped or
+FAILed for absence, not for a defect. The static half (§10's blocker) is now green on the shipping
+interpreter. Remaining, in order:
+
+1. **Re-run the static half** to confirm the eleven fixes land on Windows:
+   `.\.venv\Scripts\python.exe scripts\host_gate.py` — expect `suite` PASS (the ten + the p6
+   rehearsal), `type_gate` PASS, `lint` PASS, `dev_tools` PASS.
+2. **Bring the card services up** (bot + gpu-switch + Studio on GPU 0) and re-run, to decide
+   `helper_mode` / `studio` / `rag_sidecars` / the four log checks and `anchor_shape` / `perms_table`.
+3. **The three opt-ins**, each the owner's go-ahead: `--allow-restart` (fresh-boot log checks),
+   `--allow-helper-post` (the four malformed `POST /mode` bodies), `--emulate` (in-container
+   `/item_stats`, `/list_kb_docs`, `/character`, `/help`).
+4. **The `NEEDS A PERSON` list** (9 rows) — the machine cannot see them.
+5. Then §10: fast-forward `main` to `refactor/quality-sweep` (still held at `d945f18`).
+
+### Open, recorded rather than fixed
+
+* **`time.monotonic()` on Windows is a ~15.6 ms clock.** Two of the ten failures were that single
+  property. The kit and one images test are fixed; timing-sensitive tests and any duration logging
+  elsewhere should be swept for the same assumption (measure elapsed time with `time.perf_counter()`,
+  and never compare two same-tick stamps with `>`).
+* **`state()` latency with the daemon down.** On the host one `GET /mode` against three refused
+  probes took long enough to outlive a 2 s client. The helper runs in a Linux container in
+  production, so this is probably host-artifact-only — but if `/mode` is ever polled on Windows,
+  decide whether `state()` should skip the two `_rag_running` probes once `_daemon_reachable()`
+  already answers False (the mode is a guess either way).
+* **Floors/`stmts`.** `kb/chunker.py` and `bot_core/vault_sync.py` gained statements; the 12 floors
+  are not re-measured by this pass (`check_suite` runs without `--cov`). The next full-coverage
+  measurement should update `docs/internal/quality/coverage_floors.json`.

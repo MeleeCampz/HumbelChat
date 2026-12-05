@@ -1788,7 +1788,12 @@ class TestHoldEventuallyExpires:
         for t in list(backend._background_tasks):
             t.cancel()
         backend._background_tasks.clear()
-        # New generation during the deferred window: paint, no new switch.
+        # New generation during the deferred window: paint, no new switch. The sleep is
+        # load-bearing: the defer test is `_mode_switched_at > _hold_started_at`, and on Windows
+        # `time.monotonic()` is GetTickCount64 with a ~15.6 ms tick, so a stamp read microseconds
+        # after the re-anchor can be EQUAL and read as "no new painting" — the host then restored
+        # rag early and the mock was awaited (suite312b.log, P18).
+        await asyncio.sleep(0.05)
         backend._mode_switched_at = time.monotonic()
         await backend.ensure_image_still_needed_or_restore()   # defers again (anchored)
         sw.assert_not_awaited()
