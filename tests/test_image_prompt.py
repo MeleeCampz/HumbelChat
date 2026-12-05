@@ -866,7 +866,11 @@ def test_the_plan_contract_file_is_loaded_with_the_roster_injected(vault_sheet):
     # call raises AttributeError when the vault is absent — see tests/vault.py.)
     for name in ("Colum Bidae", "Seta Onix", "Trixy Smoldersome", "Marvin"):
         assert name in system
-    assert "outfit:" in system and "signature:" in system
+    # v2 step 9: the roster carries each figure's species and the NAMES of the fields
+    # an override may aim at — not their values (the composer paints those).
+    assert "override these fields:" in system
+    assert "outfit" in system and "signature" in system
+    assert "outfit:" not in system, "no field VALUES in the plan prompt any more"
     assert "{{PARTY_ROSTER}}" not in system and "{{CHARACTER_RULES}}" not in system
 
 

@@ -341,13 +341,14 @@ def _load_anchors() -> dict[str, image_prompt.Anchor]:
 
 
 def _load_roster_block() -> str:
-    """The roster as the plan path needs it: names + a PREVIEW of each field.
+    """The roster as the plan path needs it: name, species, role, field NAMES.
 
-    The model must know which field a request is asking to change ("her cloak" →
-    `outfit`), but it no longer copies these values — the composer paints them in
-    full. A 110-character preview per field is enough to aim an override and keeps
-    the system prompt small: the rewrite path used to inject 12,564 characters, of
-    which the model had to reproduce 2,757.
+    NOT the values (v2 step 9). The rewrite has to know who is in the party, what
+    kind of being each one is, and which fields it may override — it never copies a
+    description: the composer paints the sheet's Visual Anchor verbatim, and a
+    preview only invited the model to paraphrase it back into `look`. That is what
+    turned a 12 564-character injection into a plan carrying its own re-description
+    of the cast.
     """
     anchors = _load_anchors()
     if not anchors:
@@ -356,24 +357,28 @@ def _load_roster_block() -> str:
              "(outfit = clothing, signature = carried/built-in items)", ""]
     for a in anchors.values():
         # "Pronouns: she/her" is not something an image can paint, and it cost 6 x 18
-        # characters of the rewrite's system prompt while the model was deciding how
-        # to draw the cast. It stays in the sheet, where the chat path reads it.
+        # characters of the system prompt while the model was deciding how to draw the
+        # cast. It stays in the sheet, where the chat path reads it.
         desc = re.sub(r"\s*Pronouns:\s*[^.)]*[.)]?\s*", " ", a.desc).strip(" ;")
-        lines.append(f"- {a.name}" + (f" — {desc}" if desc else ""))
+        lines.append(f"- {a.name}" + (f" — {_preview(desc, 90)}" if desc else ""))
         if a.typed:
-            for f in image_prompt.ANCHOR_FIELDS:
-                v = a.fields.get(f, "")
-                if not v:
-                    continue
-                preview = v if len(v) <= 110 else v[:110].rsplit(" ", 1)[0] + "…"
-                lines.append(f"    {f}: {preview}")
+            species = a.fields.get("species", "")
+            if species:
+                lines.append(f"    species: {_preview(species, 90)}")
+            names = [f for f in image_prompt.ANCHOR_FIELDS if a.fields.get(f)]
+            lines.append(f"    override these fields: {', '.join(names) or 'none'}")
         else:
-            preview = a.blob if len(a.blob) <= 200 else a.blob[:200] + "…"
-            lines.append(f"    appearance (one block, painted verbatim; an "
-                         f"override replaces the whole look): {preview}")
-        for x in a.extra:
-            lines.append(f"    extra: {x}")
+            lines.append("    appearance: one legacy block (an override replaces the "
+                         "whole look; no single field can be aimed at)")
     return "\n".join(lines)
+
+
+def _preview(text: str, limit: int) -> str:
+    """One line of *text*, cut at a word boundary — never mid-word, never mid-sentence."""
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "…"
 
 
 def _load_plan_system() -> str:
