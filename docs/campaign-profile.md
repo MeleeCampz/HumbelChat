@@ -6,7 +6,7 @@ campaign's wording:
 | Layer | Where | What it may say |
 |---|---|---|
 | **Campaign wording** | `data/knowledge/Campaign Prompt Profile.md` | your sentences, your numbers |
-| **Composer** | `bot_core/image_prompt.py` | structure only: ordering, dedupe, figure-count line, foreground split, budget ladder, reports |
+| **Composer** | `bot_core/image_prompt.py` | structure only: the scene sentence from a typed `setting`+`beats`, figure-count line, foreground split, budget ladder with a per-figure floor, frame split, the findings each with an owner |
 | **Rewrite model** | `prompts/image_plan_system.md` + the vault's *Image Generation Policy* note | the plan it writes, and the correction turn that fixes what the composer reports |
 
 The composer holds **no campaign text of its own**: no style sentence, no sentence
@@ -27,7 +27,7 @@ Typed lines, the same shape as a Visual Anchor (plain `key: value` lines also wo
 > world_rule: Nobody in this world is a human being: every figure is an…
 > negative: humans, watermark, signature, modern objects, extra limbs
 > party_sheet: humblewood/HumbleWood/Characters/Player Characters.md
-> budget: base=1100 per_figure=420 max=3600 foreground=4 clauses=0
+> budget: base=1100 per_figure=420 max=4800 foreground=4 min_figure=300 frames=7
 ```
 
 | Field | What it does | Env override |
@@ -36,7 +36,7 @@ Typed lines, the same shape as a Visual Anchor (plain `key: value` lines also wo
 | `world_rule` | One sentence about what kind of beings this world has. Said verbatim, in the style sentence, where the budget ladder never cuts it. The composer neither reads it nor reasons about it | `IMAGE_WORLD_RULE` |
 | `negative` | The tail every prompt ends with | `IMAGE_NEGATIVE_PROMPT` |
 | `party_sheet` | The sheet whose `Visual Anchor` field lines are painted verbatim, and the roster injected into the rewrite's system prompt. Empty = no anchors: the model describes everyone it names | `IMAGE_PARTY_SHEET` |
-| `budget` | `base`, `per_figure`, `max`, `foreground`, `clauses` (per-figure description cap, 0 = off) — see [configuration.md](configuration.md) | the matching `IMAGE_PROMPT_*` numbers |
+| `budget` | `base`, `per_figure`, `max`, `foreground`, `min_figure` (the per-figure FLOOR the ladder may not cut below), `frames` (split a cast into `1/2`, `2/2` when a plan names more figures than this; 0 = off) — see [configuration.md](configuration.md) | the matching `IMAGE_PROMPT_*` numbers |
 
 **Precedence:** an environment variable that is actually set → the profile file → the
 neutral defaults (`docs/configuration.md`). A missing line gets no sentence; there is
