@@ -468,7 +468,6 @@ def compose_from_plan(plan: image_prompt.ImagePlan,
         retrieved=retrieved,
         request_text=request_text,
         world_rule=profile.world_rule,
-        max_clauses_per_figure=profile.clauses_per_figure,
         enforce=IMAGE_CODE_CORRECTIONS)
 
 
@@ -495,7 +494,8 @@ def _budget_kwargs(profile: prompt_profile.Profile | None = None) -> dict[str, i
     p = profile or prompt_profile.load()
     return {"base": p.base_chars,
             "per_figure": p.chars_per_figure,
-            "hard_cap": p.max_chars}
+            "hard_cap": p.max_chars,
+            "min_figure": p.min_figure_chars}
 
 
 async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out: str,
@@ -605,8 +605,12 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
 async def _rewrite_composed(text: str, complete: CompletionFn,
                             memory_key: Any = None,
                             on_phase: Callable[[str], Any] | None = None,
-                            record: image_records.ImageRecord | None = None) -> str:
-    """Plan the image with the chat model, then COMPOSE the prompt in code.
+                            record: image_records.ImageRecord | None = None) -> list[str]:
+    """Plan the image with the chat model, then COMPOSE the prompt(s) in code.
+
+    Returns one prompt per FRAME: a cast the measured ceiling cannot hold is split
+    (`image_prompt.frames_for`, threshold `IMAGE_PROMPT_FRAME_SPLIT_AT`) and painted
+    as 1/2, 2/2 in one image-mode window instead of one crowded prompt.
 
     Raises ImageGenError when no usable plan comes back (after one corrective
     attempt); rewrite_prompt re-raises and the caller paints the raw request.
@@ -730,14 +734,29 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
             " [after retry]" if i else "",
             composed.prompt[:200] + ("…" if len(composed.prompt) > 200 else ""),
         )
-        return composed.prompt
+        frames = image_prompt.frames_for(final_plan, profile)
+        if len(frames) <= 1:
+            return [composed.prompt]
+        prompts: list[str] = []
+        for frame_plan, caption in frames:
+            frame = compose_from_plan(
+                frame_plan, anchors, profile, request_text=text,
+                read_paths=_read_paths(meta.evidence),
+                snippet_paths=_snippet_paths(meta.evidence),
+                retrieved=_evidence_text(meta.evidence))
+            log.info("frame %s: %d char(s), %d figure(s) — %s", caption,
+                     len(frame.prompt), frame.figures, frame.prompt[:160])
+            prompts.append(frame.prompt)
+        if record is not None:
+            record.frames = list(prompts)
+        return prompts
     raise ImageGenError("rewrite produced no plan")  # unreachable
 
 
 async def rewrite_prompt(text: str, memory_key: Any = None,
                          on_phase: Callable[[str], Any] | None = None,
-                         record: image_records.ImageRecord | None = None) -> str:
-    """Turn a short user request into the prompt the image model gets.
+                         record: image_records.ImageRecord | None = None) -> list[str]:
+    """Turn a short user request into the prompt(s) the image model gets.
 
     Runs on the chat backend (its own card) while rag mode is live — call this
     BEFORE ensure_image_mode(): the rewrite's KB tools include the reranker,
@@ -930,7 +949,21 @@ async def prepare_prompt(text: str, raw: bool = False,
                          memory_key: Any = None,
                          on_phase: Callable[[str], Any] | None = None,
                          record: image_records.ImageRecord | None = None) -> str:
-    """Final prompt for the image backend: rewrite via the chat model unless
+    """The FIRST frame's prompt — the shape every single-image caller wants.
+
+    `prepare_frames` is the full contract (a big cast is painted as several
+    frames); this wrapper exists so a caller that paints one image keeps reading
+    like it always did.
+    """
+    return (await prepare_frames(text, raw=raw, memory_key=memory_key,
+                                 on_phase=on_phase, record=record))[0]
+
+
+async def prepare_frames(text: str, raw: bool = False,
+                         memory_key: Any = None,
+                         on_phase: Callable[[str], Any] | None = None,
+                         record: image_records.ImageRecord | None = None) -> list[str]:
+    """Final prompt(s) for the image backend: rewrite via the chat model unless
     ``raw`` (verbatim passthrough).  A failed rewrite degrades to the raw
     text (never blocks a generation over a rewrite hiccup).
 
@@ -943,7 +976,7 @@ async def prepare_prompt(text: str, raw: bool = False,
     text = (text or "").strip()
     rec = record
     if not text:
-        return ""
+        return [""]
     if rec is None:
         rec = image_records.begin(
             request=text, source="rewrite",
@@ -955,16 +988,15 @@ async def prepare_prompt(text: str, raw: bool = False,
     try:
         if raw:
             rec.prompt, rec.timings["compose_s"] = text, 0.0
-            return text
-        prompt = await rewrite_prompt(text, memory_key, on_phase=on_phase, record=rec)
-        # The prose fallback returns here too (step 4 deletes it): record what it wrote.
-        rec.prompt = prompt
-        return prompt
+            return [text]
+        prompts = await rewrite_prompt(text, memory_key, on_phase=on_phase, record=rec)
+        rec.prompt = prompts[0]
+        return prompts or [text]
     except ImageGenError as exc:
         log.warning("prompt rewrite failed (%s) — using the raw prompt", exc)
         rec.error = f"{type(exc).__name__}: {exc}"[:400]
         rec.prompt = text
-        return text
+        return [text]
     finally:
         rec.timings["compose_s"] = round(time.perf_counter() - started, 1)
         # Stage line 1 of 2 (the paint line follows from image_backend, same id).

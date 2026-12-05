@@ -90,7 +90,7 @@ def _patch_pipeline(
 
     async def fake_prepare(text, raw=False, **kw):
         calls.append(f"prepare:{text[:20]}")
-        return f"REWRITTEN: {text}"
+        return [f"REWRITTEN: {text}"]
 
     async def fake_batch(prompts, size=None, on_phase=None, records=None):
         calls.append(("batch", tuple(prompts)))
@@ -103,7 +103,7 @@ def _patch_pipeline(
                 for i in range(len(prompts))]
 
     monkeypatch.setattr(si, "_select_moments", fake_select)
-    monkeypatch.setattr(images, "prepare_prompt", fake_prepare)
+    monkeypatch.setattr(images, "prepare_frames", fake_prepare)
     monkeypatch.setattr(images, "generate_images", fake_batch)
     return calls
 

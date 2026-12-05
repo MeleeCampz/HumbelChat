@@ -32,6 +32,11 @@ from kb.tools import Evidence, ToolResult
 _PNG = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 
 
+async def _one(text, *a, **kw):
+    """The single frame's prompt (`rewrite_prompt` answers a list of frames)."""
+    return (await images.rewrite_prompt(text, *a, **kw))[0]
+
+
 def _b64_png() -> str:
     return base64.b64encode(_PNG).decode()
 
@@ -163,7 +168,7 @@ class TestRewritePrompt:
         client.chat.completions.create = AsyncMock(return_value=self._resp("   "))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
         with pytest.raises(images.ImageGenError, match="no plan"):
-            await images.rewrite_prompt("a bird")
+            await _one("a bird")
         assert client.chat.completions.create.call_count >= 2
 
 
@@ -175,7 +180,7 @@ class TestRewritePrompt:
         client.chat.completions.create = AsyncMock(side_effect=RuntimeError("boom"))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
         with pytest.raises(images.ImageGenError, match="plan unusable|rewrite"):
-            await images.rewrite_prompt("a bird")
+            await _one("a bird")
 
     async def test_broken_tool_call_fragment_raises_not_painted(self, monkeypatch):
         """Regression (2026-10-28 live incident): the model answered a rewrite
@@ -191,7 +196,7 @@ class TestRewritePrompt:
             return_value=self._resp(fragment))  # every turn, incl. the fallback
         monkeypatch.setattr(images, "_chat_client", lambda: client)
         with pytest.raises(images.ImageGenError, match="no plan"):
-            await images.rewrite_prompt("Romi eating a nice steaming mushroom soop")
+            await _one("Romi eating a nice steaming mushroom soop")
         # prepare_prompt degrades to the RAW user prompt instead.
         assert await images.prepare_prompt(
             "Romi eating a nice steaming mushroom soop") == \
@@ -220,7 +225,7 @@ class TestRewritePrompt:
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
 
-        out = await images.rewrite_prompt("Marvin #14 guarding a camp")
+        out = await _one("Marvin #14 guarding a camp")
         # The lookup happened, and the composed prompt opens with the style
         # sentence and states the figure count (both are now code guarantees).
         assert executed == ["search_kb"]
@@ -259,7 +264,7 @@ class TestRewritePrompt:
                        'light"}\n</image_plan>'),
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("die ganze Gruppe stellt sich Boss Frey")
+        out = await _one("die ganze Gruppe stellt sich Boss Frey")
         assert executed == ["search_kb"]
         assert "bear-folk bandit chief with a silver tooth" in out
         assert "SESSION_05" not in out          # provenance is not painted
@@ -300,7 +305,7 @@ class TestRewritePrompt:
                        'light"}\n</image_plan>'),
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("die ganze Gruppe stellt sich Boss Frey")
+        out = await _one("die ganze Gruppe stellt sich Boss Frey")
         assert executed == ["search_kb"]
         assert client.chat.completions.create.call_count == 3
         assert "bear-folk bandit chief with a silver tooth" in out
@@ -332,7 +337,7 @@ class TestRewritePrompt:
                        '"lighting": "dappled forest light"}\n</image_plan>'),
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("die ganze Gruppe stellt sich Boss Frey")
+        out = await _one("die ganze Gruppe stellt sich Boss Frey")
         users = [m.content if hasattr(m, "content") else m["content"]
                  for call in client.chat.completions.create.call_args_list
                  for m in call.kwargs["messages"] if m["role"] == "user"]
@@ -373,7 +378,7 @@ class TestRewritePrompt:
                        '"lighting": "cold moonlight"}\n</image_plan>'),
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("Boss Frey allein im Mondlicht")
+        out = await _one("Boss Frey allein im Mondlicht")
         assert client.chat.completions.create.call_count == 2
         assert "a bandit chief" in out, out          # the FIRST plan is what got painted
         assert "unknown to the vault" not in out, out
@@ -402,7 +407,7 @@ class TestRewritePrompt:
                        'an axe"}], "lighting": "forest light"}\n</image_plan>'),
         ])
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("Boss Frey blocks the path")
+        out = await _one("Boss Frey blocks the path")
         assert "Boss Frey: brandishing an axe" in out
         assert executed == ["search_kb"]          # looked, once
         assert "invent" not in out.lower()
@@ -886,7 +891,7 @@ class TestPreparePrompt:
 
     async def test_rewrite_used_when_not_raw(self, monkeypatch):
         monkeypatch.setattr(
-            images, "rewrite_prompt", AsyncMock(return_value="rich bird"))
+            images, "rewrite_prompt", AsyncMock(return_value=["rich bird"]))
         assert await images.prepare_prompt("bird") == "rich bird"
 
     async def test_rewrite_failure_falls_back_to_raw(self, monkeypatch):
@@ -999,7 +1004,7 @@ class TestRewritePromptShape:
             self._plan("Seta Onix draws her bow on the forest path",
                        '{"name": "Seta Onix", "pose": "drawing her bow"}')))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        await images.rewrite_prompt("seta aiming on the path")
+        await _one("seta aiming on the path")
         system = self._systems(client)[0]
         assert "must be the <image_plan> block" in system
         # The contradiction that made narration-instead-of-plan answers plausible.
@@ -1015,7 +1020,7 @@ class TestRewritePromptShape:
             self._plan("Seta Onix draws her bow on the forest path",
                        '{"name": "Seta Onix", "pose": "drawing her bow"}')))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        await images.rewrite_prompt("seta aiming on the path")
+        await _one("seta aiming on the path")
         assert "already attached to this conversation" not in self._systems(client)[0]
 
     def _client_answering(self, monkeypatch, pick):
@@ -1049,7 +1054,7 @@ class TestRewritePromptShape:
         client = self._client_answering(
             monkeypatch,
             lambda turn: after if "not in the party sheet" in turn else first)
-        await images.rewrite_prompt("boss frey blocks the path")
+        await _one("boss frey blocks the path")
         systems = self._systems(client)
         assert len(systems) >= 2          # the lookup pass ran as its own loop
         assert all("must be the <image_plan> block" in s for s in systems)
@@ -1096,7 +1101,7 @@ class TestRewritePromptShape:
                        '{"name": "Seta Onix", "pose": "drawing her bow"}')))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
         self._fresh_memory(monkeypatch)
-        await images.rewrite_prompt("seta aiming on the path", memory_key=(1, 2))
+        await _one("seta aiming on the path", memory_key=(1, 2))
         users = self._users(client)[0]
         assert any("<request>\nseta aiming on the path\n</request>" in u
                    for u in users)
@@ -1123,15 +1128,15 @@ class TestRewritePromptShape:
             return plans["forge"]
 
         client = self._client_answering(monkeypatch, _pick)
-        await images.rewrite_prompt("seta aiming on the path", memory_key=(1, 2))
+        await _one("seta aiming on the path", memory_key=(1, 2))
         assert "<previous_image_plan>" not in self._users(client)[0][-1]
-        await images.rewrite_prompt("again but with torches", memory_key=(1, 2))
+        await _one("again but with torches", memory_key=(1, 2))
         second = self._users(client)[1][-1]
         assert "<previous_image_plan>" in second
         assert "Seta Onix draws her bow on the forest path" in second
         assert "drawing her bow" in second
         # A different channel is a different conversation.
-        await images.rewrite_prompt("a forge at dusk", memory_key=(1, 3))
+        await _one("a forge at dusk", memory_key=(1, 3))
         assert "<previous_image_plan>" not in self._users(client)[2][-1]
 
     async def test_the_previous_plan_is_small_and_marked_as_optional(
@@ -1208,8 +1213,8 @@ class TestCommandHandler:
     async def test_raw_skips_rewrite(self, monkeypatch):
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        prepared = AsyncMock(side_effect=lambda text, raw=False, **kw: text)
-        monkeypatch.setattr(cmd, "prepare_prompt", prepared)
+        prepared = AsyncMock(side_effect=lambda text, raw=False, **kw: [text])
+        monkeypatch.setattr(cmd, "prepare_frames", prepared)
         generated: list[str] = []
 
         async def fake_gen(prompt, size=None, on_phase=None, record=None):
@@ -1253,7 +1258,7 @@ class TestCommandHandler:
         inter, followups = self._interaction()
 
         # prepare_prompt (rewrite inside) -> its output is what gets generated
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich bird"]))
         await handle_generate_image_command(inter, prompt="bird")
         assert generated == ["rich bird"]
         # ONE message: live updates in place, final answer (text + image) on
@@ -1267,7 +1272,7 @@ class TestCommandHandler:
     async def test_dry_run_returns_prompt_without_generating(self, monkeypatch):
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich bird"]))
 
         def explode(prompt, size=None):  # must never be called in dry run
             raise AssertionError("generate_image called during dry run")
@@ -1294,7 +1299,7 @@ class TestCommandHandler:
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         monkeypatch.setattr(cmd, "IMAGE_DEFAULT_SIZE", 1024)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich bird"]))
 
         async def fake_gen(prompt, size=None, on_phase=None, record=None):
             if on_phase is not None:
@@ -1318,7 +1323,7 @@ class TestCommandHandler:
         placeholder is retired."""
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich bird"]))
 
         async def fake_gen(prompt, size=None, on_phase=None, record=None):
             return _PNG
@@ -1363,7 +1368,7 @@ class TestCommandHandler:
     async def test_generation_failure_replies_error(self, monkeypatch):
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich"]))
 
         async def boom(prompt, size=None, on_phase=None, record=None):
             raise images.ImageGenError("studio 500")
@@ -1382,7 +1387,7 @@ class TestCommandHandler:
 
         import commands.generate_image_command as cmd
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["rich"]))
 
         async def boom(prompt, size=None, on_phase=None, record=None):
             raise APIConnectionError(request=MagicMock())
@@ -1637,7 +1642,7 @@ class TestDeferredLookup:
         assert events[-1] == "model-turn-2", events
         assert switched == [], switched
         assert "the card is painting, so the lookup waits" not in caplog.text
-        assert "Exactly 2 named figures" in out, out
+        assert "Exactly 2 named figures" in out[0], out
 
     async def test_a_window_that_outlasts_the_wait_runs_the_lookup_degraded(
             self, monkeypatch, caplog):
@@ -1655,7 +1660,7 @@ class TestDeferredLookup:
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             events, [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         with caplog.at_level(logging.WARNING, logger="bot.bot_core.images"):
-            out = await images.rewrite_prompt("Boss Frey blockiert die Gruppe")
+            out = await _one("Boss Frey blockiert die Gruppe")
         assert "IMAGE_REWRITE_LOOKUP_WAIT_S" in caplog.text
         assert "model-turn-2" in events, events          # ran without waiting
         assert "torch-lit" in out, out
@@ -1679,7 +1684,7 @@ class TestDeferredLookup:
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             [], [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         with caplog.at_level(logging.WARNING, logger="bot.bot_core.images"):
-            out = await images.rewrite_prompt("Boss Frey blockiert die Gruppe")
+            out = await _one("Boss Frey blockiert die Gruppe")
         assert "OUTSIDE a generation window" in caplog.text
         assert "torch-lit" in out, out
 
@@ -1705,6 +1710,7 @@ class TestDeferredLookup:
             outs = await asyncio.gather(
                 images.rewrite_prompt("Boss Frey blockiert die Gruppe auf der Brücke"),
                 images.rewrite_prompt("Boss Frey blockiert die zweite Gruppe"))
+            outs = [o[0] for o in outs]
         await window
         turns = sorted(e for e in events
                        if e in ("model-turn-2", "model-turn-4"))
@@ -1723,7 +1729,7 @@ class TestDeferredLookup:
         monkeypatch.setattr(images, "_chat_client", lambda: self._client(
             events, [self._plan(*self._BOSS), self._plan(*self._BOSS_FIXED)]))
         with caplog.at_level(logging.INFO, logger="bot.bot_core.images"):
-            out = await images.rewrite_prompt("Boss Frey blockiert die Gruppe")
+            out = await _one("Boss Frey blockiert die Gruppe")
         assert "the card is painting, so the lookup waits" not in caplog.text
         assert not backend._gen_lock.locked()
         assert "torch-lit" in out, out
@@ -1772,7 +1778,7 @@ class TestRewriteLoopCaps:
     async def test_the_plan_path_states_its_own_wall_clock(self, monkeypatch):
         seen = self._spy(monkeypatch, [self._plan(
             "Romi stirs a pot by the fire", [{"name": "Romi", "pose": "stirring"}])])
-        out = await images.rewrite_prompt("Romi stirring a pot")
+        out = await _one("Romi stirring a pot")
         assert "Romi" in out
         assert seen, "the plan path ran no agent loop"
         # (This plan earns a composer finding, so the correction pass runs too —
@@ -1789,7 +1795,7 @@ class TestRewriteLoopCaps:
             self._plan("Boss Frey blocks the party on the torch-lit Old Bridge",
                        [{"name": "Boss Frey", "pose": "brandishing an axe"}]),
         ])
-        out = await images.rewrite_prompt("Boss Frey blocks the Old Bridge")
+        out = await _one("Boss Frey blocks the Old Bridge")
         assert "Boss Frey" in out
         assert len(seen) == 2, "the correction pass did not run"
         assert all(k["budget_seconds"] == images.IMAGE_REWRITE_AGENT_BUDGET_SECONDS
@@ -1805,7 +1811,7 @@ class TestRewriteLoopCaps:
         monkeypatch.setattr(images, "_rewrite_composed", no_plan)
         monkeypatch.setattr(images, "_chat_client", lambda: MagicMock())
         with pytest.raises(images.ImageGenError, match="no plan"):
-            await images.rewrite_prompt("a cleric kneeling by a shrine")
+            await _one("a cleric kneeling by a shrine")
         assert await images.prepare_prompt("a cleric kneeling by a shrine") ==             "a cleric kneeling by a shrine"
 
     def test_the_image_budget_is_not_the_chat_budget(self):
@@ -1897,7 +1903,6 @@ Hedge (hedgehog), Monk.
         composed = image_prompt.compose_prompt(
             plan, anchors, "cinematic fantasy illustration",
             foreground=profile.foreground_figures,
-            max_clauses_per_figure=profile.clauses_per_figure,
             budget_kwargs=images._budget_kwargs(profile),
             world_rule=profile.world_rule, read_paths=[self._OPENED],
             retrieved="", request_text="boss frey blocks the old bridge")
@@ -1925,21 +1930,6 @@ Hedge (hedgehog), Monk.
             anchors=self._anchors(monkeypatch, tmp_path),
             profile=prompt_profile.load(), text="boss frey blocks the bridge")
 
-    async def test_a_correction_that_only_thins_a_figure_is_not_the_one_painted(
-            self, monkeypatch, tmp_path, caplog):
-        monkeypatch.setattr(images, "IMAGE_CODE_CORRECTIONS", True)   # the arbitration
-        anchors = self._anchors(monkeypatch, tmp_path)
-        plan, composed = self._compose(anchors, "a bandit chief in a coat")
-        codes = [f.code for f in composed.findings]
-        assert codes == ["figure_thin_line"], codes      # the setup, not the claim
-        # The correction answers with the same characters and the same one open
-        # finding — it just says LESS about the one figure that was already thin.
-        caplog.set_level(logging.WARNING)
-        out, _ = await self._correct(monkeypatch, tmp_path, composed, plan,
-                                     self._answer("a bandit"))
-        assert "bandit chief in a coat" in out.prompt, "the first plan's figure survived"
-        assert any("thinned the smallest figure block" in m for m in caplog.messages), \
-            caplog.messages
 
     async def test_a_correction_that_actually_thickens_the_thin_figure_wins(
             self, monkeypatch, tmp_path):
@@ -2001,7 +1991,8 @@ class TestDryRunLength:
         assert len(long_prompt) > DISCORD_MSG_LIMIT
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value=long_prompt))
+        monkeypatch.setattr(cmd, "prepare_frames",
+                            AsyncMock(return_value=[long_prompt]))
 
         inter = MagicMock()
         inter.response.defer = AsyncMock()
@@ -2038,7 +2029,8 @@ class TestDryRunLength:
 
         short_prompt = "\n\n".join(self._PARAS[:4])
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value=short_prompt))
+        monkeypatch.setattr(cmd, "prepare_frames",
+                            AsyncMock(return_value=[short_prompt]))
 
         inter = MagicMock()
         inter.response.defer = AsyncMock()

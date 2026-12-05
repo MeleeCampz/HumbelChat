@@ -370,17 +370,28 @@ async def _run_highlights(
     #    back empty: dropping it from `prompts` and zipping the results back
     #    onto `moments` (the old shape) shifted every later image onto the wrong
     #    title, the wrong caption and the wrong archive number (P5 §2).
+    #    A cast past the frame ceiling comes back as SEVERAL prompts for one
+    #    moment (1/2, 2/2); each becomes its own entry so the caption, archive
+    #    number and failure line stay attached to the right picture.
     prepared: list[tuple[int, dict[str, str], str, image_records.ImageRecord]] = []
     for index, moment in enumerate(moments, 1):
-        text = (f"{moment['title']}\n{moment['scene']}" if moment["title"] else moment["scene"]).strip()
+        head = moment["title"]
+        text = (f"{head}\n{moment['scene']}" if head else moment["scene"]).strip()
         channel = ((guild_id, channel_id)
                    if guild_id is not None and channel_id is not None else None)
         record = image_records.begin(request=text, source="session", channel=channel)
-        out = await I.prepare_prompt(text, memory_key=(guild_id, channel_id),
-                                     record=record)
-        # rewrite failure degrades to raw text; an EMPTY result is kept as an
-        # empty entry so the delivery loop below still knows which moment it is
-        prepared.append((index, moment, out or "", record))
+        frames = await I.prepare_frames(text, memory_key=(guild_id, channel_id),
+                                        record=record)
+        if not frames:
+            # An empty answer keeps its placeholder entry (see the note above):
+            # dropping the moment shifts every later caption and archive number.
+            frames = [""]
+        for part, frame_prompt in enumerate(frames, 1):
+            label = moment if len(frames) == 1 else {
+                **moment,
+                "title": (f"{moment['title']} ({part}/{len(frames)})"
+                          if moment["title"] else f"frame {part}/{len(frames)}")}
+            prepared.append((index, label, frame_prompt or "", record))
     prompts = [prompt for _, _, prompt, _rec in prepared if prompt]
     if not prompts:
         await _safe_send(chan, f"🎨 The selected moments for **{name}** came out empty — nothing generated.")

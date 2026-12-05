@@ -119,10 +119,9 @@ WORLD_RULE = ("Every figure in this image is an anthropomorphic animal-folk char
 
 
 def _compose(plan, anchors=None, *, budget=100000, foreground=4, rule=WORLD_RULE,
-             retrieved="", request_text="", read_paths=None, clause_cap=0):
+             retrieved="", request_text="", read_paths=None):
     return ip.compose_prompt(plan, anchors or _anchors(), BASE,
                              foreground=foreground,
-                             max_clauses_per_figure=clause_cap,
                              budget_kwargs={"base": 1100, "per_figure": 420,
                                             "hard_cap": budget},
                              world_rule=rule,
@@ -754,15 +753,18 @@ def test_a_tight_budget_cuts_around_the_cast_never_through_it():
                     for n, p, l in _NPCS],
                  palette="moss green, brass", mood="bustling")
     c = _compose(plan, budget=1000)
-    assert len(c.prompt) <= 1000
-    # Including every requested character beats brevity (the repo's own rule).
+    # Including every requested character beats brevity (the repo's own rule), and
+    # since v2 it also beats the character cap: the ladder may empty the decoration
+    # (mood, palette, quirks) and compress the fattest blocks, but every figure
+    # keeps at least its FLOOR — so a prompt that still does not fit is reported as
+    # a crowded frame (the caller splits it) instead of a cast cut short.
     for name in ("Seta Onix", "Colum Bidae", "Trixy Smoldersome", "Marvin",
                  "Romi Stachelpfote", "Benner Seridan", "Lucky", "Hexe Susan"):
         assert name in c.prompt
-    assert c.cuts and all(w.startswith("budget ") for w in c.cuts)
-    # The cut ORDER is declared, not improvised.
-    assert "mood line dropped" in c.cuts[0]
-    assert "clause(s) compressed" in c.cuts[-1]
+    assert c.crowded, c.cuts
+    assert any("too crowded" in w for w in c.warnings), c.warnings
+    assert "mood line dropped" in c.cuts[0], c.cuts
+    assert len(c.block_chars) == 8
     assert "Exactly 8 named figures" in c.prompt
 
 
@@ -777,14 +779,14 @@ def test_compression_spends_the_least_distinctive_clause_first():
                         figures=[ip.Figure("Colum Bidae", "standing")])
     # Budget tight enough to force compression, wide enough that the fixed
     # overhead (style + campaign sentence + count lines) is not what eats it.
-    c = _compose(plan, anchors=anchors, budget=560)
+    c = _compose(plan, anchors=anchors, budget=700)
     assert any("body]" in cut for cut in c.cuts), c.cuts
     assert "clause number 0" not in c.prompt, "the first (least distinctive) goes"
     assert "spell pouch" in c.prompt, "a signature item is the last thing cut"
     assert "Colum Bidae" in c.prompt
 
 
-def test_a_scene_over_the_hard_cap_is_truncated_and_says_so():
+def test_a_scene_over_the_hard_cap_is_not_truncated_through_a_name():
     anchors = {"Colum Bidae": ip.Anchor(
         "Colum Bidae", fields={"body": ", ".join(
             f"a description clause number {i} with several words in it"
@@ -792,10 +794,13 @@ def test_a_scene_over_the_hard_cap_is_truncated_and_says_so():
     plan = ip.ImagePlan(scene="Colum stands in a hall",
                         figures=[ip.Figure("Colum Bidae", "standing")])
     # A budget below the irreducible frame (style + scene + count line + tail):
-    # the ladder runs out of compressible parts and says so out loud.
+    # the ladder runs out of compressible parts. Since v2 it does NOT truncate the
+    # prompt — a hard cut mid-sentence is how a prompt ships half a clause — it says
+    # the frame is crowded and leaves the split to the caller.
     c = _compose(plan, anchors=anchors, budget=120)
-    assert len(c.prompt) <= 120
-    assert any("hard-truncated" in w for w in c.warnings)
+    assert c.crowded, c.warnings
+    assert any("too crowded" in w for w in c.warnings), c.warnings
+    assert c.prompt.rstrip().endswith("watermarks."), c.prompt[-80:]
 
 
 def test_budget_is_computed_after_dedupe():
@@ -1651,37 +1656,8 @@ def test_a_composed_scene_over_the_cap_reports_the_clause_it_dropped():
     assert kept in c.prompt and "with his pot hook" not in c.prompt
 
 
-def test_the_clause_cap_empties_the_fattest_block_before_touching_a_thin_one():
-    """Equal treatment, measured: 8/8 at 587 tokens and 12/12 at 810 (the ceiling
-    ladder) versus a shipped prompt that spent 124 tokens on Bubo and 16 on Benner."""
-    fat = ip.Anchor("Colum Bidae", fields={
-        "species": "a small blue tit with amber eyes",
-        "body": ", ".join(f"a body clause number {i} of nine here" for i in range(9)),
-        "outfit": ", ".join(f"an outfit clause number {i}" for i in range(5)),
-        "signature": "a small leather spell pouch with bone clasps"})
-    thin = ip.Anchor("Marvin", fields={
-        "species": "a hedgehog cook", "look": "stocky, flour-dusted",
-        "signature": "a battered pot hook"})
-    anchors = {"Colum Bidae": fat, "Marvin": thin}
-    plan = ip.ImagePlan(scene="A bridge at dusk",
-                        figures=[ip.Figure("Colum Bidae", "hovering"),
-                                 ip.Figure("Marvin", "cooking")])
-    capped = _compose(plan, anchors=anchors, budget=700, clause_cap=4)
-    uncapped = _compose(plan, anchors=anchors, budget=700, clause_cap=0)
-    fat_cuts = sum(1 for w in capped.cuts if "Colum Bidae" in w)
-    thin_cuts = sum(1 for w in uncapped.cuts if "Marvin" in w)
-    clause_cuts = [w for w in capped.cuts if "[body]" in w or "[outfit]" in w]
-    assert fat_cuts, capped.cuts
-    assert clause_cuts and all("Colum Bidae" in w for w in clause_cuts), capped.cuts
-    assert thin_cuts, uncapped.cuts       # the old ladder reached into the thin block
-    assert "spell pouch" in capped.prompt and "pot hook" in capped.prompt
-    for name in ("Colum Bidae", "Marvin"):
-        assert name in capped.prompt, "the cap balances blocks, it never drops figures"
 
 
-def test_the_clause_cap_defaults_to_today_behaviour():
-    plan = _plan("A bridge at dusk", [{"name": "Marvin", "pose": "cooking"}])
-    assert _compose(plan).prompt == _compose(plan, clause_cap=0).prompt
 
 
 # ── §22: a name the scene mentions and then drops is reported ────────────
@@ -1732,37 +1708,6 @@ def test_the_dangling_name_is_not_the_identity_left_behind_finding():
     assert "identity_left_in_scene" in codes
 
 
-def test_the_clause_cap_never_pays_for_equality_with_an_identity_clause():
-    """Equal treatment must not delete a character to even things out.
-
-    §18: the identity clause is what makes a figure appear. A cap that reached into
-    it would fix a token spread by making a person vanish — the opposite of the rule
-    this module exists for. Tested on both shapes an identity arrives in: an anchored
-    character's `species` line and an unanchored one's plan-written `look`.
-    """
-    fat = ip.Anchor("Colum Bidae", fields={
-        "species": "a small blue tit with amber eyes",
-        "body": ", ".join(f"a body clause number {i} of nine here" for i in range(9)),
-        "face": ", ".join(f"a face clause number {i} of six here" for i in range(6)),
-        "signature": "a small leather spell pouch with bone clasps"})
-    plan = ip.ImagePlan(scene="Colum stands in a hall",
-                        figures=[ip.Figure("Colum Bidae", "standing")])
-    c = _compose(plan, anchors={"Colum Bidae": fat}, budget=100000, clause_cap=3)
-    assert "blue tit" in c.prompt, c.prompt            # identity survived a cap of 3
-    assert any(w.startswith("clause cap 3") for w in c.cuts), c.cuts
-
-    # The same rule for a character the vault has nothing about: the plan's own
-    # `look` is their identity line and the cap may not take it.
-    unanchored = _plan("Boss Grey blocks the bridge",
-                       [{"name": "Boss Grey", "pose": "blocking the crossing",
-                         "look": "a badger-folk bandit chief, scarred snout",
-                         "source": "NPC Codex.md"}], )
-    u = _compose(unanchored, anchors={}, budget=100000, clause_cap=1) if False else \
-        ip.compose_prompt(unanchored, {}, BASE, foreground=4,
-                          budget_kwargs={"base": 1100, "per_figure": 420,
-                                         "hard_cap": 100000},
-                          world_rule=WORLD_RULE, max_clauses_per_figure=1)
-    assert "badger-folk bandit chief" in u.prompt, u.prompt
 
 
 def test_a_sheet_line_written_with_the_pipelines_own_word_still_paints():
@@ -1792,59 +1737,10 @@ def test_a_sheet_line_written_with_the_pipelines_own_word_still_paints():
 
 # ── Unequal treatment across figures (analysis §22.1) ────────────────────
 
-def test_a_figure_far_thinner_than_its_neighbours_is_reported():
-    """Live measurement, 2026-11-25: in both seven-figure scenes the ONE character
-    the renderer left out was the block far thinner than the rest (43 tokens against
-    a 99-token median). The composer cannot write the missing description — it does
-    not know the character — but it can measure the imbalance and hand it back.
-    """
-    c = _compose(_plan("The party confronts a bandit chief on the bridge.",
-                       [{"name": "Seta Onix", "pose": "drawing a bow"},
-                        {"name": "Marvin", "pose": "raising a shield plate"},
-                        {"name": "Boss Frey", "pose": "blocking the way",
-                         "look": "a bandit chief in a fine coat", "source": "x/Notes.md"}]),
-                 _anchors(), read_paths=["x/Notes.md"])
-    thin = [f for f in c.findings if f.code == "figure_thin_line"]
-    assert [f.subject for f in thin] == ["Boss Frey"], [f.as_line() for f in c.findings]
-    # The same number, exposed for a caller that has to compare two candidate plans
-    # (images.py refuses a correction that thins a figure without fixing anything).
-    assert len(c.block_chars) == 3
-    assert ip.thinnest_block(c) == min(c.block_chars)
-    assert c.block_chars[-1] < c.block_chars[0], "the reported figure IS the thin block"
-    assert thin[0].fixable, "the rewrite model is the one that can add the description"
-    assert "characters of description" in thin[0].detail
 
 
-def test_the_balance_check_needs_a_crowd_and_still_fires_on_a_thin_one():
-    # Two named figures: no median to speak of, nothing to report.
-    two = _compose(_plan("Two figures at a forge.",
-                         [{"name": "Marvin", "pose": "holding a lens"},
-                          {"name": "Boss Frey", "pose": "waiting",
-                           "look": "a bandit chief", "source": "x/Notes.md"}]),
-                   _anchors(), read_paths=["x/Notes.md"])
-    assert not [f for f in two.findings if f.code == "figure_thin_line"]
-    # Three figures with nothing to compare against each other: still silent.
-    even = _compose(_plan("Three of the party at the bridge.",
-                          [{"name": "Seta Onix", "pose": "drawing a bow"},
-                           {"name": "Marvin", "pose": "raising a shield plate"},
-                           {"name": "Trixy Smoldersome", "pose": "levelling a pistol"}]),
-                    _anchors())
-    assert not [f for f in even.findings if f.code == "figure_thin_line"], \
-        [f.as_line() for f in even.findings]
 
 
-def test_the_balance_report_reads_the_painted_shape_not_a_cap_that_made_it():
-    """The cap is a budget tool and the balance report reads what is PAINTED: a cap
-    that trims every figure to the same clause count must not manufacture a complaint
-    about figures being described unequally (measured on the live cap-8 arms, which
-    came out 65–91 tokens per figure against an 80-token median — unequal, not thin)."""
-    c = _compose(_plan("The party confronts a bandit chief on the bridge.",
-                       [{"name": "Seta Onix", "pose": "drawing a bow"},
-                        {"name": "Marvin", "pose": "raising a shield plate"},
-                        {"name": "Trixy Smoldersome", "pose": "levelling a pistol"}]),
-                 _anchors(), clause_cap=2)
-    assert not [f for f in c.findings if f.code == "figure_thin_line"], \
-        [f.as_line() for f in c.findings]
 
 # ── v2 step 6: the scene sentence is written by code, from typed fields.
 
@@ -1926,3 +1822,45 @@ def test_a_legacy_scene_sentence_still_parses_and_is_painted_verbatim():
     assert plan is not None and not plan.setting.typed()
     assert ip.render_scene(plan) == "Boss Frey blocks the bridge"
     assert "Boss Frey blocks the bridge." in _compose(plan).prompt
+
+# ── v2 step 7: frames — a cast past the measured ceiling is painted as 1/2, 2/2.
+
+def _eight_figures():
+    names = [f"Villager {i}" for i in range(8)]
+    data = {"setting": {"place": "on a crowded market square", "time": "at dusk"},
+            "beats": [{"who": n, "verb": "argues", "object": "about the price",
+                       "manner": "loudly"} for n in names],
+            "figures": [{"name": n, "pose": "arguing over a price"} for n in names]}
+    block = "<image_plan>" + json.dumps(data) + "</image_plan>"
+    plan = ip.extract_plan(block)
+    assert plan is not None
+    return plan
+
+
+def test_a_cast_under_the_threshold_is_one_frame(monkeypatch):
+    from bot_core import prompt_profile
+    profile = prompt_profile.load()
+    plan = _eight_figures()
+    frames = ip.frames_for(plan, profile.__class__(
+        **{**profile.__dict__, "frame_split_at": 0}))
+    assert len(frames) == 1 and frames[0][0] is plan
+
+
+def test_a_cast_over_the_threshold_splits_into_captioned_frames():
+    from bot_core import prompt_profile
+    profile = prompt_profile.load()
+    plan = _eight_figures()
+    split = ip.frames_for(plan, profile.__class__(
+        **{**profile.__dict__, "frame_split_at": 4}))
+    assert len(split) == 2
+    assert [cap for _p, cap in split] == ["1/2", "2/2"]
+    # Every figure is in exactly one frame, and no beat follows a figure into a
+    # frame it is not in.
+    painted = [f.name for p, _c in split for f in p.figures]
+    assert sorted(painted) == sorted(f.name for f in plan.figures)
+    for frame, _cap in split:
+        names = {f.name for f in frame.figures}
+        assert {b.who for b in frame.beats} <= names
+    # Scene furniture belongs to the frame that opens the scene, not to both.
+    assert ip.frames_for(plan, profile.__class__(
+        **{**profile.__dict__, "frame_split_at": 4}))[1][0].entities == []

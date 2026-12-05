@@ -25,7 +25,7 @@ def _profile(style: str = "A painted storybook scene.") -> prompt_profile.Profil
     return prompt_profile.Profile(
         style=style, world_rule="", negative_prompt="", party_sheet="",
         base_chars=1100, chars_per_figure=420, max_chars=3600, foreground_figures=4,
-        source="<test>", clauses_per_figure=0, warnings=())
+        source="<test>", min_figure_chars=300, frame_split_at=0, warnings=())
 
 
 PLAN = {"scene": "On an old bridge, Seta Onix draws her bow.",

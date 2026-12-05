@@ -289,8 +289,21 @@ IMAGE_PROMPT_FOREGROUND_FIGURES: int = _safe_int(
 # that spends 124 tokens on one character and 16 on the next is what the shipped
 # ladder produces, and the ceiling ladder — every character treated the same —
 # painted 8/8 and 12/12 (analysis §22). Off until the A/B measures a number.
-IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE: int = _safe_int(
-    os.getenv("IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE"), 0)
+#: The per-figure FLOOR: the budget ladder may not cut a character's block below
+#: this. Measured (analysis §22.1): the figure the renderer leaves out is the THIN
+#: one, and the old ladder reached its cap by shaving those same thin blocks. A cast
+#: whose floor no longer fits under IMAGE_PROMPT_MAX_CHARS is too crowded for one
+#: frame — that is what IMAGE_PROMPT_FRAME_SPLIT_AT is for.
+IMAGE_PROMPT_MIN_FIGURE_CHARS: int = _safe_int(
+    os.getenv("IMAGE_PROMPT_MIN_FIGURE_CHARS"), 300)
+
+#: Frame split: when a plan names MORE figures than this, the same request is painted
+#: as multi frames (1/2, 2/2) in ONE image-mode window instead of one crowded prompt.
+#: 0 = off. The number is a measurement (step 12 of the v2 plan: arms 5/6/7/8), not a
+#: guess: 6/6 and 7/7 painted twice on 2026-12-05, while §17's clean runs painted 8/8
+#: and 12/12 with ~50-70 tokens per figure.
+IMAGE_PROMPT_FRAME_SPLIT_AT: int = _safe_int(
+    os.getenv("IMAGE_PROMPT_FRAME_SPLIT_AT"), 0)
 
 # Correction switch (analysis §24–§25). SHIPPED DEFAULT: OFF — decided 2026-11-26 after
 # 10 requests were rewritten and painted both ways: the corrected arm painted 38 of its 41

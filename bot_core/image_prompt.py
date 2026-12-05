@@ -161,6 +161,14 @@ _MAX_LOOK_WORDS = 25
 _BASE_CHARS = 1100        # style + scene + count + tail, measured
 _CHARS_PER_FIGURE = 420   # one anchor's worth of identity
 _HARD_CAP = 3600          # the size the current pipeline has always held
+# The per-figure FLOOR: what one character's block must be allowed to say even when
+# the scene runs long. Measured shape (21 live compositions, 2026-12-05): the figure
+# the renderer skips is the thin one — 64 chars against a 550 median — and the old
+# ladder reached the cap by shaving the same thin blocks it then reported as thin.
+# So the ladder may not cut a figure below this; when everything is at the floor and
+# the prompt still does not fit, the frame is too crowded for one image (frame split,
+# `IMAGE_PROMPT_FRAME_SPLIT_AT`) and the ladder says so instead of truncating.
+_MIN_FIGURE_CHARS = 300
 
 
 def _norm(text: str) -> str:
@@ -611,9 +619,24 @@ def look_contradiction(figure: Figure, retrieved: str) -> tuple[str, list[str]]:
 
 def prompt_budget(figures: int, *, base: int = _BASE_CHARS,
                   per_figure: int = _CHARS_PER_FIGURE,
-                  hard_cap: int = _HARD_CAP) -> int:
-    """How much prompt one scene of *figures* named characters gets."""
+                  hard_cap: int = _HARD_CAP,
+                  min_figure: int = _MIN_FIGURE_CHARS) -> int:
+    """How much prompt one scene of *figures* named characters gets.
+
+    The floor is not added to the cap — it is the line the LADDER may not cross:
+    below `base + min_figure * figures` the ladder would be cutting characters
+    rather than trimming decoration. When a cast's floor no longer fits under the
+    cap, one image is too crowded for it and the frame is split upstream
+    (`frames_for`, threshold `IMAGE_PROMPT_FRAME_SPLIT_AT`) instead of the budget
+    starving a figure the renderer then leaves out.
+    """
     return min(hard_cap, base + per_figure * max(1, figures))
+
+
+def figure_floor(base: int = _BASE_CHARS,
+                 min_figure: int = _MIN_FIGURE_CHARS) -> int:
+    """What the cast's own lines need, before any decoration is counted."""
+    return base + max(0, min_figure)
 
 
 def _palette_of(text: str) -> set[str]:
@@ -1221,7 +1244,7 @@ FIXABLE_CODES = frozenset({
     "collective_in_entity", "duplicate_mention", "name_spelling",
     "negation_clause", "entity_named_not_painted", "figure_ungrounded",
     "identity_left_in_scene", "name_form",
-    "same_person_listed_twice", "scene_dangling_name", "figure_thin_line",
+    "same_person_listed_twice", "scene_dangling_name",
     "look_contradicted", "name_ambiguous",
 })
 
@@ -1705,6 +1728,9 @@ class Composed:
     figures: int
     foreground: int
     cuts: list[str] = field(default_factory=list)
+    #: True when every figure is at its floor and the prompt still exceeds the cap:
+    #: the frame carries more cast than one image can hold (the caller splits it).
+    crowded: bool = False
     warnings: list[str] = field(default_factory=list)
     # The figures actually painted, in prompt order. `figures` is a COUNT, so a
     # caller that needs to know WHICH characters ended up in the frame (images.py
@@ -1914,30 +1940,6 @@ def _strip_pipeline_label(clause: str, who: str, warnings: list[str]) -> str:
 # lost the character. What the batch did paint was an antagonist the vault describes as a
 # BODY, against one it describes only as clothing. This report names the figure at risk;
 # only the notes can save it.
-_THIN_LINE_MIN_FIGURES = 3
-_THIN_LINE_RATIO = 0.6
-
-
-def _thin_line_findings(r: "_Render") -> list[Finding]:
-    """Report a figure described far less than the others in the same image."""
-    texts = [_figure_text(fr, r.protect) for fr in r.figures]
-    if len(texts) < _THIN_LINE_MIN_FIGURES:
-        return []
-    lengths = sorted(len(t) for t in texts)
-    median = lengths[len(lengths) // 2]
-    if median <= 0:
-        return []
-    return [
-        Finding("figure_thin_line", fr.name,
-                f"this figure gets {len(t)} characters of description while the "
-                f"others in the same image average {median}; in a crowded image the "
-                "thinnest figure is the one the renderer leaves out — give it the "
-                "same weight, saying only what the notes you opened actually say")
-        for fr, t in zip(r.figures, texts)
-        if len(t) < _THIN_LINE_RATIO * median
-    ]
-
-
 def _figure_text(fr: _FigureRender, protect: set[str]) -> str:
     """One figure's block: what it IS, then what it is DOING, then the rest.
 
@@ -1982,6 +1984,43 @@ def _render_text(r: _Render) -> str:
 
 # A name the plan hid in `entities` is still a character in the frame.
 # A name the scene only ever mentions after one of these is a place, not an actor.
+
+
+def frames_for(plan: ImagePlan, profile: Any)         -> list[tuple[ImagePlan, str]]:
+    """Split a big cast into frames — `[(plan, caption)]`, or one frame.
+
+    A diffusion model paints a handful of characters per frame; the analysis' clean
+    runs painted 8/8 and 12/12 with ~50-70 tokens per figure, while crowded live
+    prompts lost one. Past the measured ceiling (`IMAGE_PROMPT_FRAME_SPLIT_AT`,
+    `frame_split_at` in the profile) the same request is painted as several frames in
+    ONE image-mode window instead of one crowded prompt, each with a caption for the
+    progress message ("1/2"). The threshold is a measurement (v2 step 12), never a
+    constant guessed here; 0 = off and every plan is one frame.
+    """
+    limit = profile.frame_split_at
+    total = len(plan.figures)
+    if limit <= 0 or total <= limit:
+        return [(plan, "")]
+    count = -(-total // limit)                 # ceil: balanced chunks
+    size = -(-total // count)
+    figures = list(plan.figures)
+    chunks = [figures[i:i + size] for i in range(0, total, size)]
+    out: list[tuple[ImagePlan, str]] = []
+    for idx, chunk in enumerate(chunks, 1):
+        names = {_norm(f.name) for f in chunk}
+        beats = [b for b in plan.beats
+                 if not b.who or _norm(b.who) in names
+                 or any(_norm(b.who) == n or _norm(b.who).startswith(n + " ")
+                        for n in names)]
+        frame = ImagePlan(
+            scene=plan.scene, setting=plan.setting, beats=beats, figures=chunk,
+            # Scene furniture and creatures belong to the frame that opens the scene;
+            # repeating them in every panel is how a second image paints the same
+            # monster twice.
+            entities=list(plan.entities) if idx == 1 else [],
+            lighting=plan.lighting, palette=plan.palette, mood=plan.mood)
+        out.append((frame, f"{idx}/{len(chunks)}"))
+    return out
 
 
 def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]]:
@@ -2037,7 +2076,7 @@ def compose_prompt(
     retrieved: str = "",
     request_text: str = "",
     world_rule: str = "",
-    max_clauses_per_figure: int = 0,
+
     enforce: bool = True,
 ) -> Composed:
     """Assemble the final prompt from the plan + the vault anchors.
@@ -2350,96 +2389,48 @@ def compose_prompt(
                 - 2 * len(pal & shared) + _FIELD_WEIGHT.get(field, 0)
                 - (6 if background else 0))
 
-    # `max_clauses_per_figure` (0 = off) is EQUAL TREATMENT, applied before the
-    # budget ladder and independently of it: while a figure is holding more clauses
-    # than the cap, its LEAST DISTINCTIVE clause comes out, even when the total
-    # budget is already met. Measured against the clean ceiling-ladder runs (§17),
-    # which gave every character the same treatment and painted 8/8 at 587 tokens
-    # and 12/12 at 810 (~50-70 tokens per figure), against the two live 2026-11-24
-    # prompts that ran 93-124 tokens per figure and both dropped figures (§22).
-    #
-    # It is a CEILING on description, never on characters: the cap takes clauses out
-    # of the fattest blocks and has nothing to say about who is in the image.
-    cap = max(0, max_clauses_per_figure)
-    cap_notes: list[str] = []
-    if cap:
-        while True:
-            over = [(fi, fr) for fi, fr in enumerate(r.figures)
-                    if sum(len(c) for c in fr.fields.values()) > cap]
-            if not over:
-                break
-            best: tuple[int, int, str] | None = None
-            for fi, fr in over:
-                background = fi >= front_n
-                for field, clauses in fr.fields.items():
-                    # The same rule as the budget ladder, for the same reason (§18):
-                    # the identity clause is what makes a figure exist in the render.
-                    # A cap that cut it would fix a spread by deleting a character.
-                    if field in _IDENTITY_FIELDS:
-                        continue
-                    for ci, clause in enumerate(clauses):
-                        sc = score(field, clause, background)
-                        if best is None or sc < best[0]:
-                            best = (sc, fi, field)
-            if best is None:
-                break
-            _, fi, field = best
-            fr = r.figures[fi]
-            # `cut`, not `gone`: earlier in this function `gone` is the second half of
-            # `_trim_scene(...)`'s pair (a list of scene clauses), and reusing the name
-            # for one popped clause is what made mypy read `fr.fields[field].pop(0)` as
-            # assigning a str to a list[str] (P14 §E).
-            snipped = fr.fields[field].pop(0)
-            if not fr.fields[field]:
-                del fr.fields[field]
-            cap_notes.append(f"{fr.name} [{field}] {snipped!r}")
-            prompt = _render_text(r)
-        if cap_notes:
-            cut(f"clause cap {cap}: {len(cap_notes)} clause(s) taken out of the most "
-                f"heavily described figures before the budget was asked — every "
-                f"character is described, none twice as hard — "
-                f"{', '.join(cap_notes)}")
+    # The ladder compresses CLAUSES, never characters, and never below the floor: a
+    # figure whose block already says less than the floor is skipped, because the thin
+    # block is the one the renderer leaves out (analysis §22.1) — shaving it was how
+    # the old ladder created the thin line it then reported. When nothing is left to
+    # cut, the frame holds more cast than one image can carry: that is a SPLIT
+    # decision (`frames_for`), reported here rather than fixed by starving a figure.
+    floor = (budget_kwargs or {}).get("min_figure", _MIN_FIGURE_CHARS)
 
     dropped_notes: list[str] = []
     # Pass 1 may not touch an identity clause; pass 2 exists so the ladder can
     # still finish instead of hard-truncating a sentence mid-name.
-    #
-    # `max_clauses_per_figure` (0 = off) adds a FAIRNESS pass before the global
-    # one: while the budget is over and some figure is holding more clauses than
-    # the cap, the least distinctive clause comes out of THAT figure. Measured
-    # against the ceiling ladder, which gave every character the same treatment
-    # and painted 8/8 at 587 tokens and 12/12 at 810, against the shipped
-    # prompts' 17-clause block next to a 2-clause one (§22).
-    cap = max(0, max_clauses_per_figure)
+    crowded = False
     for allow_identity_cut in (False, True):
-        for over_cap_only in ((True, False) if cap else (False,)):
-            while len(prompt) > budget:
-                # `cheapest`, not another `best`: this loop's winner carries a clause
-                # INDEX (4-tuple) and the spread-balancing loop above has a 3-tuple
-                # `best` in the same function scope — two shapes on one name is what mypy
-                # read as "Need more than 3 values to unpack" (P14 §E).
-                cheapest: tuple[int, int, str, int] | None = None   # score, fig, field, idx
-                for fi, fr in enumerate(r.figures):
-                    if over_cap_only and sum(len(c) for c in fr.fields.values()) <= cap:
+        while len(prompt) > budget:
+            # `cheapest`, not another `best`: this loop's winner carries a clause
+            # INDEX (4-tuple) and the spread-balancing loop above has a 3-tuple
+            # `best` in the same function scope — two shapes on one name is what mypy
+            # read as "Need more than 3 values to unpack" (P14 §E).
+            cheapest: tuple[int, int, str, int] | None = None   # score, fig, field, idx
+            for fi, fr in enumerate(r.figures):
+                # At or below the floor: this block is the thin one, and cutting
+                # it is what costs a figure (rendered length, not clause count).
+                if len(_figure_text(fr, r.protect)) <= floor:
+                    continue
+                background = fi >= front_n
+                for fname, clauses in fr.fields.items():
+                    if (fname in _IDENTITY_FIELDS
+                            and not allow_identity_cut):
                         continue
-                    background = fi >= front_n
-                    for field, clauses in fr.fields.items():
-                        if (field in _IDENTITY_FIELDS
-                                and not allow_identity_cut):
-                            continue
-                        for ci, clause in enumerate(clauses):
-                            sc = score(field, clause, background)
-                            if cheapest is None or sc < cheapest[0]:
-                                cheapest = (sc, fi, field, ci)
-                if cheapest is None:
-                    break
-                _, fi, field, ci = cheapest
-                fr = r.figures[fi]
-                snipped = fr.fields[field].pop(ci)
-                if not fr.fields[field]:
-                    del fr.fields[field]
-                dropped_notes.append(f"{fr.name} [{field}] {snipped!r}")
-                prompt = _render_text(r)
+                    for ci, clause in enumerate(clauses):
+                        sc = score(fname, clause, background)
+                        if cheapest is None or sc < cheapest[0]:
+                            cheapest = (sc, fi, fname, ci)
+            if cheapest is None:
+                break
+            _, fi, field, ci = cheapest
+            fr = r.figures[fi]
+            snipped = fr.fields[field].pop(ci)
+            if not fr.fields[field]:
+                del fr.fields[field]
+            dropped_notes.append(f"{fr.name} [{field}] {snipped!r}")
+            prompt = _render_text(r)
 
     if dropped_notes and len(prompt) <= budget:
         cut(f"budget {budget}: {len(dropped_notes)} least-distinctive clause(s) "
@@ -2449,9 +2440,12 @@ def compose_prompt(
         r.lighting = ""
         cut(f"budget {budget}: lighting line dropped")
     if len(prompt) > budget:
-        prompt = prompt[:budget].rsplit(" ", 1)[0]
-        warnings.append(f"budget {budget}: prompt hard-truncated — this scene "
-                        "asks for more figures than one image can hold")
+        # Nothing left that may be cut without starving a figure: the frame carries
+        # more cast than one image can hold. The fix is a frame split, not a shave.
+        crowded = True
+        warnings.append(f"budget {budget}: the frame is too crowded for one image "
+                        "with every figure at its floor — split the cast into frames "
+                        "(IMAGE_PROMPT_FRAME_SPLIT_AT) instead of cutting a figure")
 
     # ── Unequal treatment, measured on the shape that actually gets painted.
     # The 2026-11-25 sample batch (analysis §22.1): in the two seven-figure scenes
@@ -2460,15 +2454,14 @@ def compose_prompt(
     # LAST, in both the shipped arm and the clause-cap arm. The fix is not to shave
     # the others (that arm lost a party member too); it is to tell the rewrite model
     # that this line is under-weighted and let it say more, from what it read.
-    findings.extend(_thin_line_findings(r))
     block_chars = tuple(len(_figure_text(fr, r.protect)) for fr in r.figures)
 
     if shared:
         log.debug("shared palette tokens in this scene: %s", ", ".join(sorted(shared)))
     cuts = list(scene_cuts) + [w for w in warnings
-                               if w.startswith(("budget ", "clause cap "))]
+                               if w.startswith("budget ")]
     return Composed(prompt=prompt, figures=count, foreground=front_n,
-                    cuts=cuts, warnings=warnings, findings=findings,
+                    cuts=cuts, crowded=crowded, warnings=warnings, findings=findings,
                     block_chars=block_chars,
                     cast=[f for f, _ in resolved if f.name],
                     ungrounded=ungrounded, invented=invented)

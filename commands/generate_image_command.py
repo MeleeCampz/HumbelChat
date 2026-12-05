@@ -29,8 +29,9 @@ from bot_core.images import (
     ImageGenError,
     OpenAIError,
     generate_image,
+    generate_images,
     image_gen_configured,
-    prepare_prompt,
+    prepare_frames,
     resolve_size,
 )
 from config.settings import IMAGE_DEFAULT_SIZE
@@ -199,16 +200,17 @@ async def handle_generate_image_command(
                else None)
     record = image_records.begin(
         request=prompt, source="slash", channel=channel, model="")
-    final_prompt = await prepare_prompt(
+    frames = await prepare_frames(
         prompt, raw=raw,
         memory_key=(interaction.guild_id, interaction.channel_id),
         on_phase=_prep_phase, record=record)
+    final_prompt = frames[0]
 
     # Dry run (#65b): show exactly what would be sent — no mode switch, no image.
     if dry_run:
-        log.info("dry-run: returning final prompt without generating (%d chars)",
-                 len(final_prompt))
-        await _send_dry_run_prompt(interaction, final_prompt)
+        log.info("dry-run: returning %d final prompt(s) without generating (%d chars)",
+                 len(frames), sum(len(f) for f in frames))
+        await _send_dry_run_prompt(interaction, "\n\n".join(frames))
         await _cleanup()
         return
 
@@ -226,8 +228,22 @@ async def handle_generate_image_command(
         return None
 
     try:
-        png = await generate_image(final_prompt, size=side, on_phase=_phase,
-                                   record=record)
+        if len(frames) == 1:
+            png = await generate_image(final_prompt, size=side, on_phase=_phase,
+                                       record=record)
+            painted = [png]
+        else:
+            # A big cast is painted as frames in ONE image-mode window: the split is
+            # the composer's decision (`frames_for`), and switching the card once per
+            # frame would cost a restore and a reload between panels.
+            await _progress(f"🖌️ Painting {len(frames)} frames in one window…")
+            results = await generate_images(frames, size=side, on_phase=_phase,
+                                            records=[record] * len(frames))
+            errors = [r for r in results if isinstance(r, BaseException)]
+            painted = [r for r in results if not isinstance(r, BaseException)]
+            if not painted:
+                raise ImageGenError(str(errors[0]) if errors else "no frames painted")
+            png = painted[0]
     except ImageGenError as e:
         log.error("image generation failed: %s", e, exc_info=True)
         await _fail(f"⚠️ Image generation failed: {cd.error_phrase(e, own=True)} "
@@ -246,11 +262,14 @@ async def handle_generate_image_command(
     preview = prompt[:_PROMPT_PREVIEW_CHARS]
     if len(prompt) > _PROMPT_PREVIEW_CHARS:
         preview += "…"
-    filename = f"image-{int(time.time())}.png"
-    file = discord.File(io.BytesIO(png), filename=filename)
-    # Final answer IN PLACE on the progress message (text + image together).
+    if len(painted) > 1:
+        preview += f" ({len(painted)} frames)"
+    stamp = int(time.time())
+    files = [discord.File(io.BytesIO(blob), filename=f"image-{stamp}-{i + 1}.png")
+             for i, blob in enumerate(painted)]
+    # Final answer IN PLACE on the progress message (text + images together).
     try:
-        await progress_msg.edit(content=f"🎨 {preview}", attachments=[file])
+        await progress_msg.edit(content=f"🎨 {preview}", attachments=files)
     except Exception as exc:  # noqa: BLE001 — degrade to a fresh message
         # The usual reason this edit dies is the interaction's webhook token
         # (15 min from the INTERACTION): a rewrite that waited on the previous
@@ -261,7 +280,7 @@ async def handle_generate_image_command(
         log.warning("final in-place edit failed (%s) — posting the finished image as a channel message", exc)
         from bot_core.channel_delivery import post_outside_interaction
         if await post_outside_interaction(interaction, f"🎨 {preview}",
-                                          label="/image", file=file):
+                                          label="/image", files=files):
             # The progress placeholder now says "Painting…" above the answer that
             # already landed underneath it — retire it.
             await _cleanup()

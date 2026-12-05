@@ -851,7 +851,7 @@ class TestImageFailureDelivery:
         from bot_core.images import ImageGenError
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=ImageGenError("Studio unreachable")))
 
         ix = self._expired_interaction()
@@ -866,7 +866,7 @@ class TestImageFailureDelivery:
         from bot_core.images import ImageGenError
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=ImageGenError("Studio unreachable")))
 
         ix = self._expired_interaction()
@@ -885,7 +885,7 @@ class TestImageFailureDelivery:
                 return "400 bad request: body={'api_key': 'sekret'}"
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "generate_image", AsyncMock(side_effect=_Backend()))
 
         ix = make_ix(response_done=True)
@@ -928,7 +928,7 @@ class TestImageFailureDeliveryLastResort:
         from bot_core.images import ImageGenError
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "generate_image",
                             AsyncMock(side_effect=ImageGenError("Studio unreachable")))
 
@@ -947,7 +947,7 @@ class TestImageFailureDeliveryLastResort:
         from bot_core.images import ImageGenError
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "generate_image",
                             AsyncMock(side_effect=ImageGenError("Studio unreachable")))
 
@@ -966,7 +966,8 @@ class TestImageFailureDeliveryLastResort:
         import commands.generate_image_command as cmd
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="p" * 400))
+        monkeypatch.setattr(cmd, "prepare_frames",
+                            AsyncMock(return_value=["p" * 400]))
 
         ix = make_ix(response_done=False)
         await cmd.handle_generate_image_command(ix, prompt="x" * 500, dry_run=True)
@@ -983,7 +984,7 @@ class TestImageFailureDeliveryLastResort:
         import commands.generate_image_command as cmd
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "resolve_size", lambda *a, **kw: 1024)  # called positionally
         monkeypatch.setattr(cmd, "generate_image", AsyncMock(return_value=_PNG))
 
@@ -1008,7 +1009,7 @@ class TestImageFailureDeliveryLastResort:
         import commands.generate_image_command as cmd
 
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
-        monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="a painted scene"))
+        monkeypatch.setattr(cmd, "prepare_frames", AsyncMock(return_value=["a painted scene"]))
         monkeypatch.setattr(cmd, "resolve_size", lambda *a, **kw: 1024)  # called positionally
         monkeypatch.setattr(cmd, "generate_image", AsyncMock(return_value=_PNG))
 

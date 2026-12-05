@@ -483,7 +483,7 @@ async def main(verbose: bool) -> int:
     card = Card()
     card.install(mp)
     model = with_chat(mp, [PLAN_COLLECTIVE, PLAN_SETA])
-    out = await I.rewrite_prompt("die ganze Gruppe stellt sich Boss Frey")
+    out = (await I.rewrite_prompt("die ganze Gruppe stellt sich Boss Frey"))[0]
     joined = "\n".join(model.users)
     rep.check("a collective subject is reported back as a finding",
               "collective_subject" in joined, joined[-120:].replace("\n", " "))

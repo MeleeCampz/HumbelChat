@@ -120,7 +120,7 @@ ZERO_MEANS_OFF = [
     ("RAG_SIDECAR_CIRCUIT_COOLDOWN_S", "RAG_SIDECAR_CIRCUIT_COOLDOWN_S"),
     ("RERANK_MAX_CHARS", "RERANK_MAX_CHARS"),
     ("SUMMARY_CALL_MAX_TOKENS", "SUMMARY_CALL_MAX_TOKENS"),
-    ("IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE", "IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE"),
+    ("IMAGE_PROMPT_FRAME_SPLIT_AT", "IMAGE_PROMPT_FRAME_SPLIT_AT"),
     # P4: the total wall-clock ceiling on complete_text(). 0 is documented as
     # "no ceiling", so it stays 0 — but a NEGATIVE value is a typo that would
     # silently remove the ceiling, so it is raised to 0 out loud.

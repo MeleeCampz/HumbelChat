@@ -201,6 +201,7 @@ async def send_to_channel(
     channel_id: int,
     content: str,
     file: discord.File | None = None,
+    files: list[discord.File] | None = None,
     allowed_mentions: "discord.AllowedMentions | None" = DEFAULT_ALLOWED_MENTIONS,
 ) -> discord.abc.Messageable:
     """Send ``content`` to ``channel_id`` with a REST fallback.
@@ -624,6 +625,7 @@ async def post_outside_interaction(
     *,
     label: str = "",
     file: discord.File | None = None,
+    files: list[discord.File] | None = None,
 ) -> bool:
     """Post *text* as an ordinary channel message — no interaction window.
 
@@ -642,7 +644,8 @@ async def post_outside_interaction(
     path of :func:`send_to_channel` for channels missing from the local cache.
 
     Text longer than one message is sent as parts (see :func:`message_parts`);
-    ``file`` rides on the FIRST part, so an attachment is never duplicated.
+    ``file``/``files`` ride on the FIRST part, so an attachment is never
+    duplicated.
 
     NEVER raises and returns False when nothing worked: a delivery helper that
     itself blows up is how a finished answer gets lost twice.  Callers log and
@@ -663,10 +666,16 @@ async def post_outside_interaction(
             landed = 0
             for i, part in enumerate(parts, start=1):
                 try:
-                    if file is None or i > 1:
+                    attach = files if (files and i == 1) else (
+                        [file] if (file is not None and i == 1) else None)
+                    if not attach:
                         await send(part, allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
+                    elif len(attach) == 1:
+                        await send(part, file=attach[0],
+                                   allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
                     else:
-                        await send(part, file=file, allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
+                        await send(part, files=attach,
+                                   allowed_mentions=DEFAULT_ALLOWED_MENTIONS)
                     landed += 1
                 except Exception as e:
                     log.warning("%s: channel.send failed on part %d/%d (%s) — retrying via the REST delivery path",
@@ -704,10 +713,14 @@ async def post_outside_interaction(
     delivered = 0
     for i, part in enumerate(parts, start=1):
         try:
-            if file is None or i > 1:
+            attach = files if (files and i == 1) else (
+                [file] if (file is not None and i == 1) else None)
+            if not attach:
                 await send_to_channel(get_bot(), int(channel_id), part)
+            elif len(attach) == 1:
+                await send_to_channel(get_bot(), int(channel_id), part, file=attach[0])
             else:
-                await send_to_channel(get_bot(), int(channel_id), part, file=file)
+                await send_to_channel(get_bot(), int(channel_id), part, files=attach)
             delivered += 1
         except ChannelNotDeliverableError as e:
             log.error("%s: could not deliver part %d/%d to channel %s — %s",

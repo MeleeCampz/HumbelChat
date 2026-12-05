@@ -189,7 +189,7 @@ class TestWhoTheRequestNamed:
         client = MagicMock()
         client.chat.completions.create = AsyncMock(return_value=resp(plan))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("paint the embossed door of the keep")
+        out = (await images.rewrite_prompt("paint the embossed door of the keep"))[0]
         users = self._users(client)
         assert not any("Search the vault for each one NOW" in u for u in users), \
             "the lookup pass was asked for a name hidden inside 'embossed'"

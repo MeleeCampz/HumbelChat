@@ -30,12 +30,11 @@ Two physical cards, two backends — **never mix them up**:
   `split()[:45]` cut mid-clause and shipped `…grips a gear, Marvin.`, a name with no
   verb, which §17/§18 measure as the shape the renderer skips); a scene sentence the
   MODEL wrote that way is reported as the fixable finding `scene_dangling_name`; and
-  `IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE` (profile `budget: clauses=N`) is the equal-
-  treatment knob — no figure gets more description clauses than the cap, identity
-  clauses never cut — **default 0/off: it is the only mechanism here that deliberately
-  shortens figure blocks, and short figure blocks are what §18/§22.1 correlate with
-  absence. (Painted, the capped arm lost a party member — but an UNCAPPED re-run of the
-  same request lost one too, see the variance note below: single renders decide nothing.)**
+  `IMAGE_PROMPT_MIN_FIGURE_CHARS` is the per-figure FLOOR (the ladder may not cut a
+  block below it — the thin block is the one §22.1 measures the renderer dropping), and
+  `IMAGE_PROMPT_FRAME_SPLIT_AT` is the frame split: a cast past that ceiling is painted
+  as `1/2`, `2/2` frames in ONE image-mode window instead of one crowded prompt.
+  **0 = off; the ceiling is a measurement (v2 step 12, arms 5/6/7/8), not a guess.**
 - **The renderer is stochastic and the rewrite is stochastic**: request 01 painted 7/7
   and, an hour later with no change of shape or cap, 5/6. Never conclude "shape X loses
   figures" from one render of one request — repeat the arms or the finding is noise.

@@ -199,14 +199,14 @@ def _si_patch(monkeypatch, *, prepare_fails: set[int], png: bytes = b"\x89PNG\r\
     async def fake_prepare(text, raw=False, **kw):
         calls.append(("prepare", text))
         idx = sum(1 for c in calls if c[0] == "prepare") - 1
-        return None if idx in prepare_fails else f"REWRITTEN:{text[:12]}"
+        return [] if idx in prepare_fails else [f"REWRITTEN:{text[:12]}"]
 
     async def fake_batch(prompts, size=None, on_phase=None, records=None):
         calls.append(("batch", tuple(prompts)))
         return [png for _ in prompts]
 
     monkeypatch.setattr(si, "_select_moments", fake_select)
-    monkeypatch.setattr(images, "prepare_prompt", fake_prepare)
+    monkeypatch.setattr(images, "prepare_frames", fake_prepare)
     monkeypatch.setattr(images, "generate_images", fake_batch)
     monkeypatch.setattr(si, "SESSION_IMAGES", True)
     monkeypatch.setattr(backend, "IMAGE_MODEL", "unsloth/Qwen-Image-x")

@@ -95,7 +95,7 @@ class TestTheRewriteStageIsWrittenByPreparePrompt:
         async def fake_rewrite(text, memory_key=None, on_phase=None, record=None):
             if record is not None:
                 record.plan = {"scene": "a bridge", "figures": []}
-            return "COMPOSED PROMPT"
+            return ["COMPOSED PROMPT"]
         monkeypatch.setattr(images, "rewrite_prompt", fake_rewrite)
 
         prompt = await images.prepare_prompt("a scene", memory_key=(5, 6))

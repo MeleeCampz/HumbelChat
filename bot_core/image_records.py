@@ -85,6 +85,8 @@ class ImageRecord:
     gathered_context: str = ""                  # raw tool transcript (capped), until step 5
     # ── what the renderer produced ────────────────────────────────────────
     prompt: str = ""
+    #: Every frame's prompt when a big cast was split (1/2, 2/2); `prompt` is the first.
+    frames: list[str] = field(default_factory=list)
     figures: int = 0
     foreground: int = 0
     block_chars: tuple[int, ...] = ()
