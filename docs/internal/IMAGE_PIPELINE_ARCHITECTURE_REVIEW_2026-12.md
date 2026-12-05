@@ -353,3 +353,38 @@ I would start with **step 0** (instrument + replay) because it converts every la
 measurement, and because it is small and independent of the rewrite. Then steps 1–2, which delete
 code without changing what is painted, and only then the typed-scene/typed-budget rewrite with its
 paint batches.
+
+---
+
+## 8. What shipped (2026-12-05, steps 1–12)
+
+The rewrite was implemented in twelve commits on `main`, each with the suite + type gate +
+lint green and the rehearsal run. What follows is what actually happened, in the same
+order as §6, with the numbers the measurement put where the plan had a guess.
+
+| step | shipped | what the measurement said |
+|---|---|---|
+| 1 | 10 requests recorded as the A/B reference batch (`data/image_probes/2026-12-05_v2_baseline/`) | compose 5.9–134 s, paint 11.7–34 s, prompts 828–3 590 chars |
+| 2 | `bot_core/image_records.py` — two JSONL lines per request (rewrite + paint), same id | a live `/image` wrote both lines; records are the replay input |
+| 3 | `scripts/image_replay.py` — re-renders the recorded PLAN through the live composition seam | 10/10 `same` on the baseline: a faithful re-render, not a second composer |
+| 4 | the prose fallback deleted (`prompts/image_rewrite_system.md`, `_rewrite_prose`, the second sheet parser, `_opening_style`) | it had been used 0 times in 21 compositions |
+| 5 | `kb/tools` returns `ToolResult(text, evidence=[Evidence(file, section, text, kind)])`; the composer's provenance comes from it | a search QUERY can no longer become "campaign evidence" about a character (§19's Boss Frey mess) |
+| 6 | typed `setting` + `beats[]`; the renderer writes the scene sentence | the crowd / negation / dangling-name / verb-as-object class is unrepresentable, not reported |
+| 7 | per-figure floor (`IMAGE_PROMPT_MIN_FIGURE_CHARS=300`), clause cap + thin-line finding deleted, frames for big casts | 6/6 and 7/7 painted unsplit, twice each → **split threshold ships at 0 (off)**; the split path itself proven at 4 (2 195 + 1 904-char frames) |
+| 8 | `FINDING_POLICY: code → owner (renderer|model|report)`; `IMAGE_CODE_CORRECTIONS` and its 18 sites deleted | the shipped behaviour was already "off"; there is now one behaviour, and the refinement turn is the only corrector |
+| 9 | the roster block carries name + species + field NAMES (5 091 → 1 445 chars) | system prompt 14 501 → 10 855; the rest is the contract and the campaign's own vault rules, not copied campaign text |
+| 10 | `CardWindow`, `PlanMemory` (bounded, TTL, edit gate), `ProgressReporter` | seven module globals → three objects with reset seams |
+| 11 | `tests/test_image_invariants.py` (14 invariants, each with its measurement) + `tests/golden/*.txt` (2 prompts, `--update-goldens`) | the wording is frozen in two files instead of ~100 per-test assertions |
+| 12 | A/B painted: 28 paints in one window, party arms repeated | both arms painted every named figure in all three repeated party requests; the new arm also paints the named entities (wolves, tents) |
+
+## 9. What remains open (owner decisions, unchanged by the rewrite)
+
+The three questions in §7 are still the owner's:
+
+* **NPC appearance** — paint the guess (current ruling) or invest in retrieval-first typed
+  NPC blocks in the vault so the guess is unnecessary;
+* **latency** — a swap is 33–54 s and the restore 50–105 s; the frames path paints all
+  panels in ONE window, so the cost is per request, not per frame;
+* **plan memory** — now gated by `looks_like_edit` ("nochmal", "ohne", "again but", …),
+  which is the explicit gate the question asked for; an `/image edit_last` affordance is
+  still an open product call.

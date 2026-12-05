@@ -168,6 +168,9 @@ _HARD_CAP = 3600          # the size the current pipeline has always held
 # the prompt still does not fit, the frame is too crowded for one image (frame split,
 # `IMAGE_PROMPT_FRAME_SPLIT_AT`) and the ladder says so instead of truncating.
 _MIN_FIGURE_CHARS = 300
+#: How many extra scene words a typed plan may use per figure above three: one beat is
+#: up to 12 words, so a cast of six needs room to say what six characters are doing.
+_SCENE_WORDS_PER_EXTRA_FIGURE = 10
 
 
 def _norm(text: str) -> str:
@@ -2052,16 +2055,25 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
     if not scene:
         return "", cuts
     scene = scene[0].upper() + scene[1:]
+    # A TYPED scene's budget scales with the cast: one beat is up to 12 words and the
+    # setting about 12, so six figures cannot be described in the 45 words the cap was
+    # written for (a hand-written prose sentence). Capping it there made the renderer
+    # drop whole beats — measured on the 2026-12-05 A/B: `10_wolves_camp` lost 5 of 6
+    # beats, leaving a scene sentence that named one character out of six.
+    limit = _MAX_SCENE_WORDS
+    if plan.setting.typed() or plan.beats:
+        limit = _MAX_SCENE_WORDS + _SCENE_WORDS_PER_EXTRA_FIGURE * max(
+            0, len(plan.figures) - 3)
     words = len(scene.split())
-    if words <= _MAX_SCENE_WORDS:
+    if words <= limit:
         return scene, cuts
     if plan.setting.typed() or plan.beats:
         beats = [b for b in plan.beats if _beat_text(b)]
-        while beats and len(render_scene(_replace_beats(plan, beats)).split()) >                 _MAX_SCENE_WORDS:
+        while beats and len(render_scene(_replace_beats(plan, beats)).split()) > limit:
             dropped = beats.pop()
             cuts.append(f"scene: dropped the beat {_beat_text(dropped)!r} — the scene "
-                        f"ran to {words} words against the contract's "
-                        f"{_MAX_SCENE_WORDS}; a whole beat goes, never half a clause")
+                        f"ran to {words} words against the cap for this cast "
+                        f"({limit}); a whole beat goes, never half a clause")
         short = render_scene(_replace_beats(plan, beats)).strip().rstrip(". ")
         return (short[0].upper() + short[1:]) if short else "", cuts
     scene, gone = _trim_scene(scene, names, _MAX_SCENE_WORDS)
