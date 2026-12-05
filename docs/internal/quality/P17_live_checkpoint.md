@@ -566,3 +566,139 @@ Deliberately left, with the reason:
 | the whole of #107 §A and §B | host run and owner decisions — yours |
 
 Measured: **2600 passed** (was 2588; +12 new tests), `ruff` clean, `type_gate` clean (66 files).
+
+## 18. The live verification, automated (2026-12-05, host) — the definition of done, run
+
+The handoff (`.pi/HANDOFF_2026-12-05.md`) left exactly one job: the live half, and making it
+**repeatable** rather than a checklist. This run did both, on the host's own interpreter
+(`.venv\Scripts\python.exe` → 3.12.3 / win32, the deployment's 3.12), after
+`docker compose up -d --build` on `19266ae` so the image carried the same tree.
+
+### 18.1 The one suite FAIL the host found — and it was a real bug
+
+The baseline gate reported `suite — 2599 passed, 8 skipped, 1 FAILED`. The test was
+`tests/test_kb_utils_logging.py::test_a_file_that_vanishes_between_glob_and_stat_is_skipped`,
+written in the §17 pass to pin `utils/kb_utils.log_top_kb_files`' racing-delete guard. The guard
+was in the wrong place:
+
+```python
+if p.is_file() and not p.name.endswith(".chunks.jsonl"):   # <- stat() happens HERE, outside
+    try:
+        files.append((p.name, p.stat().st_size))
+    except OSError:
+        continue                                            # only the second stat was guarded
+```
+
+`Path.is_file()` is a `stat()` too, so a file deleted between `rglob()` and the filter raised
+`OSError` out of the **filter** and aborted the whole ranking — the shape the test names. Fixed by
+moving both reads inside the `try` (the predicate is now `not name.endswith(".chunks.jsonl")` and
+`is_file()`/`stat()` share the guard). Re-measured: the file's 5 tests pass, the gate's suite is
+`2621 passed, 8 skipped`.
+
+### 18.2 The half nobody exercised: `mutating` and `heavy`, isolated by environment
+
+`e2e_emulate.py --all` drives every command, but the `mutating`/`heavy` tiers write where the
+**running bot** writes: a KB document, the live history/session/reminder stores, the item state,
+and `/reindex_kb` the 130 MB production vector index. That is why they were opt-in and, in
+practice, never run — the writes are the half that matters.
+
+`scripts/e2e_full.py` (new) makes them safe by isolation and then **proves** it:
+
+1. builds `data/.e2e_scratch/run-<ts>/` inside the `./data` bind mount, so the container sees it
+   at `/app/data/.e2e_scratch/run-<ts>/`;
+2. copies the KB — docs, session notes and `.vector_index_cache/`; the live SQLite index is
+   copied with `Connection.backup`, not by bytes, so `/reindex_kb` does not rebuild;
+3. runs `e2e_emulate.py --all` with `docker compose exec -e KB_PATH=… -e ITEMS_DIR=…
+   -e SESSIONS_NOTES_DIR=… -e HISTORY_PERSIST_FILE=… -e SESSIONS_PERSIST_FILE=…
+   -e REMINDERS_PERSIST_FILE=…` — i.e. **before** `import main` reads `config.settings`;
+4. fails the run if a production store moved (size+mtime) or if a write tier left nothing in the
+   scratch tree. `tests/test_e2e_full_scratch.py` (10 tests) pins the env map, the refusal of a
+   production path, a sibling-run path, the change detector and the SQLite snapshot.
+
+Measured, tier by tier (scratch tree built in 2.4–9.6 s):
+
+| run | result |
+|---|---|
+| `--tiers safe` | 10/10, isolation held |
+| `--tiers mutating` | 12/12 (`/upload_kb` 92.5 s indexing the uploaded doc), scratch held `sessions.json`, `reminders.json`, `items/.rolled_state.json`, `kb/e2e-surface.txt`, `notes.md` |
+| `--tiers heavy` | 3/3 — `/sync_kb` 169.2 s, `/reindex_kb` 278.9 s, scratch index rewritten, production untouched |
+| default (`safe,chat,image,mutating`) | 27/27, `E2E_FULL_JSON ok=true` |
+| gate row `--e2e-full --e2e-tiers all` | 29/29 in 523.6 s, `emulated_full_surface PASS` |
+
+Two measurement defects were found **in the checker**, and both are the §12 lesson again:
+
+* **the isolation witness lied in the noisy direction.** The first full run reported
+  `FAIL isolation: production state moved: ['vector_index.db']` with 27/27 rows green. The
+  override had held — the *live bot's own vault sync* rewrote its index inside the window. The
+  witness list is now split: `PRODUCTION_WATCH` (history/sessions/reminders/item state, where only
+  a command writes) must be unchanged, `BOT_MAINTAINED_WATCH` (index + context lines) is reported
+  and not compared, and the positive proof is that the scratch tree holds the writes.
+* **`/sync` scored PASS on its own failure reply.** In the heavy run it printed
+  `PASS /sync [heavy]` while `logs/dev.log` 02:37:51 said `Command sync failed` — a mock
+  interaction has no logged-in client, so `tree.sync()` raised and the handler replied
+  `❌ Sync failed: …`. Output, so a scenario with no `expect` passed it. `/sync` now has its own
+  tier `discord` ("needs the live API, not a mock"), which both tools REFUSE by name; the tier
+  table, `docs/e2e-testing.md` and the suite check pin it.
+
+### 18.3 The gateway half: `scripts/e2e_discord_turn.py`
+
+The prefix path was driven by hand before. The new driver is the repeatable form and has three
+properties the old `e2e_discord_spike.py` lacked: it **refuses any channel that is not
+`#private-bot`** (a test prompt must not ping anyone; `E2E_CHANNEL_ID` pointing elsewhere is
+refused without `--allow-other-channel`), it ignores the `🧠 Thinking…` / `✍️ Writing…` progress
+post the bot deletes, and it reads embed **fields** — the first version measured a
+5 000-character rules answer as "61 chars" because the long-answer path puts the body in fields.
+`tests/test_e2e_discord_turn.py` (5 tests) pins all three readings.
+
+Measured live, all in `#private-bot`, driver account `e2e-driver`, target `HumbleChat`:
+
+| turn | result |
+|---|---|
+| `ping` | answered in 17.2 s — `**Marvin #14**: Online. Systems nominal…` |
+| `Who is Boss Frey, and what do the session notes say happened with her?` | answered in 19.2 s, session-notes content in embed fields |
+| `How does Sneak Attack work in D&D 5e?` (`--expect 1d6`) | answered in 19.0 s, 1 133 chars, `1d6` present |
+| a long answer (ten infiltration methods) | answered in 31.8 s, 5 234 chars across 2 embeds |
+
+Log evidence for the same turns (`logs/dev.log`, channel `1525316142980403292` = `#private-bot`):
+
+```
+02:49:32 bot: e2e-driver#7916 … in #private-bot: Who is Boss Frey, and what do the session notes say happened with her?
+02:49:33 kb.retrievers: Vector scores for 'Who is Boss Frey…': top=0.682 median=0.389 min=0.384 (96 chunks)
+02:50:01 kb.retrievers: Vector scores for 'How does Sneak Attack work in D&D 5e?': top=0.759 median=0.613 min=0.562 (96 chunks)
+02:50:10 kb.retrievers:   attached chunk: humblewood/DnDRules/DnD5_5/classes.md [Classes -> Rogue -> Rogue Class Features -> Level 1: Sneak Attack]
+02:50:28 kb.retrievers: Vector scores for 'Give me a detailed list of ten ways a party could infiltrate a castle…': top=0.476 (96 chunks)
+```
+
+Dense retrieval, rerank and attachment are all in the log for real gateway traffic — not only for
+the in-container emulator.
+
+### 18.4 The gate, end to end
+
+```
+.\.venv\Scripts\python.exe scripts\host_gate.py --emulate --allow-chat --e2e-full --e2e-tiers all --json > gate_p18_final.json
+python 3.12.3  …\.venv\Scripts\python.exe    checks 22   wall 773.3s
+PASS 17   FAIL 0   SKIP 3   INFO 2
+```
+
+* `dev_tools`/`type_gate` (`verdict: clean`)/`lint` (`All checks passed!`)/`suite`
+  (**2621 passed, 8 skipped**)/`rehearsals` (5/5) — all PASS on the shipping interpreter.
+* `compose_services` 4 up; `helper_mode mode=rag … docker_ok=True`; `rag_sidecars` both up;
+  `studio` HTTP 200 **with `IMAGE_INFER_API_KEY`**.
+* the seven log checks: `logs_quiet` PASS, `logs_tracebacks` PASS, `logs_fill_counts`
+  `INFO lagging 0, coverage 6027/6027`, `anchor_shape` 6 anchors all typed, `perms_table` 8/8.
+* `emulated_commands` 15/15 (safe,chat,image) and `emulated_full_surface` **29/29**
+  (safe,chat,image,mutating,heavy) — the whole surface, one command, nothing written to production.
+* SKIPs, each by name: `logs_shutdown` (needs a restart in the window), `helper_malformed`
+  (`--allow-helper-post`), `restart_shutdown` (`--allow-restart`). These are the owner's go-aheads,
+  not findings. `gate_p18_final.json` / `.log` hold the rows.
+
+### 18.5 What is still deliberately a person
+
+* **`paint`**: a real `/generate_image` owns the 4070. Run with the card in image mode, confirm the
+  switch and the return, and that the composed prompt is the dry run's. Both new tools refuse the
+  tier by name.
+* The **9 `NEEDS_A_PERSON`** rows (fences/embeds on a phone, `/ocr`'s long band, `/remind`
+  delivery, ephemeral visibility, the typing indicator, image cast).
+* `--allow-restart` and `--allow-helper-post` were NOT taken in this run.
+* `E2E_DRIVER_TOKEN` was in the host's `.env` for §18.3 and is removed again afterwards; the
+  driver reads it from there (docs/e2e-testing.md §2) and it never enters git.

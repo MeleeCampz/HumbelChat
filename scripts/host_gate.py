@@ -7,6 +7,7 @@ Run:  python scripts/host_gate.py                 # from the repo root, in the W
       python scripts/host_gate.py --only logs_shutdown,helper_mode
       python scripts/host_gate.py -v              # echo every subprocess: command, exit, seconds
       python scripts/host_gate.py --emulate            # drive read-only slash commands in the container
+      python scripts/host_gate.py --e2e-full           # + the WRITE tiers against a scratch KB copy
       python scripts/host_gate.py --allow-restart      # unlocks `docker compose restart bot`
       python scripts/host_gate.py --allow-helper-post  # unlocks malformed-body POSTs to the helper
 
@@ -229,6 +230,11 @@ class Options:
     #: buffers until the end and `-p no:cacheprovider` leaves nothing to watch. Long enough for a slow
     #: machine, and a knob, so the wait is a decision rather than a surprise.
     suite_timeout: int = 3600
+    #: `scripts/e2e_full.py`: the WHOLE surface including the tiers that write state, isolated
+    #: against a scratch copy of the KB (see that script). Opt-in like --emulate — it spends real
+    #: inferences in the chat tier and, with `all`, several minutes re-embedding in the heavy tier.
+    e2e_full: bool = False
+    e2e_tiers: str = "safe,chat,image,mutating"
 
 
 class Gate:
@@ -1022,6 +1028,48 @@ def check_emulated_commands(g: Gate) -> Result:
     return Result("emulated_commands", "FAIL", detail[:400], "docs/e2e-testing.md §1")
 
 
+def check_emulated_full_surface(g: Gate) -> Result:
+    """The mutating and heavy tiers — the half of the surface where the WRITES happen.
+
+    `scripts/e2e_full.py` copies the knowledge base (index included) into
+    `data/.e2e_scratch/run-<ts>/`, points every writable setting at that copy through
+    `docker compose exec -e` before `import main`, runs the tiers, and then proves the
+    isolation: the production history/session/reminder/item stores must be byte-for-byte
+    untouched (size+mtime) and the scratch tree must hold the writes. `paint` and
+    `discord` are refused by name — the first owns the 4070, the second needs a logged-in
+    client for /sync (a mock run would report its failure reply as a pass).
+    """
+    if not g.opts.e2e_full:
+        return Result("emulated_full_surface", "SKIP",
+                      "opt-in: `--e2e-full` runs scripts/e2e_full.py — the whole surface INCLUDING "
+                      "the mutating and heavy tiers, against a scratch copy of the KB (nothing "
+                      "writes production). `--e2e-tiers all` adds /reindex_kb (~8 min).",
+                      "docs/e2e-testing.md §3")
+    rc, out, err = g.run([sys.executable, str(ROOT / "scripts" / "e2e_full.py"),
+                          "--tiers", g.opts.e2e_tiers, "--json"], timeout=7200)
+    text = out + err
+    summary: dict[str, Any] | None = None
+    for line in out.splitlines():
+        if line.startswith("E2E_FULL_JSON="):
+            try:
+                summary = json.loads(line[len("E2E_FULL_JSON="):])
+            except json.JSONDecodeError:
+                summary = None
+    if summary is None:
+        return Result("emulated_full_surface", "FAIL",
+                      f"no E2E_FULL_JSON line (exit {rc}): {_tail_lines(text, 2) or 'no output'}",
+                      "docs/e2e-testing.md §3")
+    detail = (f"{summary.get('passed', 0)} passed"
+              + (f", {summary['failed']} FAILED: {'; '.join(summary.get('failures') or [])}"
+                 if summary.get("failed") else "")
+              + f" — tiers {','.join(summary.get('tiers') or [])}")
+    if summary.get("production_changed"):
+        detail += f"; PRODUCTION MOVED: {summary['production_changed']}"
+    if summary.get("ok") and rc == 0:
+        return Result("emulated_full_surface", "PASS", detail, "docs/e2e-testing.md §3")
+    return Result("emulated_full_surface", "FAIL", detail, "docs/e2e-testing.md §3")
+
+
 def check_restart_shutdown(g: Gate) -> Result:
     if not g.opts.allow_restart:
         return Result("restart_shutdown", "SKIP", "needs `docker compose restart bot`: §4 and §5 both "
@@ -1056,6 +1104,7 @@ CHECKS: tuple[Check, ...] = (
     Check("anchor_shape", "P14_live_checkpoint §7", check_anchor_shape),
     Check("helper_malformed", "P14_live_checkpoint §3", check_helper_malformed),
     Check("emulated_commands", "docs/e2e-testing.md §1", check_emulated_commands),
+    Check("emulated_full_surface", "docs/e2e-testing.md §3", check_emulated_full_surface),
     Check("restart_shutdown", "P14_live_checkpoint §4–§5", check_restart_shutdown),
 )
 
@@ -1194,6 +1243,12 @@ def _parser() -> argparse.ArgumentParser:
                         "channel key — read docs/e2e-testing.md §1 first")
     p.add_argument("--allow-chat", action="store_true",
                    help="with --emulate, also drive /ai (spends a real inference on the chat backend)")
+    p.add_argument("--e2e-full", action="store_true",
+                   help="run scripts/e2e_full.py: every tier that WRITES, isolated against a scratch "
+                        "copy of the KB. Spends real inferences (chat tier) and copies ~430 MB")
+    p.add_argument("--e2e-tiers", default="safe,chat,image,mutating",
+                   help="tiers for --e2e-full ('all' adds the heavy index work, ~8 min): "
+                        "default safe,chat,image,mutating")
     p.add_argument("--expect-traceback", action="append", default=[],
                    help="a traceback fragment this repo KNOWS to be benign (repeatable; each one is "
                         "printed in the run, so an acknowledgement is never silent)")
@@ -1221,6 +1276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_since=args.since,
         emulate=args.emulate,
         allow_chat=args.allow_chat,
+        e2e_full=args.e2e_full,
+        e2e_tiers=args.e2e_tiers,
         expected_tracebacks=tuple(args.expect_traceback),
         suite_timeout=args.suite_timeout,
         verbose=args.verbose,

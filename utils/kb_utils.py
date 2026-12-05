@@ -14,9 +14,13 @@ def log_top_kb_files(kb_path: pathlib.Path, top_n: int = 5) -> None:
         # .vector_index_cache/vector_index.db) — internal state, not docs.
         if any(part.startswith(".") for part in p.relative_to(kb_path).parts):
             continue
-        if p.is_file() and not p.name.endswith(".chunks.jsonl"):
+        # `is_file()` is a stat too: a file deleted between rglob() and here raises
+        # OSError from the FILTER, which is how one vanished file aborted the whole
+        # ranking on the host (2026-12-05). Both reads belong inside the guard.
+        if not p.name.endswith(".chunks.jsonl"):
             try:
-                files.append((p.name, p.stat().st_size))
+                if p.is_file():
+                    files.append((p.name, p.stat().st_size))
             except OSError:
                 continue
 

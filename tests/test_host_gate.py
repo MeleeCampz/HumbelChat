@@ -245,6 +245,51 @@ class TestEmulatedCommands:
         assert "chat" in run2[run2.index("--tiers") + 1]
 
 
+class TestEmulatedFullSurface:
+    """The scratch-isolated tiers (scripts/e2e_full.py) as a gate row."""
+
+    SUMMARY = {"ok": True, "tiers": ["safe", "mutating"], "passed": 22, "failed": 0,
+               "production_changed": [], "elapsed_s": 120.5, "failures": []}
+
+    def test_it_is_opt_in_and_names_the_isolation(self, tmp_path):
+        gate = make_gate(tmp_path)
+        stub(gate)
+        res = hg.check_emulated_full_surface(gate)
+        assert res.status == "SKIP" and "--e2e-full" in res.detail
+        assert "scratch" in res.detail and "production" in res.detail
+
+    def test_a_green_run_reports_the_tally_and_the_tiers(self, tmp_path):
+        gate = make_gate(tmp_path, e2e_full=True)
+        calls = stub(gate, out="E2E_FULL_JSON=" + json.dumps(self.SUMMARY))
+        res = hg.check_emulated_full_surface(gate)
+        assert res.status == "PASS" and "22 passed" in res.detail
+        run = next(c for c in calls if c[0] == "run")
+        assert any("e2e_full.py" in part for part in run)
+        assert run[run.index("--tiers") + 1] == "safe,chat,image,mutating"
+
+    def test_production_moving_is_a_failure_even_with_every_row_green(self, tmp_path):
+        moved = dict(self.SUMMARY, ok=False, production_changed=["sessions.json"])
+        gate = make_gate(tmp_path, e2e_full=True)
+        stub(gate, out="E2E_FULL_JSON=" + json.dumps(moved))
+        res = hg.check_emulated_full_surface(gate)
+        assert res.status == "FAIL" and "PRODUCTION MOVED" in res.detail
+
+    def test_a_failed_scenario_is_named(self, tmp_path):
+        bad = dict(self.SUMMARY, ok=False, passed=21, failed=1,
+                   failures=["/upload_kb [mutating]: boom"])
+        gate = make_gate(tmp_path, e2e_full=True)
+        stub(gate, out="E2E_FULL_JSON=" + json.dumps(bad))
+        res = hg.check_emulated_full_surface(gate)
+        assert res.status == "FAIL" and "/upload_kb" in res.detail
+
+    def test_no_summary_line_is_a_failure_not_a_pass(self, tmp_path):
+        gate = make_gate(tmp_path, e2e_full=True)
+        stub(gate, rc=1, err="the bot container is not running")
+        res = hg.check_emulated_full_surface(gate)
+        assert res.status == "FAIL" and "no E2E_FULL_JSON" in res.detail
+        assert "not running" in res.detail
+
+
 # ───────────────────── the §E4 judge: the shape it hunts ─────────────────────
 
 class TestTheFillJudge:

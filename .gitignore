@@ -125,3 +125,4 @@ pytest-of-*/
 # Host-gate scratch: scripts/host_gate.py --json output and the redirect logs a host run leaves
 # behind (PowerShell writes them UTF-16). They are evidence for a docs entry, not repo content.
 /gate.json
+/gate_*.json

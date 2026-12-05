@@ -20,8 +20,13 @@ Tiers exist because the commands are not equally safe to run unattended:
               painted** and the 4070 is never switched. Safe to automate.
     mutating  writes state: history, roll records, item include/exclude, the
               reminder store, session folders, a KB upload. Opt-in.
-    heavy     resumes/rebuilds the vector index (``/reindex_kb``, ``/sync_kb``,
-              ``/sync``). Opt-in; slow and index-writing.
+    heavy     resumes/rebuilds the vector index (``/reindex_kb``, ``/sync_kb``).
+              Opt-in; slow and index-writing — ``scripts/e2e_full.py`` isolates it
+              against a scratch KB copy.
+    discord   needs the live Discord API, not just a mock interaction: ``/sync``
+              deletes stale command registrations and re-uploads the global set.
+              NEVER automated — an emulated run has no logged-in client to sync
+              with, so the row would report the *failure* reply as a pass.
     paint     a real ``/generate_image``. Owns the 4070 — NEVER automated; the
               table carries it only so the surface is complete and the gate can
               name what it refuses.
@@ -32,7 +37,7 @@ from dataclasses import dataclass, field
 
 #: Tier order = run order. `safe` first so a broken dispatch is obvious before
 #: anything spends a model call or writes state.
-TIERS = ("safe", "chat", "image", "mutating", "heavy", "paint")
+TIERS = ("safe", "chat", "image", "mutating", "heavy", "discord", "paint")
 
 #: What `--all` runs when no `--tiers` is given: everything that neither writes
 #: state nor owns the GPU.
@@ -90,10 +95,14 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("/remind_next_session", {"message": "e2e next-session note"}, tier="mutating"),
     Scenario("/end_session", tier="mutating"),
     Scenario("/upload_kb", tier="mutating", attachment="file", attachment_kind="text"),
-    # ── heavy: index work, opt-in ─────────────────────────────────────────────
-    Scenario("/sync", tier="heavy"),
+    # ── heavy: index work, opt-in (isolated by scripts/e2e_full.py) ───────────
     Scenario("/sync_kb", tier="heavy"),
     Scenario("/reindex_kb", tier="heavy"),
+    # ── discord: the live API, not a mock — never automated ───────────────────
+    Scenario("/sync", tier="discord",
+             note="re-uploads the global command set over the live Discord API; a mock "
+                  "interaction has no logged-in client, so an automated run would 'pass' "
+                  "on the failure reply"),
     # ── paint: a real generation. Never automatic. ────────────────────────────
     Scenario("/generate_image", {"prompt": _IMG, "size": "512"}, tier="paint",
              note="owns the 4070 — run by a person, never by the harness"),

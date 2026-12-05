@@ -39,12 +39,19 @@ The tiers exist because the commands are not equally safe to run unattended:
 | `safe` | read-only: `/help`, `/item_stats`, `/item_search`, `/list_kb_docs`, `/character`, `/session_info`, `/botperms`, `/ai_stop` | yes |
 | `chat` | spends a model call, writes nothing: `/ai`, `/translate`, `/summarize`, `/ocr` | yes |
 | `image` | `/generate_image dry=true` — the rewrite runs, **nothing is painted**, the 4070 is never switched | yes |
-| `mutating` | writes state: `/clear_history`, `/roll_items`, `/reset_rolls`, `/item_include`, `/item_exclude`, `/remind`, `/start_session`, `/session_notes`, `/session_file`, `/remind_next_session`, `/end_session`, `/upload_kb` | opt-in |
-| `heavy` | index work: `/sync`, `/sync_kb`, `/reindex_kb` | opt-in |
+| `mutating` | writes state: `/clear_history`, `/roll_items`, `/reset_rolls`, `/item_include`, `/item_exclude`, `/remind`, `/start_session`, `/session_notes`, `/session_file`, `/remind_next_session`, `/end_session`, `/upload_kb` | opt-in — or `scripts/e2e_full.py`, which isolates it |
+| `heavy` | index work: `/sync_kb`, `/reindex_kb` | opt-in — same isolation |
+| `discord` | `/sync` — re-uploads the global command set over the LIVE Discord API | **never** (no logged-in client in a mock run) |
 | `paint` | a real `/generate_image` — owns the 4070 | **never** |
 
-`host_gate.py --emulate` runs the default tiers; `--allow-chat` adds `chat,image`. The
-`mutating`/`heavy`/`paint` tiers are for a person who has decided the writes are welcome.
+`host_gate.py --emulate` runs the default tiers; `--allow-chat` adds `chat,image`.
+`host_gate.py --e2e-full` runs the scratch-isolated full surface (§3 below).
+
+Why `/sync` is its own tier: `handle_sync_command` needs `interaction.client` to be a
+**logged-in** bot. `scripts/e2e_emulate.py` passes the un-logged-in bot object, so the
+tree sync raises and the handler replies `❌ Sync failed: …` — output, so a scenario with
+no `expect` scored it PASS. Measured on the host 2026-12-05 (`logs/dev.log` 02:37:51
+`Command sync failed`) while the row printed `PASS  /sync [heavy]`.
 
 Run it **inside the container** for a faithful result: outside, the sidecar hostnames
 (`embedder-llama`, `reranker-llama`) do not resolve, so dense retrieval degrades to lexical.
@@ -64,7 +71,29 @@ Run it **inside the container** for a faithful result: outside, the sidecar host
   REST fallbacks (e.g. `/remind` posting later) need a logged-in bot and will
   fail loudly here — the harness is for turn-based slash commands.
 
-## 2. Real Discord driver (`scripts/e2e_discord_spike.py`)
+## 2. Real Discord driver (`scripts/e2e_discord_turn.py` — and the older spike)
+
+`scripts/e2e_discord_turn.py` is the driver to use: it sends `!ai <text>` as the second
+("driver") bot account, **refuses any channel that is not `#private-bot`**, ignores the
+`🧠 Thinking…` / `✍️ Writing…` progress post (which the bot deletes), reads embed FIELDS
+as well as the description, waits for the answer to be stable, and exits non-zero when no
+answer or an `--expect` substring is missing.
+
+```bash
+python scripts/e2e_discord_turn.py --text "ping"
+python scripts/e2e_discord_turn.py --text "How does Sneak Attack work in D&D 5e?" --expect "1d6"
+python scripts/e2e_discord_turn.py --text "ping" --json    # one TURN_JSON={…} line
+```
+
+`--channel` defaults to `private-bot`; `E2E_CHANNEL_ID` pointing at another channel is
+refused unless `--allow-other-channel` is passed. `E2E_DRIVER_TOKEN` comes from `.env`.
+Exit 0 = every turn was answered. It is the only tool here that needs real Discord
+traffic — run it when you also want the gateway path checked, not on every gate run.
+
+The older `scripts/e2e_discord_spike.py` is kept for its type-2 dead-end documentation; it
+returns the FIRST message the bot posts, which on a slow turn is the progress placeholder.
+
+## 2b. Real Discord driver, spike mode (`scripts/e2e_discord_spike.py`)
 
 Sends REAL traffic to the live bot over the Discord REST API and polls for
 its reply in a channel (default `#private-bot`). Runs from anywhere that can
@@ -140,7 +169,41 @@ sandbox (`/ai` full turns worked, ~55 s each). Caveats:
 - History entries land under the fake channel id; clean up afterwards with
   `/clear_history` through the harness.
 
-## Environment variables (both tools)
+## 3. The whole surface, isolated: `scripts/e2e_full.py`
+
+`e2e_emulate.py --all --tiers mutating` writes where the **running bot** writes: a KB
+document, the live history/session/reminder stores, the item state, and (in `heavy`) the
+130 MB production vector index. That is why those tiers were never run unattended — the
+half of the surface where the writes happen was the half nobody exercised.
+
+`scripts/e2e_full.py` makes them safe by **isolation**, and then proves it:
+
+1. build `data/.e2e_scratch/run-<ts>/` (inside the `./data` bind mount, so the container
+   sees it at `/app/data/.e2e_scratch/run-<ts>/`);
+2. copy the KB — docs, session notes **and `.vector_index_cache/`** (a live SQLite index is
+   copied with `Connection.backup`, not by bytes) and the item tables;
+3. run `e2e_emulate.py --all` inside the bot container with
+   `docker compose exec -e KB_PATH=… -e ITEMS_DIR=… -e SESSIONS_NOTES_DIR=…
+   -e HISTORY_PERSIST_FILE=… -e SESSIONS_PERSIST_FILE=… -e REMINDERS_PERSIST_FILE=…`,
+   i.e. **before** `import main` reads `config.settings`;
+4. verify the isolation afterwards: the production history/session/reminder/item stores
+   must be unchanged (size+mtime) and the scratch tree must hold the writes. Either one
+   failing is a FAIL. (`vector_index.db` is deliberately NOT a witness — the running bot's
+   own vault sync rewrites it on a timer, which made the first full run fail while all 27
+   scenarios passed.)
+
+```bash
+.\\.venv\\Scripts\\python.exe scripts\\e2e_full.py                 # safe,chat,image,mutating (~2.5 min)
+.\\.venv\\Scripts\\python.exe scripts\\e2e_full.py --tiers all   # + heavy (/sync_kb, /reindex_kb, ~8 min)
+.\\.venv\\Scripts\\python.exe scripts\\e2e_full.py --tiers mutating --keep   # inspect the scratch tree
+.\\.venv\\Scripts\\python.exe scripts\\host_gate.py --e2e-full   # the same run as one gate row
+```
+
+It prints `PASS/FAIL` per command, the isolation verdict, and one `E2E_FULL_JSON={…}` line;
+`report.json` is written next to the scratch tree (deleted unless `--keep`). `paint` and
+`discord` are refused by name.
+
+## Environment variables (all three tools)
 
 | Var | Meaning |
 | --- | --- |
