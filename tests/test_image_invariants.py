@@ -180,3 +180,90 @@ def test_the_golden_prompt_is_the_prompt_the_composer_writes(name, plan, request
         "the composed prompt changed shape. Read the diff; if it is intended, accept "
         "it with --update-goldens and commit tests/golden/ with it.")
 
+# ── the typed-scene cleanups: a prop a figure already wears, a chain of places ──
+#
+# Both come from the 2026-12-05 A/B (the boss request): the plan listed "a plumed hat,
+# a heavy coin purse on a belt and a gnarled cudgel" as SCENERY while Boss Frey's look
+# said the same three things — two hats in one frame and ~90 wasted characters — and
+# the place read "at the edge of a dense forest, on a narrow dirt road between the tree
+# trunks, in the late afternoon, in dappled green shade", four locations in one field.
+
+_TWO_PEOPLE = """# Boss Frey
+A bandit chief.
+
+## Visual Anchor
+
+> species: A red-furred fox-folk bandit chief
+> outfit: a sleek burgundy coat with gold trim, a plumed hat
+> signature: a gnarled cudgel, a heavy coin purse on a belt
+"""
+
+
+def _two_people_anchors():
+    return {a.name: a for a in ip.parse_party_sheet(_TWO_PEOPLE)}
+
+
+def test_a_prop_a_figure_already_wears_is_dropped_and_reported():
+    plan = _typed_plan(
+        [{"name": "Boss Frey", "pose": "blocking the road"}],
+        [{"who": "Boss Frey", "verb": "plants", "object": "his cudgel",
+          "manner": "at the barricade"}],
+        setting={"place": "on a narrow dirt road",
+                 "props": ["a crude rope-and-branch barricade",
+                           "a gnarled cudgel", "iron lanterns"]})
+    c = ip.compose_prompt(plan, _two_people_anchors(), "Semi-realistic fantasy",
+                          budget_kwargs={"base": 1100, "per_figure": 420,
+                                         "hard_cap": 100000, "min_figure": 0})
+    # The barricade is scenery and stays; the cudgel is worn by Boss Frey and goes
+    # from the scene (his own anchor still paints it, once).
+    assert "a crude rope-and-branch barricade and iron lanterns" in c.prompt, c.prompt
+    assert "with a crude rope-and-branch barricade and iron lanterns, a gnarled"         not in c.prompt
+    assert any(cut.startswith("scene: dropped the prop") for cut in c.cuts), c.cuts
+    assert any(f.code == "prop_owned_by_figure" for f in c.findings),         [f.as_line() for f in c.findings]
+
+
+def test_a_scenery_prop_that_no_figure_wears_is_kept():
+    plan = _typed_plan(
+        [{"name": "Boss Frey", "pose": "blocking the road"}],
+        [{"who": "Boss Frey", "verb": "plants", "object": "his cudgel"}],
+        setting={"place": "on a narrow dirt road",
+                 "props": ["a crude rope-and-branch barricade", "iron lanterns"]})
+    c = ip.compose_prompt(plan, _two_people_anchors(), "Semi-realistic fantasy",
+                          budget_kwargs={"base": 1100, "per_figure": 420,
+                                         "hard_cap": 100000, "min_figure": 0})
+    assert "rope-and-branch barricade" in c.prompt and "iron lanterns" in c.prompt
+    assert not any(f.code == "prop_owned_by_figure" for f in c.findings)
+
+
+def test_a_chain_of_places_is_reported_not_edited():
+    plan = _typed_plan(
+        [{"name": "Boss Frey", "pose": "blocking the road"}],
+        [{"who": "Boss Frey", "verb": "plants", "object": "his cudgel"}],
+        setting={"place": "at the edge of a dense forest, on a narrow dirt road "
+                          "between the tree trunks, in the late afternoon"})
+    c = ip.compose_prompt(plan, _two_people_anchors(), "Semi-realistic fantasy",
+                          budget_kwargs={"base": 1100, "per_figure": 420,
+                                         "hard_cap": 100000, "min_figure": 0})
+    f = [x for x in c.findings if x.code == "setting_place_chain"]
+    assert f and f[0].owner == "model", [x.as_line() for x in c.findings]
+    assert "at the edge of a dense forest" in c.prompt.casefold(),         "reported, never rewritten"
+
+
+def test_a_single_prepositional_place_is_not_reported():
+    c = _compose(ALONE)       # "on a mossy forest path"
+    assert not any(f.code == "setting_place_chain" for f in c.findings)
+
+
+def test_an_over_long_look_is_reported_as_a_cost_not_cut():
+    look = " ".join(["a tall", "one" * 0]) + " a lean rat-folk bandit in a patched "         "leather coat with a rusted short sword, a scarf, one torn ear, a chipped "         "tooth, a battered buckler, a crooked silver crown and a lantern"
+    plan = _typed_plan([{"name": "Boss Frey", "pose": "blocking the road",
+                         "look": look, "source": ""}],
+                       [{"who": "Boss Frey", "verb": "blocks", "object": "the road"}])
+    c = ip.compose_prompt(plan, {}, "Semi-realistic fantasy",
+                          budget_kwargs={"base": 1100, "per_figure": 420,
+                                         "hard_cap": 100000, "min_figure": 0},
+                          retrieved="", read_paths=[])
+    f = [x for x in c.findings if x.code == "look_too_long"]
+    assert len(look.split()) > ip._MAX_LOOK_WORDS
+    assert f and f[0].owner == "report", [x.as_line() for x in c.findings]
+    assert "crooked silver crown" in c.prompt, "painted as written"

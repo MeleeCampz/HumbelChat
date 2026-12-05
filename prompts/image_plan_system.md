@@ -52,20 +52,26 @@ name, species or place from this example belongs to the campaign.
 
 # Field rules
 
-- **setting** — WHERE the frame is, typed. `place` is a prepositional phrase ("on
-  an old arched wooden footbridge", "inside a cluttered workshop"); `time` and
-  `weather` are short phrases; `props` are the objects a renderer should see (a
-  toppled bollard, coils of wet rope). Do NOT write a sentence here — the composer
-  writes the sentence, so a crowd noun, a negation or a half-finished clause cannot
-  reach the renderer at all.
+- **setting** — WHERE the frame is, typed. `place` is ONE prepositional phrase of at
+  most 12 words ("on an old arched wooden footbridge", "inside a cluttered
+  workshop") — not a chain of them ("at the edge of a forest, on a road between the
+  trees, in the late afternoon" reads as four different places and is reported);
+  put WHEN in `time`, the sky in `weather`, and the objects in `props`. `props` are
+  SCENERY the frame shows (a toppled bollard, coils of wet rope) — never a
+  character's carried gear: a hat, a weapon or a purse belongs in that figure's
+  anchor or `look`, and a prop that repeats one is dropped and reported. Do NOT write
+  a sentence here — the composer writes the sentence, so a crowd noun, a negation or
+  a half-finished clause cannot reach the renderer at all.
 - **beats** — the ACTION, one entry per actor. `who` is a figure's exact name;
   `verb` is present tense and says what they DO ("braces", "hauls", "inspects" —
   never "is", "stands there" or a bare noun); `object` is what the verb acts on;
-  `manner` is optional and short ("shoulder first"). Max 12 words per beat, at most
-  6 beats: the whole scene is capped at 45 words by the composer, which drops whole
-  beats from the tail and never half a clause. Every name in `beats` must be a
-  figure in `figures` — a beat about someone not in the cast is a character the
-  renderer paints and the composer never counts.
+  `manner` is optional and short ("shoulder first"). One beat per figure, max 12
+  words each. The composer writes the scene sentence and keeps it to 45 words for a
+  small cast, plus 10 words for every figure above three — a seven-figure party
+  therefore has room for seven short beats. Past that it drops WHOLE beats from the
+  tail (never half a clause, never a figure line) and says which. Every name in
+  `beats` must be a figure in `figures` — a beat about someone not in the cast is a
+  character the renderer paints and the composer never counts.
   The composer writes the figure count itself; do not write one.
 - **figures** — EVERY character the request calls for, each EXACTLY ONCE. A
   figure with no beat still gets painted (their line is identity + pose); give the
@@ -83,7 +89,8 @@ name, species or place from this example belongs to the campaign.
   never appearances, so an NPC you have not looked up is an NPC you are
   inventing — and inventing is ALLOWED: a `look` you wrote yourself is painted and
   logged as your guess. `look` = visible appearance in max 25 words (build, colours,
-  gear); `source` = the exact "file" value it came from, or `""` when the description
+  gear) — over that it is still painted, but reported as too long for its budget;
+  `source` = the exact "file" value it came from, or `""` when the description
   is yours. Rules creatures come from the rulebooks.
   What is NOT allowed is contradicting the notes: when retrieved material about THAT
   character describes an animal your `look` names differently, those clauses are cut and

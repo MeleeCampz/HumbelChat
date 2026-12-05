@@ -1283,6 +1283,10 @@ FINDING_POLICY: dict[str, str] = {
     "look_invented": "report",
     "figure_thin_line": "report",
     "scene_over_long": "renderer",
+    # A typed-field shape the model can fix by rewording (v2 A–D).
+    "setting_place_chain": "model",
+    "prop_owned_by_figure": "model",
+    "look_too_long": "report",
 }
 
 #: Back-compat name kept for callers that ask "can the model act on this?".
@@ -2042,6 +2046,111 @@ def frames_for(plan: ImagePlan, profile: Any)         -> list[tuple[ImagePlan, s
     return out
 
 
+#: Words that turn a `place` into a CHAIN of places ("at the edge of a forest, on a
+#: road between the trees, in the late afternoon"): the renderer reads each as its own
+#: location. Checked as a word list, like `has_negation` — no prose interpretation.
+_PLACE_PREPOSITIONS = ("in", "on", "at", "under", "near", "between", "beside",
+                       "inside", "outside", "among", "behind", "above", "below",
+                       "through", "across", "along", "against")
+
+#: A `look` longer than the contract's 25 words still gets painted; it is REPORTED,
+#: because a 40-word NPC look silently takes budget from the party around it.
+_MAX_LOOK_WORDS = 25
+
+
+def _figure_owns(prop: str, texts: Iterable[str]) -> bool:
+    """Does *prop* name something a figure's own block already says?
+
+    Measured live 2026-12-05 (the boss request): the plan listed "a plumed hat, a
+    heavy coin purse on a belt and a gnarled cudgel" as SCENERY while Boss Frey's
+    look said the same three things. The frame then has two hats — one on the figure,
+    one floating — and the scene pays ~90 characters for the repetition.
+
+    Provenance, not prose: every distinctive word of the prop (not a stopword, not a
+    colour) has to appear in the figure's own text. "a toppled mooring bollard" never
+    matches a boot; "a gnarled cudgel" matches "gnarled cudgel" in his look.
+    """
+    words = [w for w in re.findall(r"[a-zäöüß]{4,}", _norm(prop))
+             if w not in _PROP_STOPWORDS]
+    if not words:
+        return False
+    figure_text = _norm(" ".join(texts))
+    return all(w in figure_text for w in words)
+
+
+_PROP_STOPWORDS = frozenset({
+    "with", "from", "into", "over", "under", "that", "this", "their", "there",
+    "heavy", "large", "small", "long", "dark", "light", "deep", "wide", "tall",
+    "worn", "fine", "pale", "bright", "plain", "rough", "thin", "another",
+})
+
+
+def _place_chain_finding(plan: ImagePlan) -> list[Finding]:
+    """Report a `place` that names several locations at once (owned by "model")."""
+    place = plan.setting.place.strip()
+    if not place:
+        return []
+    opens = [w for w in re.findall(r"[a-zäöüß]+", _norm(place))
+             if w in _PLACE_PREPOSITIONS]
+    if len(opens) < 3 and len(place.split()) <= 12:
+        return []
+    return [Finding(
+        "setting_place_chain", "setting.place",
+        f"the place reads as {len(opens)} places, not one ({place!r}) — give ONE "
+        "prepositional phrase (max 12 words) and put the time in `time`, the sky in "
+        "`weather`, the objects in `props`: a renderer paints each preposition as its "
+        "own location")]
+
+
+def _prop_owned_finding(dropped: list[str]) -> list[Finding]:
+    if not dropped:
+        return []
+    return [Finding(
+        "prop_owned_by_figure", "setting.props",
+        f"{', '.join(repr(p) for p in dropped)} names something a figure in this plan "
+        "already carries — `props` is SCENERY; gear belongs in the figure's `look`, "
+        "and a repeated prop paints a second copy of it")]
+
+
+def _setting_for_prompt(plan: ImagePlan,
+                        anchors: dict[str, Anchor]) -> tuple[ImagePlan, list[str]]:
+    """The plan with scenery a figure already wears taken out, plus the cuts.
+
+    This is the composer's one structural edit of a TYPED scene and it inherits a
+    measurement (2026-12-05 A/B): the boss request listed the bandit chief's hat,
+    purse and cudgel as props AND in his look, so the frame was asked for two hats.
+    No prose is read: a prop is dropped only when every distinctive word in it appears
+    in a figure's anchor, `look` or `modify` text.
+    """
+    props = list(plan.setting.props)
+    if not props:
+        return plan, []
+    texts: list[str] = []
+    for f in plan.figures:
+        texts.append(f.look or "")
+        texts.extend(f.modify.values())
+        a = anchors.get(f.name) or match_anchor(f.name, anchors)
+        if a is not None:
+            texts.extend(a.fields.values())
+            texts.append(a.blob)
+            texts.extend(a.extra)
+    keep, dropped = [], []
+    for prop in props:
+        if _figure_owns(prop, texts):
+            dropped.append(prop)
+        else:
+            keep.append(prop)
+    if not dropped:
+        return plan, []
+    setting = Setting(place=plan.setting.place, time=plan.setting.time,
+                      weather=plan.setting.weather, props=keep,
+                      text=plan.setting.text)
+    return (ImagePlan(scene=plan.scene, setting=setting, beats=plan.beats,
+                      figures=plan.figures, entities=plan.entities,
+                      lighting=plan.lighting, palette=plan.palette, mood=plan.mood),
+            dropped)
+
+
 def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]]:
     """The scene sentence plus the cuts it needed, as `cuts` entries.
 
@@ -2157,7 +2266,14 @@ def compose_prompt(
             ungrounded.append(f.name)
             keep.append((f, a))
             continue
-        if len(f.pose.split()) > _MAX_POSE_WORDS:
+        if len(f.look.split()) > _MAX_LOOK_WORDS and f.look:
+            # Painted as written (a look is never cut), reported because the length is
+            # paid out of the same budget as the party around it.
+            findings.append(Finding(
+                "look_too_long", f.name,
+                f"its `look` is {len(f.look.split())} words against the contract's "
+                f"{_MAX_LOOK_WORDS} — painted as written, and paid for by the figures "
+                "standing next to it"))
             warnings.append(f"{f.name}: pose is {len(f.pose.split())} words, over the "
                             f"contract's {_MAX_POSE_WORDS} — kept whole, because the "
                             "composer only spends a pose, it never rewrites one")
@@ -2266,8 +2382,14 @@ def compose_prompt(
                 counts[w] = counts.get(w, 0) + 1
     shared = {w for w, n in counts.items() if n > 1}
 
+    findings.extend(_place_chain_finding(plan))
+    plan, dropped_props = _setting_for_prompt(plan, anchors)
+    findings.extend(_prop_owned_finding(dropped_props))
+    prop_cuts = [f"scene: dropped the prop {p!r} — a figure in this frame already "
+                 f"carries it, and a repeated prop paints a second copy"
+                 for p in dropped_props]
     scene, scene_cuts = _scene_for_prompt(plan, [f.name for f, _ in resolved])
-    for scene_cut in scene_cuts:
+    for scene_cut in scene_cuts + prop_cuts:
         warnings.append(scene_cut.split(": ", 1)[-1])
     # A LEGACY scene sentence is the model's sentence: everything the composer
     # notices about it — a crowd noun naming the cast, a name enumerated twice — is
@@ -2470,7 +2592,7 @@ def compose_prompt(
 
     if shared:
         log.debug("shared palette tokens in this scene: %s", ", ".join(sorted(shared)))
-    cuts = list(scene_cuts) + [w for w in warnings
+    cuts = list(scene_cuts) + list(prop_cuts) + [w for w in warnings
                                if w.startswith("budget ")]
     return Composed(prompt=prompt, figures=count, foreground=front_n,
                     cuts=cuts, crowded=crowded, warnings=warnings, findings=findings,
