@@ -216,7 +216,8 @@ The point is the replay harness:
 
 ```bash
 # re-render the recorded PLANS through the current composer — no model, no GPU
-.\.venv\Scripts\python.exe scripts\image_replay.py data\image_probes6-12-05_v2_baselineecords.jsonl
+.\.venv\Scripts\python.exe scripts\image_replay.py data\image_probes6-12-05_v2_baseline
+ecords.jsonl
 .\.venv\Scripts\python.exe scripts\image_replay.py data\image_records6-12-05.jsonl --json
 
 # paint the re-rendered prompts (needs the container: Studio + .env)
@@ -227,6 +228,23 @@ It reads both the product records and the 2026-12-05 step-1 baseline file, and i
 through `bot_core.images.compose_from_plan` — the same seam the live path uses, so a replay
 cannot drift into measuring a different function. A record whose old prompt IS today's render
 comes back `changed: False`; that is the fidelity check.
+
+### What the suite pins instead of prompt strings
+
+`tests/test_image_invariants.py` states what a composed prompt must ALWAYS be — the style
+sentence and the campaign's world line first, one line per figure with the identity clause
+leading it (analysis §18), a count line written by code, a negation reported rather than
+silently scrubbed, the lettering tail last — and `tests/golden/*.txt` freezes the wording of
+two representative prompts byte for byte. Accepting a new wording is an explicit act:
+
+```text
+.\.venv\Scripts\python.exe -m pytest tests/test_image_invariants.py --update-goldens
+```
+
+then commit the `tests/golden/` diff with it. That is why the old ~100
+`assert "a line I saw once" in prompt` assertions were retired: they pinned wording
+per test, so a wording change had to be re-baselined by hand while a re-ordering of
+clauses could pass a hundred tests and break the invariant the batch measured.
 
 ## Environment variables (all three tools)
 

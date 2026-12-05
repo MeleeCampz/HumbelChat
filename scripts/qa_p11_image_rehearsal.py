@@ -45,7 +45,12 @@ try:                      # the P11 shape: prompt pipeline and card backend apar
 except ImportError:       # the pre-split shape: both live in bot_core/images.py
     B = I
 
-PLAN_SETA = ('<image_plan>\n{"scene": "Seta Onix draws her bow at the Old Bridge", '
+# v2: the contract asks for a TYPED scene (setting + beats); the renderer writes the
+# sentence. The rehearsal's plans use that shape so the live stack is exercised the way
+# the model is now instructed.
+PLAN_SETA = ('<image_plan>\n{"setting": {"place": "on the old arched bridge", '
+             '"time": "at dusk"}, "beats": [{"who": "Seta Onix", "verb": "draws", '
+             '"object": "her bow", "manner": "chin tucked"}], '
              '"figures": [{"name": "Seta Onix", "pose": "drawing her bow"}], '
              '"lighting": "cold moonlight"}\n</image_plan>')
 PLAN_BOSS = ('<image_plan>\n{"scene": "Boss Frey blocks the path", "figures": '
@@ -581,6 +586,42 @@ async def main(verbose: bool) -> int:
     out = await I.prepare_prompt("a lantern on the bridge")
     rep.check("a rewrite that answers nothing at all paints the RAW request",
               out == "a lantern on the bridge", out[:60])
+    mp.undo()
+
+
+    # ── the v2 shapes: typed scene, finding policy, frame split, the state objects ──
+    mp = MP()
+    card = Card()
+    card.install(mp)
+    two = ("<image_plan>" + chr(10) + '{"setting": {"place": "on the old arched bridge", '
+           '"time": "at dusk"}, "beats": [{"who": "Seta Onix", "verb": "draws", '
+           '"object": "her bow"}, {"who": "Marvin", "verb": "rolls", '
+           '"object": "forward", "manner": "wheels whirring"}], '
+           '"figures": [{"name": "Seta Onix", "pose": "drawing her bow"}, '
+           '{"name": "Marvin", "pose": "rolling forward"}]}' + chr(10)
+           + "</image_plan>")
+    with_chat(mp, [two])
+    out = await I.prepare_prompt("seta und marvin auf der alten brücke")
+    rep.check("a typed plan's scene sentence is written by the composer",
+              "On the old arched bridge, at dusk." in out,
+              out.split(" Exactly ")[0][-90:])
+    rep.check("the scene is not model prose (no `scene` field was given)",
+              "Seta Onix draws her bow" in out and "Marvin rolls forward" in out)
+    from bot_core import image_prompt as IP
+    rep.check("every finding code has an owner in FINDING_POLICY",
+              all(owner in ("renderer", "model", "report")
+                  for owner in IP.FINDING_POLICY.values()),
+              str(sorted(set(IP.FINDING_POLICY.values()))))
+    frames = IP.frames_for(IP.extract_plan(two), I.prompt_profile.load().__class__(
+        **{**I.prompt_profile.load().__dict__, "frame_split_at": 1}))
+    rep.check("a cast past the split ceiling becomes captioned frames",
+              len(frames) == 2 and [c for _p, c in frames] == ["1/2", "2/2"],
+              str([c for _p, c in frames]))
+    rep.check("the plan memory is an object that can be reset, not a bare dict",
+              isinstance(I.PLANS, I.PlanMemory), type(I.PLANS).__name__)
+    rep.check("the card window is one object with a reset() seam",
+              hasattr(B, "CARD") and B.CARD.hold_started_at == 0.0,
+              type(getattr(B, "CARD", None)).__name__)
     mp.undo()
 
     return _tail(rep)

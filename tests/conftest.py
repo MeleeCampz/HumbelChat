@@ -7,6 +7,7 @@ Provides:
 """
 from __future__ import annotations
 
+
 import json
 import os
 import pathlib
@@ -14,6 +15,16 @@ import tempfile
 from unittest.mock import MagicMock, AsyncMock
 
 import pytest
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """`--update-goldens` rewrites tests/golden/*.txt (the frozen prompt wording).
+
+    A golden file only means something if accepting a new one is a deliberate,
+    reviewable act: the flag is the act, and the diff is the review.
+    """
+    parser.addoption("--update-goldens", action="store_true", default=False,
+                     help="rewrite the committed golden files (prompts, snapshots)")
 
 # Prevent main.py from attaching production log-file handlers when the test
 # suite imports it (code review §1.10). Must be set before `import main`.
