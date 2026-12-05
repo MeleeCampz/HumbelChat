@@ -468,3 +468,62 @@ interpreter. Remaining, in order:
 * **Floors/`stmts`.** `kb/chunker.py` and `bot_core/vault_sync.py` gained statements; the 12 floors
   are not re-measured by this pass (`check_suite` runs without `--cov`). The next full-coverage
   measurement should update `docs/internal/quality/coverage_floors.json`.
+
+## 16. First post-sweep source scan (2026-12-05) — the classic bug classes are clean
+
+A deliberate hunt for *more* bugs after the sweep, run from the sandbox. The method and the result,
+so the next pass knows what was already covered:
+
+**Automated passes.**
+* `ruff` with the bug-prone families enabled (`B, RUF, ASYNC, PIE, RET, C4, PLE, PLW, SIM, PERF,
+  FURB, TRY`) over `bot_core commands kb utils config main.py scripts`: **299 findings, all style**
+  (57 `global-statement`, 28 regex-flag-alias, 27 `contextlib.suppress`, 25 `zip` strict, …). The
+  rules that signal a real defect fired **zero** times: no mutable default args, no bare `except:`,
+  no `eval`/`exec`/`shell=True`, no `time.sleep` in an async function, no `subprocess.run` without an
+  argument. `B023` (closure-over-loop-variable) fired 8 times and **all 8 are immediately-invoked**
+  (a lambda awaited on the same line, a nested `_flush` used in the same iteration) — verified by
+  reading each.
+* Custom AST scans: unawaited coroutines (cross-referencing every `async def` name against bare
+  `Expr(Call)` statements) → **0 real** (`history._save_to_disk` is sync); `os.environ[...]` → 0;
+  resource-owning `open()` outside `with` → 1; `except BaseException` → 2; `while True` with no
+  `break` → 2, both cancellation-driven monitor/ticker loops; broad `except` whose whole body is
+  `pass` → 15 (the §6.3 blind-swallow register, unchanged).
+* The whole suite under `PYTHONDEVMODE=1 -W error::ResourceWarning`: **2588 passed**, no production
+  ResourceWarning (the only warnings are unclosed handles in test code).
+* All five offline rehearsals re-run: **pass** (p5, p6 17/17, p10 52/52, p11 35 checks).
+* A 8000-case fuzz of `message_parts` and `split_long_message` (random text with fences, pipes,
+  newlines; invariant = join-back equality after stripping the intentional `[i/n]`/header prefix,
+  and every part ≤ 2000): **0 failures**. (The first two fuzz runs "failed" only because the test
+  bugged the header argument and the part-prefix — the splitter was right.)
+
+**Deep reads (looking for logic bugs, not patterns).** `utils/url_fetch.py` (SSRF: pinned IP, per-hop
+re-validation, byte cap, total deadline — solid), `bot_core/reminders.py` (atomic `tmp`+`os.replace`,
+per-id delivery lock with a documented waiter-count fix — solid), `bot_core/item_tables.py`
+(`_parse_price` handles `inf`/`nan`/negatives/underscores), `bot_core/contextual_fill.py` (the §E4
+vector-repair judge is live-measured, not implausible in code), `commands/registration.py`,
+`bot_core/agent_loop.py::_run_one` (gather is safe: the wrapper never raises `Exception`),
+`main.py::on_message`/`on_shutdown`, `bot_core/image_backend.py` (load-retry + hold state machine),
+state-writer atomicity in `history`/`sessions`/`item_state`/`roll_buttons`, config drift
+(`config/settings.py` vs `.env.example`: 0 undocumented, 0 dead), datetime/UTC handling, and POSIX-only
+constructs in script paths. **No new defect found.**
+
+**Fixed (both trivial).**
+* `main.py` — the build-sha read used bare `open("/app/.build_sha").read()`, leaking a `FileIO` to the
+  GC; now `pathlib.Path(...).read_text(encoding="utf-8")`.
+* `commands/ai_command.py::TurnProgress.finish` — `except BaseException: pass` around `await
+  self._task` swallowed `KeyboardInterrupt`/`SystemExit` too; narrowed to
+  `(asyncio.CancelledError, Exception)`.
+
+**Larger, noted not fixed.**
+* Two `assert`s live in production code and are stripped under `python -O` (`main.py:403`
+  `assert bot.user is not None`, `commands/utility_commands.py:113` `assert interaction.channel is
+  not None`). Their invariants hold today and the Dockerfile runs without `-O`, so this is a latent
+  footgun rather than a bug; converting them to explicit `if … is None: raise RuntimeError(...)` is a
+  policy call.
+* The image prompt pipeline (`bot_core/image_prompt.py`, `images.py`, `image_backend.py`) was
+  **not** re-reviewed here — it is deliberately frozen by the table owner (AGENTS.md,
+  `IMAGE_CODE_CORRECTIONS=0`), and the analysis in `IMAGE_PROMPT_PIPELINE_ANALYSIS_2026-11.md` is its
+  own deep review. A scanner pass over it should be a separate, measurement-backed exercise or not at
+  all — a "fix" there is a behaviour change, not a cleanup.
+* The 15 blind `except: pass` swallows and the rest of the sweep's deliberate non-fixes are the
+  consolidated register in backlog #107.

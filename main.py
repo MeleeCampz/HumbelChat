@@ -774,7 +774,9 @@ def run_bot() -> None:
     # running bot on the repo tip?" a one-liner instead of log archaeology —
     # a stale cached image once served pre-fix code while looking healthy.
     try:
-        _sha = open("/app/.build_sha").read().strip()
+        # `Path.read_text` closes the handle; a bare `open(...).read()` left the
+        # FileIO to the GC and emitted a ResourceWarning under `-X dev`.
+        _sha = pathlib.Path("/app/.build_sha").read_text(encoding="utf-8").strip()
         if _sha and _sha != "unknown":
             log.info("Bot build sha: %s", _sha)
         else:

@@ -281,7 +281,10 @@ class _TurnProgress:
             self._task.cancel()
             try:
                 await self._task
-            except BaseException:  # noqa: BLE001 — already cancelled / interrupted
+            except (asyncio.CancelledError, Exception):
+                # The task we just cancelled, or one that had already failed.
+                # NOT BaseException: swallowing KeyboardInterrupt/SystemExit here
+                # would delay a real interrupt for the length of the turn.
                 pass
             self._task = None
         if self._msg is not None:
