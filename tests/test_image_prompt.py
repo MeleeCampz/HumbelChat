@@ -111,6 +111,7 @@ def _plan(scene, figures, **kw):
     return plan
 
 
+
 # The campaign sentence is campaign text (it lives in the campaign profile in the real
 # bot), so the tests state a campaign of their own instead of reading the repo's.
 WORLD_RULE = ("Every figure in this image is an anthropomorphic animal-folk character "
@@ -1844,3 +1845,84 @@ def test_the_balance_report_reads_the_painted_shape_not_a_cap_that_made_it():
                  _anchors(), clause_cap=2)
     assert not [f for f in c.findings if f.code == "figure_thin_line"], \
         [f.as_line() for f in c.findings]
+
+# ── v2 step 6: the scene sentence is written by code, from typed fields.
+
+_TYPED = {
+    "setting": {"place": "on an old arched wooden footbridge",
+                "time": "at dusk", "weather": "in cold drizzle",
+                "props": ["a frayed rope barrier", "iron lanterns"]},
+    "beats": [{"who": "Boss Frey", "verb": "plants", "object": "a boot on the "
+               "first plank", "manner": "axe raised"},
+              {"who": "Colum Bidae", "verb": "crouches", "object": "on the railing"}],
+    "figures": [{"name": "Boss Frey", "pose": "blocking the bridge"},
+                {"name": "Colum Bidae", "pose": "watching the far bank"}],
+}
+
+
+def _typed_plan(**over):
+    data = dict(_TYPED)
+    data.update(over)
+    block = "<image_plan>" + json.dumps(data) + "</image_plan>"
+    plan = ip.extract_plan(block)
+    assert plan is not None
+    return plan
+
+
+def test_a_typed_plan_renders_its_scene_sentence_from_the_fields():
+    plan = _typed_plan()
+    assert plan.setting.typed() and len(plan.beats) == 2
+    scene = ip.render_scene(plan)
+    assert scene.startswith("On an old arched wooden footbridge, at dusk, in cold "
+                            "drizzle, with a frayed rope barrier and iron lanterns.")
+    assert "Boss Frey plants a boot on the first plank, axe raised." in scene
+    assert "Colum Bidae crouches on the railing." in scene
+    c = _compose(plan)
+    assert scene.rstrip(".") in c.prompt
+
+
+def test_a_typed_scene_cannot_produce_the_shapes_the_old_prose_did(monkeypatch):
+    """The three measured failures are unrepresentable, not merely reported."""
+    plan = _typed_plan()
+    codes = {f.code for f in ip.lint_plan(plan, _anchors())}
+    assert codes.isdisjoint({"scene_dangling_name", "collective_subject",
+                             "duplicate_mention", "identity_left_in_scene"}), codes
+
+
+def test_a_typed_beat_missing_its_verb_is_a_beat_the_renderer_skips():
+    plan = _typed_plan(beats=[{"who": "Boss Frey", "verb": "plants",
+                               "object": "a boot on the plank"},
+                              {"who": "Marvin"}])          # no verb: not a sentence
+    scene = ip.render_scene(plan)
+    assert "Marvin" not in scene, scene
+    assert "Boss Frey plants a boot on the plank" in scene
+
+
+def test_a_typed_scene_over_the_cap_drops_whole_beats_not_clauses():
+    beats = [{"who": f"Villager {i}", "verb": "holds", "object": "a torch",
+              "manner": "silently watching the road"} for i in range(8)]
+    figures = [{"name": f"Villager {i}", "pose": "holding a torch"} for i in range(8)]
+    plan = _typed_plan(beats=beats, figures=figures)
+    assert len(ip.render_scene(plan).split()) > ip._MAX_SCENE_WORDS
+    c = _compose(plan)
+    assert "dropped the beat" in " ".join(c.warnings), c.warnings
+    scene = c.prompt.split(" Exactly ")[0].split("of this world. ", 1)[-1]
+    assert len(scene.split()) <= ip._MAX_SCENE_WORDS, scene
+    # A beat is dropped WHOLE — a kept beat never loses its tail, so the rendered
+    # scene ends on a complete beat rather than on half a clause.
+    assert scene.rstrip().endswith("silently watching the road."), scene
+
+
+def test_a_negation_inside_a_typed_field_is_still_reported():
+    plan = _typed_plan(setting={"place": "on a bridge without any railing at all"})
+    codes = [(f.code, f.subject) for f in ip.lint_plan(plan, _anchors())]
+    assert ("negation_clause", "setting.place") in codes, codes
+
+
+def test_a_legacy_scene_sentence_still_parses_and_is_painted_verbatim():
+    block = "<image_plan>" + json.dumps({
+        "scene": "Boss Frey blocks the bridge", "figures": [{"name": "Boss Frey"}]}) +         "</image_plan>"
+    plan = ip.extract_plan(block)
+    assert plan is not None and not plan.setting.typed()
+    assert ip.render_scene(plan) == "Boss Frey blocks the bridge"
+    assert "Boss Frey blocks the bridge." in _compose(plan).prompt

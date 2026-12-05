@@ -777,8 +777,48 @@ class Figure:
 
 
 @dataclass
+class Setting:
+    """Where the frame is — typed, so the renderer can write the sentence.
+
+    `place` is a PREPOSITIONAL phrase ("on an old arched wooden footbridge"); the
+    renderer joins `place, time, weather` and hangs `props` off it. `text` is the
+    legacy form: a whole scene sentence the model wrote, painted verbatim.
+    """
+    place: str = ""
+    time: str = ""
+    weather: str = ""
+    props: list[str] = field(default_factory=list)
+    text: str = ""
+
+    def typed(self) -> bool:
+        return bool(self.place or self.time or self.weather or self.props)
+
+
+@dataclass
+class Beat:
+    """One action in the frame: who, what they do, to what, and how.
+
+    A beat is the unit the scene sentence used to be made of by hand. The renderer
+    joins `who verb object, manner` — so a beat can never come out as a bare name
+    ("…grips a gear, Marvin."), never as a crowd noun, and never carries a negation
+    the model would have to be corrected for: those shapes are unrepresentable in
+    the fields.
+    """
+    who: str = ""
+    verb: str = ""
+    object: str = ""
+    manner: str = ""
+    text: str = ""          # a beat sent as a plain string: painted verbatim
+
+    def typed(self) -> bool:
+        return bool(self.who and self.verb)
+
+
+@dataclass
 class ImagePlan:
-    scene: str = ""
+    scene: str = ""                                  # legacy: model-written sentence
+    setting: Setting = field(default_factory=Setting)
+    beats: list[Beat] = field(default_factory=list)
     figures: list[Figure] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)   # monsters/objects, not cast
     lighting: str = ""
@@ -872,9 +912,11 @@ def _plan_from_json(data: dict[str, Any]) -> ImagePlan | None:
             look=str(item.get("look") or item.get("appearance") or "").strip(),
             source=str(item.get("source") or "").strip(),
         ))
+    setting = _setting_from_json(data)
+    beats = _beats_from_json(data)
     # A scene with NO named cast is a legitimate plan ("a black pudding oozes
-    # down a corridor"), but a plan with neither cast nor scene is nothing.
-    if not figures and not str(data.get("scene") or "").strip():
+    # down a corridor"), but a plan with neither cast nor scene nor setting is nothing.
+    if not figures and not setting.typed() and not setting.text and not beats:
         return None
 
     ents = data.get("entities") or data.get("creatures") or []
@@ -884,12 +926,135 @@ def _plan_from_json(data: dict[str, Any]) -> ImagePlan | None:
     # number in a prompt is a thing the renderer may try to paint.
     return ImagePlan(
         scene=str(data.get("scene") or "").strip(),
+        setting=setting,
+        beats=beats,
         figures=figures,
         entities=[e.strip() for e in ents if isinstance(e, str) and e.strip()],
         lighting=str(data.get("lighting") or "").strip(),
         palette=str(data.get("palette") or "").strip(),
         mood=str(data.get("mood") or "").strip(),
     )
+
+
+def _setting_from_json(data: dict[str, Any]) -> Setting:
+    """The typed setting, or the legacy `scene` sentence in `text`.
+
+    A model that answers with only `scene` still works: that path is painted
+    verbatim and reported on (see `lint_plan`). A model that answers with a typed
+    setting never authors the sentence at all.
+    """
+    raw = data.get("setting") or data.get("place") or {}
+    legacy = str(data.get("scene") or "").strip()
+    if isinstance(raw, str):
+        raw = {"place": raw}
+    if not isinstance(raw, dict):
+        raw = {}
+    props = raw.get("props") or raw.get("details") or raw.get("objects") or []
+    if isinstance(props, str):
+        props = [props]
+    setting = Setting(
+        place=str(raw.get("place") or raw.get("location") or "").strip(),
+        time=str(raw.get("time") or raw.get("when") or "").strip(),
+        weather=str(raw.get("weather") or "").strip(),
+        props=[str(x).strip() for x in props if str(x).strip()]
+        if isinstance(props, list) else [],
+        text="" if (raw.get("place") or raw.get("location")) else legacy,
+    )
+    return setting
+
+
+def _beats_from_json(data: dict[str, Any]) -> list[Beat]:
+    raw = data.get("beats") or data.get("actions") or []
+    if isinstance(raw, dict):                 # {"Seta Onix": "draws her bow"}
+        raw = [{"who": k, "verb": v} for k, v in raw.items()]
+    if not isinstance(raw, list):
+        return []
+    beats: list[Beat] = []
+    for item in raw:
+        if isinstance(item, str):
+            beats.append(Beat(text=item.strip()))
+            continue
+        if not isinstance(item, dict):
+            continue
+        beats.append(Beat(
+            who=str(item.get("who") or item.get("name") or "").strip(),
+            verb=str(item.get("verb") or item.get("action") or "").strip(),
+            object=str(item.get("object") or item.get("target") or "").strip(),
+            manner=str(item.get("manner") or item.get("how") or "").strip(),
+        ))
+    return beats
+
+
+def render_scene(plan: ImagePlan) -> str:
+    """The scene sentence: WRITTEN BY CODE from `setting` + `beats`.
+
+    Everything the old prose sentence could get wrong is unrepresentable here — a
+    crowd noun (beats name individuals), a negation (the fields say what is there),
+    a dangling name (a typed beat needs a verb), and a verb-as-object ("bars the
+    crossing" read as a road barrier) because the verb and the object are separate
+    fields. A legacy `scene` is returned as written.
+    """
+    if plan.setting.text:
+        return plan.setting.text.strip()
+    if not plan.setting.typed() and not plan.beats:
+        return plan.scene.strip()          # an ImagePlan built without a parse
+    lead = [p for p in (plan.setting.place, plan.setting.time, plan.setting.weather)
+            if p]
+    sentence = ", ".join(lead)
+    if plan.setting.props:
+        props = plan.setting.props
+        joined = (props[0] if len(props) == 1
+                  else ", ".join(props[:-1]) + " and " + props[-1])
+        sentence = f"{sentence}, with {joined}" if sentence else f"With {joined}"
+    parts = [sentence] + [_beat_text(b) for b in plan.beats if _beat_text(b)]
+    parts = [p for p in parts if p]
+    if not parts:
+        return ""
+    out = ". ".join(p.rstrip(". ") for p in parts) + "."
+    return out[0].upper() + out[1:] if out else ""
+
+
+def _beat_text(beat: Beat) -> str:
+    if beat.text:
+        return beat.text.strip().rstrip(". ")
+    if not (beat.who and beat.verb):
+        return ""                              # a half beat is not a sentence
+    out = f"{beat.who} {beat.verb}"
+    if beat.object:
+        out += f" {beat.object}"
+    if beat.manner:
+        out += f", {beat.manner}"
+    return out
+
+
+def _typed_scene_parts(plan: ImagePlan) -> list[tuple[str, str]]:
+    """Each typed scene string with the label to report it under."""
+    out: list[tuple[str, str]] = []
+    st = plan.setting
+    for label, text in (("setting.place", st.place), ("setting.time", st.time),
+                        ("setting.weather", st.weather)):
+        if text:
+            out.append((label, text))
+    out.extend(("setting.props", p) for p in st.props if p)
+    for i, b in enumerate(plan.beats, 1):
+        if b.text:
+            out.append((f"beat {i}", b.text))
+        for label, text in (("who", b.who), ("verb", b.verb),
+                            ("object", b.object), ("manner", b.manner)):
+            if text:
+                out.append((f"beat {i} {label}", text))
+    return out
+
+
+def _setting_text(plan: ImagePlan) -> str:
+    """Every string a typed setting/beat carries — for the lint's checks."""
+    bits: list[str] = []
+    st = plan.setting
+    bits.extend(p for p in (st.place, st.time, st.weather, st.text) if p)
+    bits.extend(st.props)
+    for b in plan.beats:
+        bits.extend(p for p in (b.who, b.verb, b.object, b.manner, b.text) if p)
+    return ". ".join(bits)
 
 
 def _canonical_field(key: str) -> str | None:
@@ -1197,7 +1362,7 @@ def _spelling_gaps(plan: "ImagePlan", anchors: dict[str, Anchor]) -> list[tuple[
     # Where a sheet name was shortened, and where it was shortened FROM: the scene
     # sentence and another figure's POSE both get read by the renderer, and a name
     # that looks different from the one already described is a name painted twice.
-    haystacks = [("scene", plan.scene)] + [(f.name, f.pose) for f in plan.figures
+    haystacks = [("scene", render_scene(plan))] + [(f.name, f.pose) for f in plan.figures
                                            if isinstance(f, Figure)]
     out: list[tuple[str, str, str]] = []
     for name in anchors:
@@ -1275,7 +1440,7 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
             # `"look": ""`, and his figure line was "Boss Frey: raising a heavy battle
             # axe overhead". The composer does not carry a description from one field
             # to another — that is language editing — but it can point at it.
-            said = _scene_description(plan.scene, f.name)
+            said = "" if plan.setting.typed() else _scene_description(plan.scene, f.name)
             if said:
                 add(Finding("identity_left_in_scene", f.name,
                             f"you described {f.name} as {said!r} in the scene sentence "
@@ -1287,9 +1452,26 @@ def lint_plan(plan: ImagePlan, anchors: dict[str, Anchor], *,
                             "no Visual Anchor and no `look` — this name is painted "
                             "with no appearance at all; look it up or drop the figure"))
 
-    # A name the sentence brings up and then drops. The composer never edits the
-    # model's prose, and a TRIM is not allowed to create this shape either (see
-    # _trim_scene); when the model wrote it itself, the correction pass is told.
+    # A TYPED scene is written by this module, so the prose shapes below cannot
+    # occur in it — the checks that used to police the model's sentence are only
+    # for the legacy one. What a typed plan CAN get wrong is the CONTENT of its
+    # fields (a negation, a crowd noun, a note to the bot), so those are checked
+    # per component instead of per sentence.
+    if plan.setting.typed() or plan.beats:
+        for label, text in _typed_scene_parts(plan):
+            if has_negation(text):
+                add(Finding("negation_clause", label,
+                            f"({', '.join(_negated_words(text))!r}) in {text!r} says "
+                            "what to leave OUT of the frame; a renderer paints the "
+                            "thing a field names — say what IS there"))
+            if is_collective(text):
+                add(Finding("collective_subject", label,
+                            f"{_collective_phrase(text)!r} names the cast collectively "
+                            "— a beat names ONE figure; a crowd noun makes the image "
+                            "model paint extra unnamed people"))
+    # The prose checks below read `plan.scene`, which is EMPTY for a typed plan —
+    # so they are inert there without a second branch, and a legacy sentence still
+    # gets told what is wrong with it.
     for name in _dangling_tail_names(plan.scene, [f.name for f in plan.figures]):
         add(Finding("scene_dangling_name", name,
                     f"the scene sentence ends on the bare name {name!r} with nothing "
@@ -1802,6 +1984,46 @@ def _render_text(r: _Render) -> str:
 # A name the scene only ever mentions after one of these is a place, not an actor.
 
 
+def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]]:
+    """The scene sentence plus the cuts it needed, as `cuts` entries.
+
+    Typed plans cut from the TAIL OF THE BEAT LIST — a whole beat, never a clause,
+    because a beat is the smallest unit that still says who does what. A legacy
+    sentence keeps the clause-boundary trimmer it has always had (analysis §22: a
+    `split()[:45]` cut shipped "…grips a gear, Marvin.", a name with no verb).
+    """
+    cuts: list[str] = []
+    scene = render_scene(plan).strip().rstrip(". ")
+    if not scene:
+        return "", cuts
+    scene = scene[0].upper() + scene[1:]
+    words = len(scene.split())
+    if words <= _MAX_SCENE_WORDS:
+        return scene, cuts
+    if plan.setting.typed() or plan.beats:
+        beats = [b for b in plan.beats if _beat_text(b)]
+        while beats and len(render_scene(_replace_beats(plan, beats)).split()) >                 _MAX_SCENE_WORDS:
+            dropped = beats.pop()
+            cuts.append(f"scene: dropped the beat {_beat_text(dropped)!r} — the scene "
+                        f"ran to {words} words against the contract's "
+                        f"{_MAX_SCENE_WORDS}; a whole beat goes, never half a clause")
+        short = render_scene(_replace_beats(plan, beats)).strip().rstrip(". ")
+        return (short[0].upper() + short[1:]) if short else "", cuts
+    scene, gone = _trim_scene(scene, names, _MAX_SCENE_WORDS)
+    cuts.append(f"scene: the scene sentence ran to {words} words — trimmed to the "
+                f"contract's {_MAX_SCENE_WORDS} by dropping the tail clauses "
+                f"{', '.join(repr(g) for g in gone)}; the anchor lines are what the "
+                "model paints the characters from")
+    return scene, cuts
+
+
+def _replace_beats(plan: ImagePlan, beats: list[Beat]) -> ImagePlan:
+    """A copy of *plan* with fewer beats (no mutation of the caller's plan)."""
+    return ImagePlan(scene=plan.scene, setting=plan.setting, beats=beats,
+                     figures=plan.figures, entities=plan.entities,
+                     lighting=plan.lighting, palette=plan.palette, mood=plan.mood)
+
+
 def compose_prompt(
     plan: ImagePlan,
     anchors: dict[str, Anchor],
@@ -1846,7 +2068,7 @@ def compose_prompt(
                          read_paths=read_paths, snippet_paths=snippet_paths,
                          request_text=request_text)
     figures = [f for f in (_as_figure(x) for x in plan.figures) if f is not None]
-    if not figures and not plan.scene.strip():
+    if not figures and not render_scene(plan).strip():
         # An empty plan must never paint an empty prompt: the caller's raw-request
         # fallback is a better image than nothing.
         raise ValueError("image plan has neither figures nor a scene")
@@ -1990,24 +2212,14 @@ def compose_prompt(
                 counts[w] = counts.get(w, 0) + 1
     shared = {w for w, n in counts.items() if n > 1}
 
-    scene = plan.scene.strip().rstrip(". ")
-    if scene:
-        scene = scene[0].upper() + scene[1:]
-    # The contract's own word cap, enforced: a runaway scene sentence is how an
-    # 11-figure request became 3,468 characters of mush with no anchors left (§4).
-    scene_words = len(scene.split())
-    if scene_words > _MAX_SCENE_WORDS:
-        scene, gone = _trim_scene(scene, [f.name for f, _ in resolved],
-                                  _MAX_SCENE_WORDS)
-        warnings.append(f"scene sentence ran to {scene_words} words — trimmed to the "
-                        f"contract's {_MAX_SCENE_WORDS} by dropping the tail clauses "
-                        f"{', '.join(repr(g) for g in gone)}; the anchor lines are what "
-                        "the model paints the characters from")
-    # The scene sentence is the model's sentence. Everything the composer notices
-    # about it — a crowd noun naming the cast, a name enumerated twice — is in
-    # `findings`, and the correction turn is where it gets fixed. The one thing
-    # still enforced here is the contract's own word cap above, because that is a
-    # budget and not an interpretation.
+    scene, scene_cuts = _scene_for_prompt(plan, [f.name for f, _ in resolved])
+    for scene_cut in scene_cuts:
+        warnings.append(scene_cut.split(": ", 1)[-1])
+    # A LEGACY scene sentence is the model's sentence: everything the composer
+    # notices about it — a crowd noun naming the cast, a name enumerated twice — is
+    # in `findings`, and the correction turn is where it gets fixed. A TYPED scene
+    # is written by `render_scene` from typed fields, so there is no prose to police
+    # and the cap cuts whole beats instead of clauses.
 
     count = len(resolved)
     front_n = min(foreground, count)
@@ -2253,8 +2465,8 @@ def compose_prompt(
 
     if shared:
         log.debug("shared palette tokens in this scene: %s", ", ".join(sorted(shared)))
-    cuts = [w for w in warnings
-            if w.startswith(("budget ", "clause cap "))]
+    cuts = list(scene_cuts) + [w for w in warnings
+                               if w.startswith(("budget ", "clause cap "))]
     return Composed(prompt=prompt, figures=count, foreground=front_n,
                     cuts=cuts, warnings=warnings, findings=findings,
                     block_chars=block_chars,

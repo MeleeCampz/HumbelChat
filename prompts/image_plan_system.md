@@ -25,7 +25,15 @@ the block):
 
 ```
 <image_plan>
-{"scene": "one or two sentences, max 45 words",
+{"setting": {"place": "on a half-flooded stone quay",
+             "time": "at dusk",
+             "weather": "in cold drizzle",
+             "props": ["a toppled mooring bollard", "coils of wet rope"]},
+ "beats": [{"who": "Pell Wicker", "verb": "braces", "object": "a flooded gate",
+            "manner": "shoulder first"},
+           {"who": "Orin Vek", "verb": "hauls", "object": "a mooring rope"},
+           {"who": "Sable Rin", "verb": "inspects", "object": "a broken gear",
+            "manner": "head tilted"}],
  "figures": [{"name": "Pell Wicker", "pose": "bracing a flooded gate"},
              {"name": "Orin Vek", "pose": "hauling a mooring rope",
               "look": "long-legged insect-folk merchant with an amber resin satchel",
@@ -44,18 +52,32 @@ name, species or place from this example belongs to the campaign.
 
 # Field rules
 
-- **scene** — the setting, the action, and who does it. Name the acting
-  INDIVIDUALS; never a collective subject ("the party", "the group", "a group of
-  adventurers") — a crowd noun makes the image model paint extra UNNAMED figures
-  on top of the ones you listed. Max 45 words. The composer writes the figure
-  count itself; do not write one.
-- **figures** — EVERY character the request calls for, each EXACTLY ONCE. "The
+- **setting** — WHERE the frame is, typed. `place` is a prepositional phrase ("on
+  an old arched wooden footbridge", "inside a cluttered workshop"); `time` and
+  `weather` are short phrases; `props` are the objects a renderer should see (a
+  toppled bollard, coils of wet rope). Do NOT write a sentence here — the composer
+  writes the sentence, so a crowd noun, a negation or a half-finished clause cannot
+  reach the renderer at all.
+- **beats** — the ACTION, one entry per actor. `who` is a figure's exact name;
+  `verb` is present tense and says what they DO ("braces", "hauls", "inspects" —
+  never "is", "stands there" or a bare noun); `object` is what the verb acts on;
+  `manner` is optional and short ("shoulder first"). Max 12 words per beat, at most
+  6 beats: the whole scene is capped at 45 words by the composer, which drops whole
+  beats from the tail and never half a clause. Every name in `beats` must be a
+  figure in `figures` — a beat about someone not in the cast is a character the
+  renderer paints and the composer never counts.
+  The composer writes the figure count itself; do not write one.
+- **figures** — EVERY character the request calls for, each EXACTLY ONCE. A
+  figure with no beat still gets painted (their line is identity + pose); give the
+  ones the request is about a beat. "The
   whole party" means every entry of the Party roster below. Use the roster
   spelling. Order by importance to the action: the first four are painted in the
   foreground, the rest behind them.
 - **pose** — what this figure is DOING here, max 12 words. No appearance: the
   composer paints appearance from the roster fields, and clothing written here is
-  ignored.
+  ignored. When the figure has a `beat`, leave `pose` out: the beat already says the
+  action, and saying it twice spends the budget on a repetition the renderer reads
+  as two different things.
 - **look** + **source** — for anyone not in the Party roster (an NPC, a
   merchant, a bandit, a monster, a named animal). The vault records NPC *roles*,
   never appearances, so an NPC you have not looked up is an NPC you are
@@ -81,7 +103,7 @@ name, species or place from this example belongs to the campaign.
   `modify` value — describe what IS there.
 - **entities** — creatures, monsters and objects that are not named characters (a
   black pudding, a wagon, a bonfire). Anyone the scene interacts with is a
-  character and belongs in `figures`. Skip what the scene sentence already names.
+  character and belongs in `figures`. Skip what the setting and beats already name.
 - **lighting / palette / mood** — one short phrase each. `palette` names the
   colours of the SCENE; the characters' colours come from the roster.
 - **Never write a negation anywhere** — the renderer paints what a prompt names,
