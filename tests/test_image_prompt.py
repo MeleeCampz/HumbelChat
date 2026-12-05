@@ -1745,21 +1745,22 @@ def test_a_typed_beat_missing_its_verb_is_a_beat_the_renderer_skips():
 
 
 def test_a_typed_scene_over_the_cap_drops_whole_beats_not_clauses():
-    # A typed scene's cap scales with the cast (10 words per figure above three), so a
-    # run-over needs genuinely long beats — here eight of ~17 words against a cap of 95.
+    # A typed scene's cap scales with the cast (20 words per figure above three), so a
+    # run-over needs genuinely long beats — here eight of ~30 words against a cap of 145.
     beats = [{"who": f"Villager {i}", "verb": "holds", "object": "a torch",
-              "manner": "silently watching the darkening road for riders"}
+              "manner": "silently watching the darkening road for riders, "
+                        "lantern raised, hood pulled low against the wind"}
              for i in range(8)]
     figures = [{"name": f"Villager {i}", "pose": "holding a torch"} for i in range(8)]
     plan = _typed_plan(beats=beats, figures=figures)
-    assert len(ip.render_scene(plan).split()) > ip._MAX_SCENE_WORDS + 10 * 5
+    assert len(ip.render_scene(plan).split()) > ip._MAX_SCENE_WORDS + 20 * 5
     c = _compose(plan)
     assert "dropped the beat" in " ".join(c.warnings), c.warnings
     scene = c.prompt.split(" Exactly ")[0].split("of this world. ", 1)[-1]
-    assert len(scene.split()) <= ip._MAX_SCENE_WORDS + 10 * 5, scene
+    assert len(scene.split()) <= ip._MAX_SCENE_WORDS + 20 * 5, scene
     # A beat is dropped WHOLE — a kept beat never loses its tail, so the rendered
     # scene ends on a complete beat rather than on half a clause.
-    assert scene.rstrip().endswith("watching the darkening road for riders."), scene
+    assert scene.rstrip().endswith("hood pulled low against the wind."), scene
 
 
 def test_a_negation_inside_a_typed_field_is_still_reported():

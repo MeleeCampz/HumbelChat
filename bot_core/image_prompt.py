@@ -176,9 +176,13 @@ _HARD_CAP = 3600          # the size the current pipeline has always held
 # the prompt still does not fit, the frame is too crowded for one image (frame split,
 # `IMAGE_PROMPT_FRAME_SPLIT_AT`) and the ladder says so instead of truncating.
 _MIN_FIGURE_CHARS = 300
-#: How many extra scene words a typed plan may use per figure above three: one beat is
-#: up to 12 words, so a cast of six needs room to say what six characters are doing.
-_SCENE_WORDS_PER_EXTRA_FIGURE = 10
+#: How many extra scene words a typed plan may use per figure above three. One beat is up
+#: to 12 words PLUS its object and manner, so 10 was too tight: a six-figure scene hit the
+#: cap and the composer dropped beats TWICE in one batch (3 of 6 beats in a town square,
+#: 2 of 6 in a snow fight) while keeping all the props — an action is what a figure is
+#: doing, and dropping it leaves a cast standing still. 20 is the headroom a real beat
+#: needs; the cap still bites on a runaway scene, and props are separately capped by count.
+_SCENE_WORDS_PER_EXTRA_FIGURE = 20
 #: How many scene props a frame may carry. Not a word budget: they are short concrete
 #: nouns, and counting them against the scene cap cost a town square its statue, its
 #: walkways and its stalls (measured, v2 E).

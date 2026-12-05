@@ -178,12 +178,18 @@ def _print_table(rows: Sequence[dict[str, Any]], *, show_diff: bool) -> None:
 # ── painting (container only) ─────────────────────────────────────────────────
 
 async def paint(prompts: Sequence[str], *, size: int,
-                out: pathlib.Path) -> list[str]:
-    """Paint the re-rendered prompts in ONE image-mode window (container only)."""
+                out: pathlib.Path, seeds: Sequence[int | None] | None = None) -> list[str]:
+    """Paint the re-rendered prompts in ONE image-mode window (container only).
+
+    `seeds` pins the sampler per prompt. On this stack (8 steps, CFG 1.0) the seed is the
+    only variable left inside the renderer, so a replay painted with the seed the ORIGINAL
+    used is a paired comparison — the prompt is then the only thing that changed.
+    """
     if not prompts:
         return []
     out.mkdir(parents=True, exist_ok=True)
-    results = await images.generate_images(list(prompts), size=size)
+    results = await images.generate_images(list(prompts), size=size,
+                                           seeds=list(seeds) if seeds else None)
     saved: list[str] = []
     for i, png in enumerate(results, 1):
         if isinstance(png, Exception) or png is None:
@@ -211,6 +217,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--paint", action="store_true",
                     help="paint the re-rendered prompts (needs the bot container: Studio + .env)")
     ap.add_argument("--size", type=int, default=1024, help="paint size (default 1024)")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="pin the sampler for every replayed prompt (paired comparison); "
+                         "a record's own paint.seed is used when this is omitted and the "
+                         "record has one")
     ap.add_argument("--out", default="", help="paint output dir (default data/image_probes/replay-<ts>)")
     args = ap.parse_args(argv)
 
@@ -260,7 +270,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = pathlib.Path(args.out) if args.out else (
             _REPO_ROOT / "data" / "image_probes" / f"replay-{time.strftime('%Y%m%dT%H%M%S')}")
         print(f"painting {len(prompts)} prompt(s) into {out}")
-        saved = asyncio.run(paint(prompts, size=args.size, out=out))
+        # A record's own seed makes the replay a PAIR: same sampler, new prompt.
+        seeds: list[int | None] = []
+        for rec in records:
+            if not (rec.get("old_prompt") or ""):
+                continue
+            paint_line = rec.get("paint") or {}
+            seeds.append(args.seed if args.seed is not None
+                         else paint_line.get("seed"))
+        saved = asyncio.run(paint(prompts, size=args.size, out=out, seeds=seeds))
         print(f"  {len(saved)} frame(s) written")
 
     return 0 if all(r.get("rendered") for r in rows) else 1

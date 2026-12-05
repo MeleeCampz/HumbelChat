@@ -393,3 +393,31 @@ def test_dropping_one_tail_prop_is_enough_when_it_clears_the_cap():
     # The prop that was dropped is GONE from the scene it renders.
     dropped = prop_cuts[0].split("'")[1]
     assert dropped not in c.prompt, (dropped, c.prompt[:200])
+
+# ── the measurement hooks, which the batch scripts rely on ──────────────
+#
+# `order` and `scene_words` exist so a seeded A/B can ask two questions without a code
+# change; they must stay inert by default (the live path passes neither).
+
+
+def test_the_default_order_is_style_first_and_the_hook_can_move_it():
+    c = _compose(TWO)
+    assert c.prompt.startswith(STYLE.rstrip(". ") + ".")
+    scene_first = ip.compose_prompt(TWO, _anchors(), STYLE, foreground=4,
+                                   budget_kwargs={"base": 1100, "per_figure": 420,
+                                                  "hard_cap": 100000, "min_figure": 0},
+                                   world_rule=WORLD_RULE, order="scene-first")
+    assert "On a mossy forest path" in scene_first.prompt
+    assert scene_first.prompt.index("On a mossy forest path") < scene_first.prompt.index(STYLE)
+
+
+def test_the_scene_cap_hook_defaults_to_the_scaled_cap():
+    wide = ip.compose_prompt(TWO, _anchors(), STYLE, foreground=4,
+                             budget_kwargs={"base": 1100, "per_figure": 420,
+                                            "hard_cap": 100000, "min_figure": 0},
+                             world_rule=WORLD_RULE, scene_words=10 ** 4)
+    default = _compose(TWO)
+    assert wide.prompt  # a cap of 10 000 words never drops a beat
+    assert "dropped the beat" not in " ".join(wide.cuts)
+    assert default.figures == wide.figures == 2
+
