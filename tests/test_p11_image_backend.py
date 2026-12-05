@@ -176,10 +176,10 @@ def card(monkeypatch) -> dict[str, Any]:
     monkeypatch.setattr(B, "IMAGE_MODEL", "unsloth/Qwen-Image-2.1-Turbo-GGUF")
     # module state is card-global: every test starts from a clean window
     B._gen_lock = type(B._gen_lock)()
-    B._bot_switched = False
-    B._mode_switched_at = 0.0
-    B._last_bot_switch_at = 0.0
-    B._hold_started_at = 0.0
+    B.CARD.bot_switched = False
+    B.CARD.mode_switched_at = 0.0
+    B.CARD.last_bot_switch_at = 0.0
+    B.CARD.hold_started_at = 0.0
     B._background_tasks.clear()
     yield {"server": server, "sleeps": sleeps}
     B._background_tasks.clear()

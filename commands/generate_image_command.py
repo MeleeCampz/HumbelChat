@@ -24,6 +24,7 @@ import time
 import discord
 
 from bot_core import channel_delivery as cd
+from bot_core import progress
 from bot_core import image_records
 from bot_core.images import (
     ImageGenError,
@@ -136,17 +137,16 @@ async def handle_generate_image_command(
     # to the type it actually is at runtime instead of leaving a None-shaped hole.
     progress_msg = cast(discord.WebhookMessage, await interaction.followup.send("🎨 Preparing prompt…"))
 
+    # One progress surface, shared with the session batch (bot_core.progress): every
+    # edit is best-effort, retirement is explicit, and the phase→sentence mapping is
+    # this command's own (a session batch paints "2/3", /image paints a pixel size).
+    reporter = progress.ProgressReporter(progress_msg, label="/image")
+
     async def _progress(text: str) -> None:
-        try:
-            await progress_msg.edit(content=text)
-        except Exception as exc:  # noqa: BLE001 — progress must never fail the gen
-            log.debug("progress update failed: %s", exc)
+        await reporter.say(text)
 
     async def _cleanup() -> None:
-        try:
-            await progress_msg.delete()
-        except Exception as exc:  # noqa: BLE001 — cosmetic only
-            log.debug("progress cleanup failed: %s", exc)
+        await reporter.retire()
 
     async def _fail(text: str) -> None:
         """Answer a failed /image, whatever state the interaction window is in.
@@ -218,14 +218,19 @@ async def handle_generate_image_command(
     #    paint, switch back to rag afterwards (inside generate_image).
     await _progress("📖 Prompt ready — switching the GPU to image mode…")
 
-    def _phase(name: str) -> Coroutine[Any, Any, None] | None:
+    def _phase_text(name: str) -> str:
         if name == "loading":
-            return _progress("📖 Prompt ready — loading the image model (up to a minute)…")
-        if name == "painting":
-            # `side` is None when the user gave no size — the effective
-            # default is applied inside generate_image; show that, not "None".
-            return _progress(f"🖌️ Painting… ({side or IMAGE_DEFAULT_SIZE} px)")
-        return None
+            return "📖 Prompt ready — loading the image model (up to a minute)…"
+        if name.startswith("painting"):
+            # `side` is None when the user gave no size — the effective default is
+            # applied inside the backend; show that, not "None". A batch adds its
+            # fraction ("painting 2/2"), which is worth keeping in the line.
+            frac = name.split(maxsplit=1)[1] if " " in name else ""
+            suffix = f" {frac}" if frac and frac != "1/1" else ""
+            return f"🖌️ Painting… ({side or IMAGE_DEFAULT_SIZE} px){suffix}"
+        return ""
+
+    _phase = reporter.phase_hook(_phase_text)
 
     try:
         if len(frames) == 1:

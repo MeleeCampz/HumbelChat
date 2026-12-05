@@ -27,6 +27,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from types import TracebackType
@@ -270,18 +271,115 @@ def _wrap_request(text: str) -> str:
     return f"<request>\n{text}\n</request>"
 
 
-# What the LAST image in this channel was. A follow-up ("nochmal mit Fackeln",
-# "ohne die Banditen") is an edit of a frame, but the rewrite was amnesiac: it
-# re-planned from scratch and re-searched the same NPCs. In-memory and bounded —
-# a restart forgets, which is the right failure mode for a stale frame.
-_PLAN_MEMORY: "OrderedDict[Any, str]" = OrderedDict()
-_PLAN_MEMORY_MAX = 12
+#: Words that turn a request into an EDIT of the last frame ("nochmal mit
+#: Fackeln", "again but without the bandits", "same scene, at night"). A request
+#: without one of these starts a NEW picture, and the previous plan is not shown —
+#: injecting it anyway made an unrelated request re-use the wrong cast.
+_EDIT_MARKERS = (
+    "nochmal", "noch mal", "noch einmal", "wieder", "diesmal", "stattdessen",
+    "ohne", "aber mit", "statt ", "weiter", "bearbeite", "edit", "change",
+    "again", "instead", "same scene", "same image", "but with", "without",
+    "make it", "jetzt mit", "nun mit",
+)
+
+
+@dataclass
+class _FrameNote:
+    """One remembered frame: the plan as text, and when it was painted."""
+    note: str
+    painted_at: float
+
+
+class PlanMemory:
+    """The LAST frame painted in a channel, as a bounded, expiring note.
+
+    A follow-up ("nochmal mit Fackeln") is an edit of a frame, but an amnesiac
+    rewrite re-planned from scratch and re-searched the same NPCs. Two rules keep
+    the memory from becoming a liability, and both are explicit here rather than
+    implied by a module-level `OrderedDict`:
+
+      * **bounded + expiring** — `max_frames` entries, each dropped after `ttl_s`,
+        so a stale picture from an hour ago is not offered as the thing to edit.
+        A restart forgets everything, which is the right failure mode.
+      * **gated on the request** — the note is only shown when the request reads
+        like an edit (`looks_like_edit`). This is the "explicit edit gate": the
+        model is told "this may be an edit of the last frame" only when it
+        plausibly is.
+    """
+
+    def __init__(self, *, max_frames: int = 12, ttl_s: float = 3600.0) -> None:
+        self.max_frames = max_frames
+        self.ttl_s = ttl_s
+        self._frames: "OrderedDict[Any, _FrameNote]" = OrderedDict()
+
+    # -- writing -----------------------------------------------------------
+    def remember(self, key: Any, plan: image_prompt.ImagePlan,
+                 *, now: float | None = None) -> None:
+        if key is None:
+            return
+        stamp = time.monotonic() if now is None else now
+        self._frames[key] = _FrameNote(_plan_note(plan), stamp)
+        self._frames.move_to_end(key)
+        while len(self._frames) > self.max_frames:
+            self._frames.popitem(last=False)
+
+    # -- reading -----------------------------------------------------------
+    def previous(self, key: Any, request: str, *,
+                 now: float | None = None) -> str:
+        """The `<previous_image_plan>` block, or "" when there is nothing to show."""
+        if key is None or not looks_like_edit(request):
+            return ""
+        frame = self._frames.get(key)
+        if frame is None:
+            return ""
+        stamp = time.monotonic() if now is None else now
+        if self.ttl_s > 0 and stamp - frame.painted_at > self.ttl_s:
+            self._frames.pop(key, None)
+            return ""
+        return ("<previous_image_plan>\n"
+                "The plan of the LAST image painted in this channel. The new request "
+                "may be an edit of it (\"again, but with torches\", \"without the "
+                "bandits\"): keep what still applies and re-use the same characters. "
+                "If the new request is unrelated, ignore this block entirely.\n"
+                f"{frame.note}\n</previous_image_plan>")
+
+    def clear(self) -> None:
+        self._frames.clear()
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._frames
+
+
+#: The process's plan memory (one per bot). Tests replace it with a fresh
+#: `PlanMemory()`; nothing assigns into it from outside.
+PLANS = PlanMemory()
 _PREVIOUS_PLAN_MAX_CHARS = 700
+
+
+def looks_like_edit(request: str) -> bool:
+    """Does *request* read as an edit of the frame already painted?
+
+    Case-folded, whole-phrase matching: "without" must not fire inside
+    "withoutness", and "mit" is too short to be a marker at all.
+    """
+    text = f" {' '.join((request or '').casefold().split())} "
+    return any(f" {m} " in text for m in _EDIT_MARKERS)
 
 
 def _plan_note(plan: image_prompt.ImagePlan) -> str:
     """A plan rendered small enough to be worth re-reading every later turn."""
-    parts = [f"scene: {plan.scene}"]
+    parts: list[str] = []
+    scene = image_prompt.render_scene(plan)
+    if scene:
+        parts.append(f"scene: {scene}")
+    if plan.setting.typed():
+        for label, value in (("time", plan.setting.time),
+                             ("weather", plan.setting.weather)):
+            if value:
+                parts.append(f"{label}: {value}")
     for f in plan.figures:
         pose = str(getattr(f, "pose", "") or "").strip()
         parts.append(f"- {f.name}" + (f": {pose}" if pose else ""))
@@ -292,29 +390,17 @@ def _plan_note(plan: image_prompt.ImagePlan) -> str:
         if value:
             parts.append(f"{label}: {value}")
     note = "\n".join(parts)
-    return note if len(note) <= _PREVIOUS_PLAN_MAX_CHARS \
-        else note[:_PREVIOUS_PLAN_MAX_CHARS].rstrip() + " …"
+    if len(note) <= _PREVIOUS_PLAN_MAX_CHARS:
+        return note
+    return note[:_PREVIOUS_PLAN_MAX_CHARS].rstrip() + " …"
 
 
 def _remember_plan(key: Any, plan: image_prompt.ImagePlan) -> None:
-    if key is None:
-        return
-    _PLAN_MEMORY[key] = _plan_note(plan)
-    _PLAN_MEMORY.move_to_end(key)
-    while len(_PLAN_MEMORY) > _PLAN_MEMORY_MAX:
-        _PLAN_MEMORY.popitem(last=False)
+    PLANS.remember(key, plan)
 
 
-def _previous_plan_block(key: Any) -> str:
-    note = _PLAN_MEMORY.get(key) if key is not None else None
-    if not note:
-        return ""
-    return ("<previous_image_plan>\n"
-            "The plan of the LAST image painted in this channel. The new request "
-            "may be an edit of it (\"again, but with torches\", \"without the "
-            "bandits\"): keep what still applies and re-use the same characters. "
-            "If the new request is unrelated, ignore this block entirely.\n"
-            f"{note}\n</previous_image_plan>")
+def _previous_plan_block(key: Any, request: str = "") -> str:
+    return PLANS.previous(key, request)
 
 
 def _load_anchors() -> dict[str, image_prompt.Anchor]:
@@ -565,7 +651,7 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
     profile = prompt_profile.load()
     for w in profile.warnings:
         log.warning("campaign profile (%s): %s", profile.source, w)
-    prior = _previous_plan_block(memory_key)
+    prior = _previous_plan_block(memory_key, text)
     base_msg = _wrap_request(text)
     first_msg = f"{prior}\n\n{base_msg}" if prior else base_msg
     log.info("image plan requested: %s%s", text[:120],

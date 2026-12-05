@@ -214,10 +214,8 @@ class Card:
         mp.setattr(B, "IMAGE_LOAD_TIMEOUT_S", 0.02)
         mp.setattr(B, "IMAGE_MODE_HOLD_S", 0.0)
         mp.setattr(B, "asyncio", self._AsyncioProxy(asyncio, self.sleeps))
-        mp.setattr(B, "_bot_switched", False)
-        mp.setattr(B, "_hold_started_at", 0.0)
-        mp.setattr(B, "_mode_switched_at", 0.0)
-        mp.setattr(B, "_last_bot_switch_at", 0.0)
+        B.CARD.reset()
+        
         B._gen_lock = asyncio.Lock()
 
 

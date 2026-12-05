@@ -78,10 +78,10 @@ def _resp_json(payload: dict, status: int = 200):
 @pytest.fixture(autouse=True)
 def _reset_gen_state():
     backend._gen_lock = type(backend._gen_lock)()
-    backend._mode_switched_at = 0.0
-    backend._last_bot_switch_at = 0.0
-    backend._hold_started_at = 0.0
-    backend._bot_switched = False
+    backend.CARD.mode_switched_at = 0.0
+    backend.CARD.last_bot_switch_at = 0.0
+    backend.CARD.hold_started_at = 0.0
+    backend.CARD.bot_switched = False
     backend._background_tasks.clear()
     yield
 
@@ -631,7 +631,7 @@ class TestGenerateImage:
         # The real ensure_image_mode switches the card (that is what earns the
         # hold) — the fake must do the same.
         async def fake_ensure(on_phase=None):
-            backend._bot_switched = True
+            backend.CARD.bot_switched = True
 
         monkeypatch.setattr(backend, "ensure_image_mode", fake_ensure)
         sw = AsyncMock()
@@ -645,7 +645,7 @@ class TestGenerateImage:
 
         await images.generate_image("a")
         sw.assert_not_awaited()  # held — the deferred task is pending
-        assert backend._hold_started_at > 0
+        assert backend.CARD.hold_started_at > 0
         for _ in range(50):
             await asyncio.sleep(0.05)
             if sw.await_count:
@@ -660,8 +660,8 @@ class TestGenerateImage:
         sw = AsyncMock()
         monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
         now = __import__("time").monotonic()
-        backend._hold_started_at = now - 0.1
-        backend._mode_switched_at = now  # painting happened AFTER the hold was armed
+        backend.CARD.hold_started_at = now - 0.1
+        backend.CARD.mode_switched_at = now  # painting happened AFTER the hold was armed
         await backend.ensure_image_still_needed_or_restore()
         sw.assert_not_awaited()
         for t in list(backend._background_tasks):
@@ -683,7 +683,7 @@ class TestGenerateImage:
         async def fake_switch(mode: str) -> None:
             order.append(f"switch:{mode}")
             if mode == "image":
-                backend._bot_switched = True
+                backend.CARD.bot_switched = True
 
         async def fake_load() -> None:
             order.append("load")
@@ -702,7 +702,7 @@ class TestGenerateImage:
                             lambda **kw: _FakeClient([], [_resp_json({"mode": "rag"})]))
         await images.generate_image("a")
         assert order == ["switch:image", "load"]
-        assert backend._mode_switched_at > 0
+        assert backend.CARD.mode_switched_at > 0
 
         # Gen 2: helper now reports image mode + resident model → no switch,
         # no load, no switch-back (still inside the hold window).
@@ -957,8 +957,7 @@ class TestRewritePromptShape:
 
     @staticmethod
     def _fresh_memory(monkeypatch):
-        from collections import OrderedDict
-        monkeypatch.setattr(images, "_PLAN_MEMORY", OrderedDict())
+        monkeypatch.setattr(images, "PLANS", images.PlanMemory())
 
     async def test_the_answer_shape_is_said_by_code_not_left_to_the_chat_block(
             self, monkeypatch):
@@ -1109,9 +1108,11 @@ class TestRewritePromptShape:
         images._remember_plan((1, 2), images.image_prompt.ImagePlan(
             scene=long_scene,
             figures=[images.image_prompt.Figure(name="Seta Onix", pose="walking")]))
-        block = images._previous_plan_block((1, 2))
+        # v2 step 10: the note is shown only when the request reads like an edit.
+        assert images._previous_plan_block((1, 2), "a forge at dusk") == ""
+        block = images._previous_plan_block((1, 2), "nochmal, aber mit Fackeln")
         assert len(block) <= images._PREVIOUS_PLAN_MAX_CHARS + 400
-        assert "ignore this block entirely" in block   # unrelated → no contamination
+        assert "ignore this block entirely" in block   # it is still marked optional
         assert "word299" not in block
 
     def test_the_plan_memory_is_bounded(self, monkeypatch):
@@ -1119,10 +1120,10 @@ class TestRewritePromptShape:
         plan = images.image_prompt.ImagePlan(scene="s",
                                              figures=[images.image_prompt.Figure(
                                                  name="Seta Onix", pose="walking")])
-        for i in range(images._PLAN_MEMORY_MAX + 8):
+        for i in range(images.PLANS.max_frames + 8):
             images._remember_plan((1, i), plan)
-        assert len(images._PLAN_MEMORY) == images._PLAN_MEMORY_MAX
-        assert (1, 0) not in images._PLAN_MEMORY
+        assert len(images.PLANS) == images.PLANS.max_frames
+        assert (1, 0) not in images.PLANS
 
     def test_the_plan_memory_forgets_a_stale_frame_instead_of_hoarding_it(self):
         assert images._previous_plan_block(None) == ""
@@ -1395,8 +1396,8 @@ class TestHoldAndRefusalSemantics:
 
         await images.generate_image("a bird")
         sw.assert_awaited_once_with("rag")      # immediate restore, not deferred
-        assert backend._hold_started_at == 0.0   # hold never armed
-        assert backend._last_bot_switch_at == 0.0  # no bot switch to earn a hold
+        assert backend.CARD.hold_started_at == 0.0   # hold never armed
+        assert backend.CARD.last_bot_switch_at == 0.0  # no bot switch to earn a hold
 
     async def test_helper_refusal_surfaces_as_error(self, monkeypatch):
         """Helper 200-OK with detail "refused: ..." (Studio down) must NOT be
@@ -1421,8 +1422,8 @@ class TestHoldEventuallyExpires:
         sw = AsyncMock()
         monkeypatch.setattr(backend, "_switch_gpu_mode", sw)
         now = time.monotonic()
-        backend._hold_started_at = now - 0.1
-        backend._mode_switched_at = now          # painted during the hold -> defer
+        backend.CARD.hold_started_at = now - 0.1
+        backend.CARD.mode_switched_at = now          # painted during the hold -> defer
         await backend.ensure_image_still_needed_or_restore()
         sw.assert_not_awaited()
         for t in list(backend._background_tasks):
@@ -1434,7 +1435,7 @@ class TestHoldEventuallyExpires:
         # after the re-anchor can be EQUAL and read as "no new painting" — the host then restored
         # rag early and the mock was awaited (suite312b.log, P18).
         await asyncio.sleep(0.05)
-        backend._mode_switched_at = time.monotonic()
+        backend.CARD.mode_switched_at = time.monotonic()
         await backend.ensure_image_still_needed_or_restore()   # defers again (anchored)
         sw.assert_not_awaited()
         for t in list(backend._background_tasks):
@@ -1444,7 +1445,7 @@ class TestHoldEventuallyExpires:
         await asyncio.sleep(0.06)
         await backend.ensure_image_still_needed_or_restore()
         sw.assert_awaited_once_with("rag")
-        assert backend._hold_started_at == 0.0   # hold fully discharged
+        assert backend.CARD.hold_started_at == 0.0   # hold fully discharged
 
 
 class TestStartupHeal:
@@ -1876,3 +1877,102 @@ class TestDryRunLength:
         assert len(pieces) == 1
         assert "part" not in pieces[0]
         assert short_prompt in pieces[0]
+
+# ── v2 step 10: the state objects (plan memory, edit gate, progress) ───────
+
+
+class TestPlanMemoryObject:
+    """`PlanMemory` replaces a module-level `OrderedDict` with a bounded, expiring note."""
+
+    def _plan(self):
+        return images.image_prompt.ImagePlan(
+            scene="Seta Onix draws her bow",
+            figures=[images.image_prompt.Figure(name="Seta Onix", pose="drawing")])
+
+    def test_a_frame_expires_and_a_stale_one_is_not_offered_as_an_edit_target(self):
+        memory = images.PlanMemory(ttl_s=60)
+        memory.remember((1, 2), self._plan(), now=1000.0)
+        assert memory.previous((1, 2), "nochmal, aber mit Fackeln", now=1030.0)
+        assert memory.previous((1, 2), "nochmal, aber mit Fackeln", now=1061.0) == ""
+        assert (1, 2) not in memory, "an expired frame is dropped, not just hidden"
+
+    def test_a_new_picture_does_not_see_the_previous_plan(self):
+        memory = images.PlanMemory()
+        memory.remember((1, 2), self._plan())
+        assert memory.previous((1, 2), "ein Rudel Wölfe umzingelt das Lager") == ""
+        assert memory.previous((1, 2), "dasselbe Bild, aber ohne den Banditen"),             "a request that reads as an edit DOES see it"
+
+    def test_the_gate_matches_whole_words_only(self):
+        assert images.looks_like_edit("nochmal mit Fackeln")
+        assert images.looks_like_edit("Ohne die Banditen bitte")
+        assert not images.looks_like_edit("Withoutness is not a word")
+        assert not images.looks_like_edit("a wolf pack circles the camp")
+
+
+class TestCardWindowObject:
+    """`CardWindow` is the 4070's window state, one object instead of four globals."""
+
+    def test_only_a_bot_switch_earns_a_hold(self):
+        card = backend.CardWindow()
+        card.begin_window()
+        card.mark_switch("rag")            # a restore is not a switch TO image
+        card.stamp_painting_window()
+        assert not card.bot_switched
+        assert card.last_bot_switch_at == 0.0
+
+    def test_a_re_entry_during_the_hold_moves_the_anchor(self, monkeypatch):
+        card = backend.CardWindow()
+        card.begin_window()
+        card.mark_switch("image")
+        card.stamp_painting_window()
+        card.arm_hold()
+        armed = card.hold_started_at
+        assert armed > 0.0
+        card.mode_switched_at = armed + 1.0     # another window painted during the hold
+        assert card.reentered_during_hold()
+        card.discharge_hold()
+        assert not card.hold_active()
+
+    def test_reset_clears_every_field(self):
+        card = backend.CardWindow()
+        card.begin_window(); card.mark_switch("image"); card.stamp_painting_window()
+        card.arm_hold()
+        card.reset()
+        assert (card.bot_switched, card.mode_switched_at, card.last_bot_switch_at,
+                card.hold_started_at) == (False, 0.0, 0.0, 0.0)
+
+
+class TestProgressReporter:
+    """One never-failing progress message for /image and session batches."""
+
+    @pytest.mark.asyncio
+    async def test_an_edit_that_raises_never_reaches_the_caller(self):
+        from bot_core import progress
+
+        class _Msg:
+            async def edit(self, **kw):
+                raise RuntimeError("discord said no")
+
+            async def delete(self):
+                raise RuntimeError("and no to that too")
+
+        reporter = progress.ProgressReporter(_Msg(), label="test")
+        await reporter.say("🖌️ Painting…")      # must not raise
+        await reporter.retire()                  # must not raise
+
+    @pytest.mark.asyncio
+    async def test_the_phase_hook_returns_nothing_for_a_silent_phase(self):
+        from bot_core import progress
+
+        async def _edit(**kw):  # pragma: no cover - must not be called
+            raise AssertionError("edited for a phase with no text")
+
+        class _Msg:
+            edit = staticmethod(_edit)
+            async def delete(self):
+                return None
+
+        hook = progress.ProgressReporter(_Msg()).phase_hook(
+            lambda name: "" if name == "building" else f"🖌️ {name}")
+        assert hook("building") is None
+        assert hook("painting 1/2") is not None

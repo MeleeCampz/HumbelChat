@@ -41,7 +41,8 @@
         "bot_core/images.py": 90.0,
         "bot_core/prompt_profile.py": 91.2,
         "commands/generate_image_command.py": 96.1,
-        "bot_core/image_records.py": 97.9
+        "bot_core/image_records.py": 97.9,
+        "bot_core/progress.py": 96.0
       },
       "floor_pct": 93.9,
       "last_verified": {

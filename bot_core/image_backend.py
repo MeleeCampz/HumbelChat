@@ -32,6 +32,7 @@ import asyncio
 import base64
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import httpx
@@ -228,10 +229,79 @@ async def _ensure_image_loaded() -> None:
 # The 5070 (chat/Strata) is NEVER touched by any of this. The helper service
 # (scripts/gpu_switch_helper.py) wraps the compose stop/start + Studio
 # images/load|unload calls; scripts/gpu_switch.sh is its manual CLI twin.
-_mode_switched_at: float = 0.0   # end of the last painting window (mono time)
-_last_bot_switch_at: float = 0.0 # end of the last window where the BOT switched the card
-_hold_started_at: float = 0.0    # when the current deferred restore was scheduled
-_bot_switched = False            # the current window performed a mode switch
+@dataclass
+class CardWindow:
+    """The 4070's window state, as ONE object instead of four module globals.
+
+    Four bare globals (`_mode_switched_at`, `_last_bot_switch_at`,
+    `_hold_started_at`, `_bot_switched`) were read and mutated from five functions,
+    so "which window am I in?" could only be answered by finding every writer. The
+    rules they encode are one small state machine:
+
+      * a window BEGINS by clearing `bot_switched` (only the bot's own switch earns
+        a hold);
+      * painting ENDS a window (`stamp_painting_window`), which is the clock the
+        ``IMAGE_MODE_HOLD_S`` defer check compares against;
+      * a hold is ARMED at the end of a bot-switched window and MOVES forward when
+        another window re-enters image mode during it.
+
+    Kept in one place so a test (or a rehearsal) resets the card with `reset()`
+    instead of assigning four names and hoping it found them all.
+    """
+
+    bot_switched: bool = False
+    mode_switched_at: float = 0.0     # end of the last painting window (mono time)
+    last_bot_switch_at: float = 0.0   # end of the last window the BOT switched
+    hold_started_at: float = 0.0      # when the current deferred restore was armed
+
+    def begin_window(self) -> None:
+        """A new painting window starts: forget the previous switch."""
+        self.bot_switched = False
+
+    def mark_switch(self, mode: str) -> None:
+        """The bot switched the card (only ``image`` earns a hold)."""
+        if mode == "image":
+            self.bot_switched = True
+
+    def hold_active(self) -> bool:
+        """Is an ``IMAGE_MODE_HOLD_S`` window open (armed and not yet expired)?"""
+        return (self.hold_started_at > 0.0
+                and (time.monotonic() - self.hold_started_at) < IMAGE_MODE_HOLD_S)
+
+    def arm_hold(self) -> None:
+        self.hold_started_at = max(time.monotonic(), self.mode_switched_at)
+
+    def discharge_hold(self) -> None:
+        self.hold_started_at = 0.0
+
+    def reentered_during_hold(self) -> bool:
+        return bool(self.hold_started_at) and self.mode_switched_at > self.hold_started_at
+
+    def stamp_painting_window(self) -> None:
+        """Record the end of a painting window for the ``IMAGE_MODE_HOLD_S`` check.
+
+        Always stamp the window end (the defer check uses it to spot generations
+        that painted during a hold). Separately stamp the last BOT-switched window
+        — only those earn a hold at all: a window where someone else (manual
+        gpu_switch.sh) had already put the card in image mode gets no hold, so the
+        bot switches straight back to rag after it.
+        """
+        now = time.monotonic()
+        self.mode_switched_at = now
+        if self.bot_switched:
+            self.last_bot_switch_at = now
+
+    def reset(self) -> None:
+        """Test / rehearsal seam: no window, no hold, no switch."""
+        self.bot_switched = False
+        self.mode_switched_at = 0.0
+        self.last_bot_switch_at = 0.0
+        self.hold_started_at = 0.0
+
+
+#: The process's one card window. Named on purpose: the tests and the rehearsal
+#: reset THIS object (`CARD.reset()`), they do not re-create the state.
+CARD = CardWindow()
 
 
 def _switcher_enabled() -> bool:
@@ -241,25 +311,12 @@ def _switcher_enabled() -> bool:
 def _hold_active() -> bool:
     """Is an IMAGE_MODE_HOLD_S window currently open (armed by a bot switch and
     not yet expired)?"""
-    return (_hold_started_at > 0.0
-            and (time.monotonic() - _hold_started_at) < IMAGE_MODE_HOLD_S)
+    return CARD.hold_active()
 
 
 def _stamp_painting_window() -> None:
-    """Record the end of a painting window for the IMAGE_MODE_HOLD_S check.
-
-    Always stamp the window end (the defer check in
-    :func:`ensure_image_still_needed_or_restore` uses it to spot generations
-    that painted during a hold). Separately stamp the last BOT-switched
-    window — only those earn an IMAGE_MODE_HOLD_S hold at all: a window where
-    someone else (manual gpu_switch.sh) had already put the card in image mode
-    gets no hold, so the bot switches straight back to rag after it.
-    """
-    global _mode_switched_at, _last_bot_switch_at
-    now = time.monotonic()
-    _mode_switched_at = now
-    if _bot_switched:
-        _last_bot_switch_at = now
+    """Record the end of a painting window (see :meth:`CardWindow.stamp_painting_window`)."""
+    CARD.stamp_painting_window()
 
 
 def card_lock() -> asyncio.Lock:
@@ -338,14 +395,13 @@ async def ensure_image_still_needed_or_restore() -> None:
     the original arm time) and the restore would defer itself forever,
     leaving image mode stuck on permanently.
     """
-    global _hold_started_at
-    if _hold_started_at and _mode_switched_at > _hold_started_at:
+    if CARD.reentered_during_hold():
         log.info("image mode re-entered during the hold window — deferring "
                  "the switch-back again")
-        _hold_started_at = time.monotonic()
+        CARD.hold_started_at = time.monotonic()
         _spawn_restore_after_hold()
         return
-    _hold_started_at = 0.0
+    CARD.discharge_hold()
     await _switch_gpu_mode("rag")
 
 
@@ -411,9 +467,7 @@ async def _switch_gpu_mode(mode: str) -> None:
         # backend is unreachable — do NOT proceed to paint against a card
         # that never got the diffusion slot.
         raise ImageGenError(f"gpu-switch refused the switch to {mode}: {detail[:200]}")
-    global _bot_switched
-    if mode == "image":
-        _bot_switched = True
+    CARD.mark_switch(mode)
     if "health check failed" in detail:
         # SEVERITY only, not behaviour: the card IS in rag mode, so the mode
         # claim sent to retrieval stays "rag" — but this is not the healthy
@@ -623,15 +677,14 @@ async def _restore_rag_after_painting() -> None:
     immediately. Best-effort: never raises.
     """
     try:
-        global _hold_started_at
-        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and _hold_active():
+        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and CARD.hold_active():
             # A hold from an earlier bot switch is still open — extend it
             # (back-to-back generations pay no switch) and let the deferred
             # restore judge whether painting re-entered image mode.
             _spawn_restore_after_hold()
             return
-        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and _bot_switched:
-            _hold_started_at = max(time.monotonic(), _mode_switched_at)
+        if IMAGE_MODE_HOLD_S > 0 and _switcher_enabled() and CARD.bot_switched:
+            CARD.arm_hold()
             log.info("image mode held %.0f s after painting "
                      "(IMAGE_MODE_HOLD_S) — deferred switch-back scheduled",
                      IMAGE_MODE_HOLD_S)
@@ -725,7 +778,6 @@ async def generate_images(
     results: list[bytes | Exception] = []
     if not prompts:
         return results
-    global _bot_switched
 
     def _paint_record(index: int, *, seconds: float, png: bytes | None = None,
                       error: BaseException | None = None) -> None:
@@ -744,7 +796,7 @@ async def generate_images(
         image_records.write(rec)
 
     async with _gen_lock:
-        _bot_switched = False
+        CARD.begin_window()
         client = _image_client()
         try:
             try:

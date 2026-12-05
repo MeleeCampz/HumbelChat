@@ -32,13 +32,13 @@ import logging
 import pathlib
 import re
 import unicodedata
-from collections.abc import Coroutine
 from typing import Any
 
 import discord
 
 from bot_core import image_records
 from bot_core import images as I
+from bot_core import progress
 from bot_core.ai_client import _make_client, _validate_model, complete_text
 from bot_core.channel_delivery import (
     ChannelNotDeliverableError,
@@ -302,38 +302,32 @@ async def _paint_batch(
     """
     # ONE announcement/progress message, edited in place per phase and
     # deleted once the batch is done (kept as a reference so it can be).
-    progress: Any = None
+    progress_msg: Any = None
     if chan is not None:
         try:
-            progress = await chan.send(
+            progress_msg = await chan.send(
                 f"🎨 Painting highlights of **{name}** — {len(prompts)} moment(s). "
                 "Switching the GPU to image mode…"
             )
         except Exception as e:  # noqa: BLE001
             log.warning("highlight progress message failed: %s", e)
 
-    def _on_phase(phase_name: str) -> Coroutine[Any, Any, None] | None:
-        if progress is None:
-            return None
+    # The same progress surface the /image command uses (bot_core.progress): this
+    # path only supplies its own phase wording.
+    reporter = progress.ProgressReporter(progress_msg, label="session highlights")
+
+    def _phase_text(phase_name: str) -> str:
         if phase_name == "loading":
-            text = "📖 Loading the image model…"
-        elif phase_name.startswith("painting"):
+            return "📖 Loading the image model…"
+        if phase_name.startswith("painting"):
             frac = phase_name.split(maxsplit=1)[1] if " " in phase_name else ""
-            text = f"🖌️ Painting {frac}…"
-        else:
-            return None
-
-        async def _edit() -> None:
-            try:
-                await progress.edit(content=text)
-            except Exception as e:  # noqa: BLE001 — progress must never kill the batch
-                log.debug("highlight progress edit failed: %s", e)
-
-        return _edit()
+            return f"🖌️ Painting {frac}…"
+        return ""
 
     results: list[bytes | Exception]
     try:
-        results = await I.generate_images(prompts, on_phase=_on_phase, records=records)
+        results = await I.generate_images(prompts, on_phase=reporter.phase_hook(_phase_text),
+                                          records=records)
     except (I.ImageGenError, I.OpenAIError) as e:
         # A failed MODE switch (or backend outage) kills the whole batch —
         # report it per moment so delivery degrades to friendly lines instead
@@ -341,11 +335,7 @@ async def _paint_batch(
         log.error("highlight painting window failed: %s", e, exc_info=True)
         results = [e] * len(prompts)
 
-    if progress is not None:
-        try:
-            await progress.delete()
-        except Exception as e:  # noqa: BLE001
-            log.debug("highlight progress delete failed: %s", e)
+    await reporter.retire()
     return results
 
 
