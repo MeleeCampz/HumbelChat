@@ -304,6 +304,17 @@ IMAGE_PROMPT_MAX_CLAUSES_PER_FIGURE: int = _safe_int(
 # notes about THAT character deny are the ruling's data rule, not a composition correction
 # (§24), so they are cut in both settings. Set 1 to restore the correcting composer.
 IMAGE_CODE_CORRECTIONS: bool = _safe_bool(os.getenv("IMAGE_CODE_CORRECTIONS"), False)
+# ── Per-request record (pipeline v2, step 2) ───────────────────────
+# Every image request writes two JSON lines (a "rewrite" and a "paint" stage, same
+# request_id) with the plan, the tool turns, the evidence, the findings and the final
+# prompt — see bot_core/image_records.py. This is the A/B harness the rewrite is
+# measured with (`scripts/image_replay.py` re-renders the recorded PLAN through the
+# current composer). Cheap (a few KB per request); disable only to silence it.
+IMAGE_RECORD_ENABLED: bool = _safe_bool(os.getenv("IMAGE_RECORD_ENABLED"), True)
+# Empty = <KB_PATH>/../image_records, i.e. `data/image_records` (inside the bind mount,
+# so records are readable from the host).
+IMAGE_RECORD_DIR: str = os.getenv("IMAGE_RECORD_DIR", "").strip()
+
 # One sentence of CAMPAIGN DATA saying what kind of beings exist in the world (in a
 # Humblewood deployment: that every figure is animal-folk, so an undescribed bandit is
 # not painted as a person). It rides in the style sentence, which the composer's budget

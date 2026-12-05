@@ -201,7 +201,7 @@ def _si_patch(monkeypatch, *, prepare_fails: set[int], png: bytes = b"\x89PNG\r\
         idx = sum(1 for c in calls if c[0] == "prepare") - 1
         return None if idx in prepare_fails else f"REWRITTEN:{text[:12]}"
 
-    async def fake_batch(prompts, size=None, on_phase=None):
+    async def fake_batch(prompts, size=None, on_phase=None, records=None):
         calls.append(("batch", tuple(prompts)))
         return [png for _ in prompts]
 

@@ -38,6 +38,8 @@ import httpx
 from openai import (APIConnectionError, APIStatusError, APITimeoutError,
                    AsyncOpenAI)
 
+from bot_core import image_records
+
 from config.settings import (
     GPU_HEAL_ON_START,
     GPU_SWITCH_TIMEOUT_S,
@@ -656,6 +658,7 @@ async def generate_image(
     prompt: str,
     size: int | None = None,
     on_phase: Callable[[str], Any] | None = None,
+    record: image_records.ImageRecord | None = None,
 ) -> bytes:
     """Generate one image and return PNG bytes.
 
@@ -676,7 +679,8 @@ async def generate_image(
     # with the batch promising every prompt an entry and this function promising one PNG.
     results = await generate_images(
         [prompt], size=size,
-        on_phase=None if on_phase is None else _single_phase_callback(on_phase))
+        on_phase=None if on_phase is None else _single_phase_callback(on_phase),
+        records=[record] if record is not None else None)
     only = results[0] if results else None
     if isinstance(only, Exception):
         raise only                       # the caller's contract: fail loudly, not with a list
@@ -697,6 +701,7 @@ async def generate_images(
     prompts: list[str],
     size: int | None = None,
     on_phase: Callable[[str], Any] | None = None,
+    records: list["image_records.ImageRecord | None"] | None = None,
 ) -> list[bytes | Exception]:
     """Batch variant of :func:`generate_image` (#69): paint every prompt in
     ONE image-mode window — switch + load once, paint all while the image
@@ -721,15 +726,42 @@ async def generate_images(
     if not prompts:
         return results
     global _bot_switched
+
+    def _paint_record(index: int, *, seconds: float, png: bytes | None = None,
+                      error: BaseException | None = None) -> None:
+        """Stage line 2 of 2 for one request: what the paint cost and produced."""
+        if not records or index >= len(records):
+            return
+        rec = records[index]
+        if rec is None:
+            return
+        rec.stage = "paint"
+        rec.timings["paint_s"] = round(seconds, 1)
+        if error is not None:
+            rec.paint = {"seconds": round(seconds, 1), "error": str(error)[:300]}
+        else:
+            rec.paint = {"seconds": round(seconds, 1), "bytes": len(png or b""), "size": side}
+        image_records.write(rec)
+
     async with _gen_lock:
         _bot_switched = False
         client = _image_client()
         try:
-            await ensure_image_mode(on_phase)
+            try:
+                await ensure_image_mode(on_phase)
+            except ImageGenError as exc:
+                # The window never opened: name it on every record instead of failing
+                # silently at the call site (the batch still raises — its contract).
+                for idx in range(len(prompts)):
+                    _paint_record(idx, seconds=0.0, error=exc)
+                raise
             for i, prompt in enumerate(prompts, 1):
                 await emit_phase(on_phase, f"painting {i}/{total}")
+                started = time.monotonic()
                 try:
-                    results.append(await _generate_one(client, prompt, side))
+                    png = await _generate_one(client, prompt, side)
+                    results.append(png)
+                    _paint_record(i - 1, seconds=time.monotonic() - started, png=png)
                 except Exception as exc:  # noqa: BLE001 — the per-image promise
                     # below is the whole point of the batch: ONE bad moment must
                     # not abort the rest. A narrower catch made it a promise about
@@ -741,6 +773,7 @@ async def generate_images(
                     # still propagates: a cancelled /ai stop stays a stop.
                     log.error("batch image %d/%d failed: %s", i, total, exc, exc_info=True)
                     results.append(exc)
+                    _paint_record(i - 1, seconds=time.monotonic() - started, error=exc)
             _stamp_painting_window()
         finally:
             await _restore_rag_after_painting()

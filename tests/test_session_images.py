@@ -92,7 +92,7 @@ def _patch_pipeline(
         calls.append(f"prepare:{text[:20]}")
         return f"REWRITTEN: {text}"
 
-    async def fake_batch(prompts, size=None, on_phase=None):
+    async def fake_batch(prompts, size=None, on_phase=None, records=None):
         calls.append(("batch", tuple(prompts)))
         if on_phase is not None:
             for name in ("loading", "painting 1/3"):
@@ -262,7 +262,7 @@ class TestOrchestration:
         to the friendly total-failure note — never kill the background task."""
         _patch_pipeline(monkeypatch)
 
-        async def window_down(prompts, size=None, on_phase=None):
+        async def window_down(prompts, size=None, on_phase=None, records=None):
             raise images.ImageGenError("gpu-switch helper unreachable")
 
         monkeypatch.setattr(images, "generate_images", window_down)
@@ -276,7 +276,7 @@ class TestOrchestration:
     async def test_total_failure_posts_single_note(self, monkeypatch, tmp_path):
         calls = _patch_pipeline(monkeypatch)
 
-        async def all_fail(prompts, size=None, on_phase=None):
+        async def all_fail(prompts, size=None, on_phase=None, records=None):
             calls.append("batch")
             return [images.ImageGenError("down")] * len(prompts)
 

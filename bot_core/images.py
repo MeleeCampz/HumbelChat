@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -37,7 +38,7 @@ from openai import OpenAIError as OpenAIError  # re-exported: bot_core.session_i
 # catches it around generate_images, which re-exports it from bot_core.images
 
 # image_backend is the 4070 face: Studio HTTP + the gpu-switch helper.
-from bot_core import agent_loop, image_backend, image_prompt, prompt_profile
+from bot_core import agent_loop, image_backend, image_prompt, image_records, prompt_profile
 from bot_core.agent_loop import CompletionFn, looks_like_tool_call_fragment, run_agent_loop
 from bot_core.ai_client import _create_with_reasoning_fallback
 from bot_core.errors import extract_reply_text
@@ -372,6 +373,55 @@ def _make_completer(client: AsyncOpenAI) -> CompletionFn:
     return _complete
 
 
+# ── The per-request record (pipeline v2, step 2) ────────────────────────────
+# Two lines per request, same id: "rewrite" (what the model decided and the renderer
+# produced) and "paint" (filled by image_backend after the card window). The record is
+# how a finding, a cut or a regression is inspected later without re-running anything,
+# and it is what scripts/image_replay.py re-renders the recorded PLAN from.
+
+_RECORD_REPLY_MAX = 20_000      # a full plan reply is ~1-2k; a runaway one is not worth it
+_RECORD_CONTEXT_MAX = 20_000    # the raw tool transcript, until evidence is structured
+
+
+def _record_turn(rec: image_records.ImageRecord, out: str,
+                 meta: agent_loop.AgentTurnMeta) -> None:
+    rec.turns.append({
+        "reply": (out or "")[:_RECORD_REPLY_MAX],
+        "tool_calls": list(meta.tool_calls),
+        "tool_calls_detail": meta.tool_calls_detail,
+        "fallback": meta.fallback,
+        "fallback_reason": meta.fallback_reason,
+        "iterations": meta.iterations,
+    })
+    gathered = meta.gathered_context or ""
+    if gathered:
+        joined = (rec.gathered_context + "\n\n" + gathered).strip()
+        rec.gathered_context = joined[:_RECORD_CONTEXT_MAX]
+
+
+def _record_composed(rec: image_records.ImageRecord,
+                     composed: image_prompt.Composed,
+                     plan: image_prompt.ImagePlan | None,
+                     *, refined: bool = False) -> None:
+    """Fill what the RENDERER produced. The last call is the prompt that gets painted."""
+    if plan is not None:
+        payload = image_records._jsonable(plan)
+        if refined:
+            rec.refined_plan = payload
+            rec.refined = True
+        else:
+            rec.plan = payload
+    rec.prompt = composed.prompt
+    rec.figures = composed.figures
+    rec.foreground = composed.foreground
+    rec.block_chars = tuple(composed.block_chars)
+    rec.findings = [image_records._jsonable(f) for f in composed.findings]
+    rec.cuts = list(composed.cuts)
+    rec.warnings = list(composed.warnings)
+    rec.ungrounded = list(composed.ungrounded)
+    rec.invented = list(composed.invented)
+
+
 # ── The plan path (#84): the model plans, the composer writes the prompt ──
 
 _PLAN_FILE = Path(__file__).resolve().parent.parent / "prompts" \
@@ -697,6 +747,7 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
                           anchors: dict[str, image_prompt.Anchor],
                           profile: prompt_profile.Profile, text: str,
                           on_phase: Callable[[str], Any] | None = None,
+                          record: image_records.ImageRecord | None = None,
                           ) -> tuple[image_prompt.Composed, image_prompt.ImagePlan]:
     """One corrective turn, then a second composition — with the card restored.
 
@@ -729,6 +780,8 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
             # chat loop's 45 s is not that shape.
             budget_seconds=IMAGE_REWRITE_AGENT_BUDGET_SECONDS,
         )
+        if record is not None:
+            _record_turn(record, retry_out, retry_meta)
     retry = image_prompt.extract_plan(retry_out or "")
     if retry is None:
         log.warning("rewrite: the lookup pass returned no plan — keeping "
@@ -801,7 +854,8 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
 
 async def _rewrite_composed(text: str, complete: CompletionFn,
                             memory_key: Any = None,
-                            on_phase: Callable[[str], Any] | None = None) -> str:
+                            on_phase: Callable[[str], Any] | None = None,
+                            record: image_records.ImageRecord | None = None) -> str:
     """Plan the image with the chat model, then COMPOSE the prompt in code.
 
     Raises ImageGenError when no usable plan comes back; rewrite_prompt then
@@ -831,6 +885,8 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
             mention_attached_context=False,
             budget_seconds=IMAGE_REWRITE_AGENT_BUDGET_SECONDS,
         )
+        if record is not None:
+            _record_turn(record, out, meta)
         out = (out or "").strip()
         if meta.fallback and any(
             s in out.lower()
@@ -889,6 +945,9 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
         fixable = [f for f in composed.findings if f.fixable]
         for f in composed.findings:
             log.info("composer finding: %s", f.as_line())
+        if record is not None:
+            # First plan + first render, so a refinement's effect is diffable (#2).
+            _record_composed(record, composed, final_plan)
         ask: list[str] = []
         if worth:
             ask.append(_LOOKUP_NUDGE.replace("{{NAMES}}", ", ".join(worth)))
@@ -904,11 +963,17 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
                      "composing again", len(fixable),
                      (f", {', '.join(worth)} painted by name with no verified "
                       "appearance") if worth else "")
+            first_plan = final_plan
             composed, final_plan = await _correction_pass(
                 complete=complete, system=system, msg=msg, out=out, ask=ask,
                 worth=worth, meta=meta, composed=composed, plan=final_plan,
-                anchors=anchors, profile=profile, text=text, on_phase=on_phase)
-
+                anchors=anchors, profile=profile, text=text, on_phase=on_phase,
+                record=record)
+        else:
+            first_plan = final_plan
+        if record is not None:
+            _record_composed(record, composed, final_plan,
+                             refined=final_plan is not first_plan)
         _remember_plan(memory_key, final_plan)
         if composed.invented:
             # The appearance ruling (§24): an NPC description the vault does not contradict is
@@ -928,7 +993,8 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
 
 
 async def rewrite_prompt(text: str, memory_key: Any = None,
-                         on_phase: Callable[[str], Any] | None = None) -> str:
+                         on_phase: Callable[[str], Any] | None = None,
+                         record: image_records.ImageRecord | None = None) -> str:
     """Turn a short user request into the prompt the image model gets.
 
     Runs on the chat backend (its own card) while rag mode is live — call this
@@ -966,13 +1032,17 @@ async def rewrite_prompt(text: str, memory_key: Any = None,
     complete = _make_completer(client)
     try:
         return await _rewrite_composed(text, complete, memory_key,
-                                       on_phase=on_phase)
+                                       on_phase=on_phase, record=record)
     except ImageGenError as exc:
         log.warning("composed rewrite unavailable (%s) — falling back to the "
                     "prose rewrite path", str(exc)[:160])
+        if record is not None:
+            record.error = f"plan path failed: {exc}"[:400]
     except Exception as exc:  # noqa: BLE001 — a composer bug must never block a paint
         log.exception("composer path failed unexpectedly (%s) — falling back to the "
                       "prose rewrite path", exc)
+        if record is not None:
+            record.error = f"composer crashed: {type(exc).__name__}: {exc}"[:400]
     return await _rewrite_prose(text, complete)
 
 
@@ -1189,7 +1259,8 @@ def resolve_size(raw: str | None) -> int | None:
 
 async def prepare_prompt(text: str, raw: bool = False,
                          memory_key: Any = None,
-                         on_phase: Callable[[str], Any] | None = None) -> str:
+                         on_phase: Callable[[str], Any] | None = None,
+                         record: image_records.ImageRecord | None = None) -> str:
     """Final prompt for the image backend: rewrite via the chat model unless
     ``raw`` (verbatim passthrough).  A failed rewrite degrades to the raw
     text (never blocks a generation over a rewrite hiccup).
@@ -1201,15 +1272,34 @@ async def prepare_prompt(text: str, raw: bool = False,
     rewrite cannot avoid).
     """
     text = (text or "").strip()
+    rec = record
     if not text:
         return ""
-    if raw:
-        return text
+    if rec is None:
+        rec = image_records.begin(
+            request=text, source="rewrite",
+            # memory_key is (guild, channel) on the live path; anything else is not a
+            # channel and must not be recorded as one.
+            channel=memory_key if isinstance(memory_key, tuple) and len(memory_key) == 2 else None,
+            model=DEFAULT_MODEL or "")
+    started = time.perf_counter()
     try:
-        return await rewrite_prompt(text, memory_key, on_phase=on_phase)
+        if raw:
+            rec.prompt, rec.timings["compose_s"] = text, 0.0
+            return text
+        prompt = await rewrite_prompt(text, memory_key, on_phase=on_phase, record=rec)
+        # The prose fallback returns here too (step 4 deletes it): record what it wrote.
+        rec.prompt = prompt
+        return prompt
     except ImageGenError as exc:
         log.warning("prompt rewrite failed (%s) — using the raw prompt", exc)
+        rec.error = f"{type(exc).__name__}: {exc}"[:400]
+        rec.prompt = text
         return text
+    finally:
+        rec.timings["compose_s"] = round(time.perf_counter() - started, 1)
+        # Stage line 1 of 2 (the paint line follows from image_backend, same id).
+        image_records.write(rec)
 
 
 

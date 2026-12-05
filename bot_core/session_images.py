@@ -37,6 +37,7 @@ from typing import Any
 
 import discord
 
+from bot_core import image_records
 from bot_core import images as I
 from bot_core.ai_client import _make_client, _validate_model, complete_text
 from bot_core.channel_delivery import (
@@ -289,6 +290,7 @@ async def _paint_batch(
     prompts: list[str],
     chan: Any,
     name: str,
+    records: list["image_records.ImageRecord | None"] | None = None,
 ) -> list[bytes | Exception]:
     """Paint every prepared prompt in ONE image-mode window, with live progress.
 
@@ -331,7 +333,7 @@ async def _paint_batch(
 
     results: list[bytes | Exception]
     try:
-        results = await I.generate_images(prompts, on_phase=_on_phase)
+        results = await I.generate_images(prompts, on_phase=_on_phase, records=records)
     except (I.ImageGenError, I.OpenAIError) as e:
         # A failed MODE switch (or backend outage) kills the whole batch —
         # report it per moment so delivery degrades to friendly lines instead
@@ -368,21 +370,26 @@ async def _run_highlights(
     #    back empty: dropping it from `prompts` and zipping the results back
     #    onto `moments` (the old shape) shifted every later image onto the wrong
     #    title, the wrong caption and the wrong archive number (P5 §2).
-    prepared: list[tuple[int, dict[str, str], str]] = []
+    prepared: list[tuple[int, dict[str, str], str, image_records.ImageRecord]] = []
     for index, moment in enumerate(moments, 1):
         text = (f"{moment['title']}\n{moment['scene']}" if moment["title"] else moment["scene"]).strip()
-        out = await I.prepare_prompt(text,
-                                     memory_key=(guild_id, channel_id))
+        channel = ((guild_id, channel_id)
+                   if guild_id is not None and channel_id is not None else None)
+        record = image_records.begin(request=text, source="session", channel=channel)
+        out = await I.prepare_prompt(text, memory_key=(guild_id, channel_id),
+                                     record=record)
         # rewrite failure degrades to raw text; an EMPTY result is kept as an
         # empty entry so the delivery loop below still knows which moment it is
-        prepared.append((index, moment, out or ""))
-    prompts = [prompt for _, _, prompt in prepared if prompt]
+        prepared.append((index, moment, out or "", record))
+    prompts = [prompt for _, _, prompt, _rec in prepared if prompt]
     if not prompts:
         await _safe_send(chan, f"🎨 The selected moments for **{name}** came out empty — nothing generated.")
         return
 
     # 3) Paint the whole batch in ONE image-mode window (switch back follows).
-    results = await _paint_batch(prompts, chan, name)
+    results = await _paint_batch(
+        prompts, chan, name,
+        records=[rec for _, _, prompt, rec in prepared if prompt])
 
     # 4) Deliver: one captioned image per success; a line for each failure.
     #    _paint_batch answers one entry per prompt IN PROMPT ORDER, so the
@@ -390,7 +397,7 @@ async def _run_highlights(
     #    zip(moments, results) — that zip mislabels everything after a drop.
     failures: list[str] = []
     answers = iter(results)
-    for index, moment, prompt in prepared:
+    for index, moment, prompt, _record in prepared:
         result = next(answers) if prompt else None
         if not isinstance(result, bytes):
             reason = str(result)[:80] if prompt else "its prompt came out empty"

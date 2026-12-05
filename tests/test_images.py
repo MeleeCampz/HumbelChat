@@ -1540,7 +1540,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "prepare_prompt", prepared)
         generated: list[str] = []
 
-        async def fake_gen(prompt, size=None, on_phase=None):
+        async def fake_gen(prompt, size=None, on_phase=None, record=None):
             generated.append(prompt)
             if on_phase is not None:
                 await on_phase("painting")
@@ -1552,7 +1552,7 @@ class TestCommandHandler:
         prepared.assert_awaited_once_with(
             "verbatim bird", raw=True,
             memory_key=(inter.guild_id, inter.channel_id),
-            on_phase=ANY)
+            on_phase=ANY, record=ANY)
         assert generated == ["verbatim bird"]
         # ONE message: the final answer (text + image) landed in place on the
         # progress message — no separate reply.
@@ -1571,7 +1571,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         generated: list[str] = []
 
-        async def fake_gen(prompt, size=None, on_phase=None):
+        async def fake_gen(prompt, size=None, on_phase=None, record=None):
             generated.append(prompt)
             if on_phase is not None:
                 await on_phase("painting")  # simulate the real phase callback
@@ -1624,7 +1624,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "IMAGE_DEFAULT_SIZE", 1024)
         monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
 
-        async def fake_gen(prompt, size=None, on_phase=None):
+        async def fake_gen(prompt, size=None, on_phase=None, record=None):
             if on_phase is not None:
                 await on_phase("painting")
             return _PNG
@@ -1648,7 +1648,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich bird"))
 
-        async def fake_gen(prompt, size=None, on_phase=None):
+        async def fake_gen(prompt, size=None, on_phase=None, record=None):
             return _PNG
 
         monkeypatch.setattr(cmd, "generate_image", fake_gen)
@@ -1693,7 +1693,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich"))
 
-        async def boom(prompt, size=None, on_phase=None):
+        async def boom(prompt, size=None, on_phase=None, record=None):
             raise images.ImageGenError("studio 500")
 
         monkeypatch.setattr(cmd, "generate_image", boom)
@@ -1712,7 +1712,7 @@ class TestCommandHandler:
         monkeypatch.setattr(cmd, "image_gen_configured", lambda: True)
         monkeypatch.setattr(cmd, "prepare_prompt", AsyncMock(return_value="rich"))
 
-        async def boom(prompt, size=None, on_phase=None):
+        async def boom(prompt, size=None, on_phase=None, record=None):
             raise APIConnectionError(request=MagicMock())
 
         monkeypatch.setattr(cmd, "generate_image", boom)

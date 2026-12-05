@@ -130,8 +130,13 @@ class TestTheDisagreementIsRecordedNotRemembered:
         assert "mypy" in said and "win32" in said or "linux" in said, said
 
     def test_the_docstring_says_the_canonical_run_is_clean_today(self):
+        # The number is READ from the tree, not repeated here: a hardcoded count in the
+        # test is the same staleness this class exists to catch (it said 66 after a
+        # module was added and the gate said 67 — a disagreement neither half noticed).
+        n = sum(1 for pkg in PRODUCTION_PACKAGES
+                for _ in (REPO / pkg).rglob("*.py")) + 1  # + main.py
         doc = (REPO / "scripts" / "type_gate.py").read_text(encoding="utf-8")
-        assert "0 errors over 66 production source files" in doc, "gate docstring drifted"
+        assert f"0 errors over {n} production source files" in doc, "gate docstring drifted"
 
     def test_the_promised_count_matches_the_source_tree(self):
         """The docstring quotes a file count. If a module is added or deleted the number is

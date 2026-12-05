@@ -629,7 +629,7 @@ class TestTheSingleImageIsTheBatchOfOne:
     rest. The single path is now the batch of one, and these pin what that must not change."""
 
     async def test_the_single_path_still_raises_instead_of_returning_a_list(self, monkeypatch):
-        async def boom(prompts, size=None, on_phase=None):
+        async def boom(prompts, size=None, on_phase=None, records=None):
             return [B.ImageGenError("the switch refused") for _ in prompts]
         monkeypatch.setattr(B, "generate_images", boom)
         with pytest.raises(B.ImageGenError, match="the switch refused"):
@@ -640,7 +640,7 @@ class TestTheSingleImageIsTheBatchOfOne:
         pixel size; a batch name ("painting 1/1") would silently lose that line."""
         seen: list[str] = []
 
-        async def fake(prompts, size=None, on_phase=None):
+        async def fake(prompts, size=None, on_phase=None, records=None):
             await B.emit_phase(on_phase, "painting 1/1")
             await B.emit_phase(on_phase, "loading")
             return [_PNG]
@@ -656,7 +656,7 @@ class TestTheSingleImageIsTheBatchOfOne:
     async def test_the_batch_phase_names_reach_the_caller_unchanged(self, monkeypatch):
         seen: list[str] = []
 
-        async def fake(prompts, size=None, on_phase=None):
+        async def fake(prompts, size=None, on_phase=None, records=None):
             await B.emit_phase(on_phase, "painting 2/3")
             return [_PNG for _ in prompts]
 
@@ -750,3 +750,40 @@ class TestTheStudioProbe:
         assert "backend unreachable" in str(exc.value)
         assert "HTTP 404" in str(exc.value), "the refusal alone does not say what answered"
         assert any("image switch refused" in r.getMessage() for r in logs)
+
+    async def test_no_url_to_probe_is_said_plainly(self, monkeypatch):
+        monkeypatch.setattr(B, "IMAGE_INFER_URL", "")
+        ok, detail = await B.studio_probe()
+        assert ok is False and "unset" in detail
+
+    async def test_a_management_body_that_is_not_json_is_not_studio(self, monkeypatch):
+        class BadJson(Resp):
+            def json(self):
+                raise ValueError("not json")
+        monkeypatch.setattr(B, "IMAGE_INFER_URL", "http://studio.test:8888/v1")
+        monkeypatch.setattr(B.httpx, "AsyncClient", lambda **kw: _ProbeClient({
+            "/v1/models": Resp(200, {"object": "list", "data": []}),
+            "/api/inference/images/status": BadJson(200, None, text="<html>"),
+        }))
+        ok, detail = await B.studio_probe()
+        assert ok is False and "not Studio" in detail, detail
+
+    async def test_a_refused_switch_with_a_healthy_backend_keeps_the_original_error(
+            self, monkeypatch):
+        monkeypatch.setattr(B, "_switcher_enabled", lambda: True)
+
+        async def helper(client, method, path, **kwargs):
+            return {"mode": "rag", "docker_ok": True}
+        monkeypatch.setattr(B, "_helper", helper)
+
+        async def refuse(mode):
+            raise B.ImageGenError("gpu-switch refused the switch")
+        monkeypatch.setattr(B, "_switch_gpu_mode", refuse)
+
+        async def healthy():
+            return True, "model list and Studio status both answer"
+        monkeypatch.setattr(B, "studio_probe", healthy)
+
+        with pytest.raises(B.ImageGenError) as exc:
+            await B.ensure_image_mode()
+        assert str(exc.value) == "gpu-switch refused the switch",             "a healthy probe must not decorate the error (the helper is the authority)"

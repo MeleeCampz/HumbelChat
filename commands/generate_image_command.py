@@ -24,6 +24,7 @@ import time
 import discord
 
 from bot_core import channel_delivery as cd
+from bot_core import image_records
 from bot_core.images import (
     ImageGenError,
     OpenAIError,
@@ -190,10 +191,18 @@ async def handle_generate_image_command(
                              "sidecars are down while the card paints…")
         return None
 
+    # One record for this request (pipeline v2): the rewrite line is written by
+    # prepare_prompt, the paint line by the backend — same id, so a later look at
+    # dev.log's findings does not have to reconstruct the plan.
+    channel = ((interaction.guild_id, interaction.channel_id)
+               if interaction.guild_id is not None and interaction.channel_id is not None
+               else None)
+    record = image_records.begin(
+        request=prompt, source="slash", channel=channel, model="")
     final_prompt = await prepare_prompt(
         prompt, raw=raw,
         memory_key=(interaction.guild_id, interaction.channel_id),
-        on_phase=_prep_phase)
+        on_phase=_prep_phase, record=record)
 
     # Dry run (#65b): show exactly what would be sent — no mode switch, no image.
     if dry_run:
@@ -217,7 +226,8 @@ async def handle_generate_image_command(
         return None
 
     try:
-        png = await generate_image(final_prompt, size=side, on_phase=_phase)
+        png = await generate_image(final_prompt, size=side, on_phase=_phase,
+                                   record=record)
     except ImageGenError as e:
         log.error("image generation failed: %s", e, exc_info=True)
         await _fail(f"⚠️ Image generation failed: {cd.error_phrase(e, own=True)} "
