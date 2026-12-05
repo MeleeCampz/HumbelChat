@@ -225,7 +225,7 @@ back to `rag` mode happens in a `finally` after every painting window.
 |---|---|---|
 | `IMAGE_PROMPT_BASE_CHARS` | Budget for everything that is not a figure (style, scene, count line, lighting/palette/mood) | `1100` |
 | `IMAGE_PROMPT_CHARS_PER_FIGURE` | Extra budget per named figure | `420` |
-| `IMAGE_PROMPT_MAX_CHARS` | Hard ceiling regardless of figure count (measured: 6 anchors fit; 7–8 figures hit it and the ladder starts cutting) | `3600` |
+| `IMAGE_PROMPT_MAX_CHARS` | Hard ceiling regardless of figure count. **4 800 since 2026-12-05** (was 3 600): at 3 600 an eight-figure party needed 18 clause cuts, two of them Marvin's machine body, and the repeat painted without them came back as the brass construct — the one with them as a furry animal. 4 800 = 1 100 + 420 × 8.8, so an eight-figure cast keeps its anchors whole; the per-figure floor still protects the thin block | `4800` |
 | `IMAGE_PROMPT_FOREGROUND_FIGURES` | Figures painted in the front group; the rest get "behind them, smaller and softer" | `4` |
 | `IMAGE_PROMPT_MIN_FIGURE_CHARS` | **The per-figure floor**: the budget ladder may not cut a character's block below this. The measured shape (§22.1) is that the figure the renderer leaves out is the THIN one, and the old ladder reached its cap by shaving those same thin blocks — then reported them as thin. | `300` |
 | `IMAGE_PROMPT_FRAME_SPLIT_AT` | A plan naming MORE figures than this is painted as several frames (delivered `1/2`, `2/2`) in ONE image-mode window, instead of one crowded prompt that starves a figure. `0` = off; the number is a measurement (v2 step 12: arms 5/6/7/8), not a guess. | `0` (off) |

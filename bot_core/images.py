@@ -448,6 +448,10 @@ def _load_roster_block() -> str:
         desc = re.sub(r"\s*Pronouns:\s*[^.)]*[.)]?\s*", " ", a.desc).strip(" ;")
         lines.append(f"- {a.name}" + (f" — {_preview(desc, 90)}" if desc else ""))
         if a.typed:
+            if a.role:
+                # NOT paintable: it is who the character IS in the party's story. A
+                # renderer asked for "warlock" paints a costume for it (v2 F).
+                lines.append(f"    role (not painted): {_preview(a.role, 70)}")
             species = a.fields.get("species", "")
             if species:
                 lines.append(f"    species: {_preview(species, 90)}")

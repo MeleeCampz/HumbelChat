@@ -278,7 +278,13 @@ IMAGE_NEGATIVE_PROMPT: str = os.getenv("IMAGE_NEGATIVE_PROMPT", _DEFAULT_IMAGE_N
 IMAGE_PROMPT_BASE_CHARS: int = _safe_int(os.getenv("IMAGE_PROMPT_BASE_CHARS"), 1100)
 IMAGE_PROMPT_CHARS_PER_FIGURE: int = _safe_int(
     os.getenv("IMAGE_PROMPT_CHARS_PER_FIGURE"), 420)
-IMAGE_PROMPT_MAX_CHARS: int = _safe_int(os.getenv("IMAGE_PROMPT_MAX_CHARS"), 3600)
+#: Hard ceiling regardless of figure count. Raised 3 600 → 4 800 on 2026-12-05 after the
+#: batch measured what the OLD ceiling cost: at eight figures the ladder compressed 18
+#: clauses and took Marvin's "teacup-shaped metal body" and "articulated brass-and-steel
+#: limbs" — the repeat painted without that cut was the brass machine, the one with it was
+#: a furry animal with goggles. 4 800 = 1 100 + 420 x 8.8, i.e. an eight-figure party fits
+#: its anchors without compression; the per-figure floor still protects the thin block.
+IMAGE_PROMPT_MAX_CHARS: int = _safe_int(os.getenv("IMAGE_PROMPT_MAX_CHARS"), 4800)
 # Named figures painted in the front group; the rest are painted "behind them,
 # smaller and softer" — the measured model cannot hold six equally-detailed
 # figures in one 1024² frame (docs/internal/IMAGE_PROMPT_PIPELINE_ANALYSIS_2026-11.md).

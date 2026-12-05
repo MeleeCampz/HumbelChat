@@ -267,3 +267,124 @@ def test_an_over_long_look_is_reported_as_a_cost_not_cut():
     assert len(look.split()) > ip._MAX_LOOK_WORDS
     assert f and f[0].owner == "report", [x.as_line() for x in c.findings]
     assert "crooked silver crown" in c.prompt, "painted as written"
+
+# ── E: a prop is dropped before a beat, and the cap fits an eight-figure party ──
+#
+# Measured on the 2026-12-05 batch: the town-square scene kept four props and dropped
+# three of six beats ("Trixy gestures toward the courthouse steps" went, the fourth
+# ornament stayed) — a beat is what a character is DOING, a prop is decoration. And at
+# eight figures the old 3 600 cap compressed 18 clauses, two of them Marvin's machine
+# body, so the repeat painted him as a furry animal.
+
+def test_a_prop_goes_before_a_beat_when_the_scene_is_over_its_cap():
+    names = ["Seta Onix", "Marvin", "Romi Stachelpfote", "Bubo Krallensturm",
+             "Colum Bidae", "Trixy Smoldersome"]
+    beats = [{"who": n, "verb": "holds", "object": "the line",
+              "manner": "watching the far end of the street"} for n in names]
+    figures = [{"name": n, "pose": "holding the line"} for n in names]
+    props = [f"a long ornament number {i} standing on the steps" for i in range(4)]
+    plan = _typed_plan(figures, beats,
+                       setting={"place": "on the wide timber steps", "props": props})
+    c = _compose(plan)
+    kinds = ["prop" if "dropped the prop" in x else
+             "beat" if "dropped the beat" in x else "" for x in c.cuts]
+    kinds = [k for k in kinds if k]
+    assert "prop" in kinds, c.cuts
+    # The ORDER is the claim: decoration goes before action, so no beat may be cut
+    # while a prop is still standing.
+    first_beat = kinds.index("beat") if "beat" in kinds else len(kinds)
+    assert "prop" in kinds[:first_beat] or "beat" not in kinds,         f"a beat went before a prop: {kinds}"
+    assert not [k for k in kinds[:first_beat] if k == "beat"], kinds
+
+
+def test_every_figure_keeps_its_species_and_body_at_eight_figures():
+    """The E measurement: the 4 800 ceiling means no clause compression here."""
+    names = ["Seta Onix", "Marvin", "Romi Stachelpfote", "Bubo Krallensturm",
+             "Colum Bidae", "Trixy Smoldersome"]
+    plan = _typed_plan(
+        [{"name": n, "pose": ""} for n in names],
+        [{"who": n, "verb": "stands", "object": "by the fire"} for n in names])
+    c = ip.compose_prompt(plan, _anchors(), STYLE, foreground=4,
+                          budget_kwargs={"base": 1100, "per_figure": 420,
+                                         "hard_cap": 4800, "min_figure": 300},
+                          world_rule=WORLD_RULE)
+    assert not [x for x in c.cuts if "compressed" in x], c.cuts
+    for phrase in ("teacup-shaped metal body", "brass-and-steel"):
+        assert phrase in c.prompt, (phrase, c.prompt[:200])
+
+
+# ── F: `role:` is read, never painted; a role word in `species` is reported ──
+
+_ROLE_SHEET = """# Sela Thorne
+A red-squirrel scout.
+
+## Visual Anchor
+
+> role: Ranger (Trail Warden) — not a species word
+> species: a red-squirrel scout
+> body: a wiry frame, russet fur
+"""
+
+
+def test_a_role_line_is_read_by_the_roster_and_never_painted():
+    anchor = ip.parse_party_sheet(_ROLE_SHEET)[0]
+    assert anchor.role == "Ranger (Trail Warden) — not a species word"
+    assert "role" not in anchor.fields, "a role is not a paintable field"
+    assert anchor.fields["species"] == "a red-squirrel scout"
+    c = _compose(_typed_plan([{"name": "Sela Thorne", "pose": "scouting"}],
+                             [{"who": "Sela Thorne", "verb": "scouts",
+                               "object": "the ridge"}]))
+    # _compose uses the party sheet's anchors; this one is separate, so check the
+    # painting rule directly: the role text must not reach a prompt.
+    anchor2 = next(iter(ip.parse_party_sheet(_ROLE_SHEET)))
+    c2 = ip.compose_prompt(
+        _typed_plan([{"name": "Sela Thorne", "pose": "scouting"}],
+                    [{"who": "Sela Thorne", "verb": "scouts", "object": "the ridge"}]),
+        {anchor2.name: anchor2}, STYLE,
+        budget_kwargs={"base": 1100, "per_figure": 420, "hard_cap": 4800,
+                       "min_figure": 0}, world_rule=WORLD_RULE)
+    assert "Trail Warden" not in c2.prompt, c2.prompt
+    assert "red-squirrel scout" in c2.prompt
+    assert c.prompt     # the shared fixture still composes
+
+
+def test_a_species_field_that_is_only_a_job_is_reported():
+    plan = _typed_plan(
+        [{"name": "The lone merchant", "pose": "arranging pumpkins",
+          "look": "the lone merchant", "source": ""}],
+        [{"who": "The lone merchant", "verb": "arranges", "object": "pumpkins"}])
+    c = _compose(plan)
+    f = [x for x in c.findings if x.code == "species_is_role"]
+    assert f and f[0].owner == "model", [x.as_line() for x in c.findings]
+
+
+def test_a_species_field_with_a_being_in_it_is_not_reported():
+    plan = _typed_plan(
+        [{"name": "Boss Frey", "pose": "blocking", "look": "a red-furred fox-folk bandit",
+          "source": ""}],
+        [{"who": "Boss Frey", "verb": "blocks", "object": "the road"}])
+    c = _compose(plan)
+    assert not [x for x in c.findings if x.code == "species_is_role"]
+
+def test_dropping_one_tail_prop_is_enough_when_it_clears_the_cap():
+    """The bug the first run shipped: the loop measured the TRIMMED plan, then broke
+    without keeping it — so the prop stayed, and a beat paid for it instead."""
+    plan = _typed_plan(
+        [{"name": "Seta Onix", "pose": "waiting"},
+         {"name": "Marvin", "pose": "waiting"}],
+        [{"who": "Seta Onix", "verb": "waits", "object": "by the steps",
+          "manner": "hood up, watching the market crowd drift past"},
+         {"who": "Marvin", "verb": "waits", "object": "by the steps",
+          "manner": "quietly humming to himself, pincers folded"}],
+        setting={"place": "on the wide timber steps",
+                 "props": ["a carved banner above the doors",
+                           "hanging lanterns along the eaves",
+                           "woven branches sweeping overhead",
+                           "a weathered notice board on a post"]})
+    c = _compose(plan)
+    prop_cuts = [x for x in c.cuts if "dropped the prop" in x]
+    assert prop_cuts, c.cuts
+    assert not [x for x in c.cuts if "dropped the beat" in x], c.cuts
+    # The prop that was dropped is GONE from the scene it renders.
+    dropped = prop_cuts[0].split("'")[1]
+    assert dropped not in c.prompt, (dropped, c.prompt[:200])

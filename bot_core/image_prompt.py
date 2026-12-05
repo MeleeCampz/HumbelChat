@@ -45,6 +45,14 @@ ANCHOR_FIELDS: tuple[str, ...] = (
     "species", "body", "face", "outfit", "signature", "quirks",
 )
 
+#: A field the sheet may carry that is NOT painted (v2 F, 2026-12-05): the character's
+#: class/role — "Warlock (The Genie)", "Ranger (Trail Warden)", "Steel Defender". It is
+#: read by the ROSTER (so the model knows who is who) and by an `entities`/look decision,
+#: but a renderer asked for "warlock" paints a costume for it; a renderer asked for a
+#: blue-tit bird paints a bird. Keeping the two apart is why `species` should name a
+#: species and nothing else.
+ROLE_FIELD = "role"
+
 # Vault field labels accepted for each field (lowercased, prefix-matched).
 _FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "species": ("species", "kind", "creature", "race", "ancestry", "type"),
@@ -677,6 +685,7 @@ class Anchor:
     fields: dict[str, str] = field(default_factory=dict)
     blob: str = ""
     extra: list[str] = field(default_factory=list)   # unknown-labelled fields
+    role: str = ""                                   # class/job — NOT painted
 
     @property
     def typed(self) -> bool:
@@ -757,6 +766,7 @@ def parse_anchor(name: str, desc: str, block_lines: list[str]) -> Anchor:
     fields: dict[str, str] = {}
     extra: list[str] = []
     plain: list[str] = []
+    role = ""
     current: str | None = None
     typed = False
 
@@ -766,6 +776,13 @@ def parse_anchor(name: str, desc: str, block_lines: list[str]) -> Anchor:
             continue
         m = re.match(r"^([A-Za-z][A-Za-z /_-]{1,24}):\s*(.+)$", line)
         key = _norm(m.group(1)) if m else ""
+        if m and key == ROLE_FIELD:
+            # NOT a painted field: it is the character's class/job. Kept out of
+            # `fields` so neither the composer nor an override can paint it.
+            typed = True
+            current = None
+            role = (role + " " + m.group(2).strip()).strip()
+            continue
         if m and key in alias_to_field:
             f = alias_to_field[key]
             typed = True
@@ -784,7 +801,7 @@ def parse_anchor(name: str, desc: str, block_lines: list[str]) -> Anchor:
             plain.append(line)
 
     if typed:
-        return Anchor(name=name, desc=desc, fields=fields, extra=extra)
+        return Anchor(name=name, desc=desc, fields=fields, extra=extra, role=role)
     return Anchor(name=name, desc=desc, blob=" ".join(plain).strip())
 
 
@@ -1287,6 +1304,8 @@ FINDING_POLICY: dict[str, str] = {
     "setting_place_chain": "model",
     "prop_owned_by_figure": "model",
     "look_too_long": "report",
+    "species_is_role": "model",
+    "palette_shared": "report",
 }
 
 #: Back-compat name kept for callers that ask "can the model act on this?".
@@ -2085,6 +2104,70 @@ _PROP_STOPWORDS = frozenset({
 })
 
 
+#: Class/role nouns. A `species` value made ONLY of these (plus articles and plain
+#: adjectives) names a JOB, not a being — "the lone merchant", "a bandit chief". This is
+#: a word list, not a truth check: it never asks whether a species word is right for the
+#: character, only whether the field says any being at all.
+_ROLE_NOUNS = frozenset({
+    "merchant", "vendor", "trader", "bandit", "brigand", "thief", "rogue", "guard",
+    "soldier", "captain", "chief", "leader", "ranger", "scout", "hunter", "tracker",
+    "monk", "cleric", "priest", "warlock", "wizard", "mage", "archmage", "sorcerer",
+    "druid", "bard", "paladin", "fighter", "barbarian", "artificer", "alchemist",
+    "smith", "innkeeper", "bartender", "noble", "peasant", "farmer", "miller",
+    "fisher", "sailor", "soldier", "knight", "squire", "servant", "scholar", "scribe",
+    "healer", "witch", "shaman", "cultist", "berserker", "archer", "assassin",
+})
+
+_SPECIES_FILLER = frozenset({
+    "a", "an", "the", "of", "and", "or", "with", "in", "on", "at", "his", "her",
+    "their", "its", "one", "two", "three", "lone", "lonely", "old", "young", "tall",
+    "short", "small", "large", "big", "thin", "fat", "heavy", "slim", "slight",
+    "lean", "burly", "wiry", "young", "elderly", "masked", "hooded", "cloaked",
+    "armed", "unarmed", "wounded", "angry", "friendly", "mysterious", "strange",
+    "poor", "rich", "wealthy", "ragged", "dirty", "clean", "quiet", "silent",
+    "gruff", "kind", "cruel", "nervous", "confident", "nameless", "unknown",
+})
+
+
+def _species_is_role(text: str) -> bool:
+    """Does *text* name a job instead of a being (F, 2026-12-05)?"""
+    words = re.findall(r"[a-zäöüß]+", _norm(text))
+    nouns = [w for w in words if w in _ROLE_NOUNS]
+    if not nouns:
+        return False
+    rest = [w for w in words if w not in _ROLE_NOUNS and w not in _SPECIES_FILLER]
+    return not rest          # nothing but role words and filler: no being in the field
+
+
+def _species_role_findings(plan: ImagePlan, anchors: dict[str, Anchor],
+                           ambiguous: list[str] | None = None) -> list[Finding]:
+    """Report a `look`/`species` that is a role word where a species belongs."""
+    out: list[Finding] = []
+    for f in plan.figures:
+        # Same `ambiguous` collector as the lint's own matching, so one ambiguous
+        # name is logged once per composition and not once per call site.
+        a = match_anchor(f.name, anchors, ambiguous)
+        species = (a.fields.get("species", "") if a is not None else "") or f.look
+        if species and _species_is_role(species):
+            out.append(Finding(
+                "species_is_role", f.name,
+                f"{species!r} names a job, not a being — a bare role word is painted "
+                "as a person; give the species word ('two rat-folk bandits', 'a "
+                "badger-folk merchant')"))
+    return out
+
+
+def _shared_palette_finding(shared: set[str], count: int) -> list[Finding]:
+    """Report colours this frame repeats across its cast (F, 2026-12-05)."""
+    if count < 3 or len(shared) < 2:
+        return []
+    words = ", ".join(sorted(shared)[:6])
+    return [Finding(
+        "palette_shared", "cast",
+        f"{len(shared)} colour word(s) are worn by more than one figure ({words}) — "
+        "a colour three characters share identifies none of them; vary the sheets")]
+
+
 def _place_chain_finding(plan: ImagePlan) -> list[Finding]:
     """Report a `place` that names several locations at once (owned by "model")."""
     place = plan.setting.place.strip()
@@ -2173,14 +2256,30 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
     if plan.setting.typed() or plan.beats:
         limit = _MAX_SCENE_WORDS + _SCENE_WORDS_PER_EXTRA_FIGURE * max(
             0, len(plan.figures) - 3)
+    # A PROP before a BEAT (v2 E, measured 2026-12-05): the batch's town-square scene
+    # kept four props and dropped three of six beats — "Trixy gestures toward the
+    # courthouse steps" went while the fourth ornament stayed. A beat is what a
+    # character is DOING; the tail prop is decoration. Props go first, from the tail.
+    if plan.setting.props and len(scene.split()) > limit:
+        props = list(plan.setting.props)
+        while props and len(render_scene(plan).split()) > limit:
+            dropped = props.pop()
+            plan = _replace_props(plan, props)
+            cuts.append(f"scene: dropped the prop {dropped!r} — the scene ran to the "
+                        f"cap for this cast ({limit}) and a prop is decoration, a beat "
+                        f"is what a figure is doing")
+        scene = render_scene(plan).strip().rstrip(". ")
+        scene = (scene[0].upper() + scene[1:]) if scene else ""
+        if len(scene.split()) <= limit:
+            return scene, cuts
     words = len(scene.split())
     if words <= limit:
         return scene, cuts
     if plan.setting.typed() or plan.beats:
         beats = [b for b in plan.beats if _beat_text(b)]
         while beats and len(render_scene(_replace_beats(plan, beats)).split()) > limit:
-            dropped = beats.pop()
-            cuts.append(f"scene: dropped the beat {_beat_text(dropped)!r} — the scene "
+            gone_beat = beats.pop()
+            cuts.append(f"scene: dropped the beat {_beat_text(gone_beat)!r} — the scene "
                         f"ran to {words} words against the cap for this cast "
                         f"({limit}); a whole beat goes, never half a clause")
         short = render_scene(_replace_beats(plan, beats)).strip().rstrip(". ")
@@ -2191,6 +2290,16 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
                 f"{', '.join(repr(g) for g in gone)}; the anchor lines are what the "
                 "model paints the characters from")
     return scene, cuts
+
+
+def _replace_props(plan: ImagePlan, props: list[str]) -> ImagePlan:
+    """A copy of *plan* with fewer props (no mutation of the caller's plan)."""
+    setting = Setting(place=plan.setting.place, time=plan.setting.time,
+                      weather=plan.setting.weather, props=props,
+                      text=plan.setting.text)
+    return ImagePlan(scene=plan.scene, setting=setting, beats=plan.beats,
+                     figures=plan.figures, entities=plan.entities,
+                     lighting=plan.lighting, palette=plan.palette, mood=plan.mood)
 
 
 def _replace_beats(plan: ImagePlan, beats: list[Beat]) -> ImagePlan:
@@ -2383,6 +2492,7 @@ def compose_prompt(
     shared = {w for w, n in counts.items() if n > 1}
 
     findings.extend(_place_chain_finding(plan))
+    findings.extend(_species_role_findings(plan, anchors, ambiguous))
     plan, dropped_props = _setting_for_prompt(plan, anchors)
     findings.extend(_prop_owned_finding(dropped_props))
     prop_cuts = [f"scene: dropped the prop {p!r} — a figure in this frame already "
@@ -2592,6 +2702,7 @@ def compose_prompt(
 
     if shared:
         log.debug("shared palette tokens in this scene: %s", ", ".join(sorted(shared)))
+    findings.extend(_shared_palette_finding(shared, count))
     cuts = list(scene_cuts) + list(prop_cuts) + [w for w in warnings
                                if w.startswith("budget ")]
     return Composed(prompt=prompt, figures=count, foreground=front_n,
