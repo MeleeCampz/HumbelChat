@@ -27,7 +27,7 @@ Typed lines, the same shape as a Visual Anchor (plain `key: value` lines also wo
 > world_rule: Nobody in this world is a human being: every figure is an…
 > negative: humans, watermark, signature, modern objects, extra limbs
 > party_sheet: humblewood/HumbleWood/Characters/Player Characters.md
-> budget: base=1100 per_figure=420 max=4800 foreground=4 min_figure=300 frames=7
+> budget: base=1100 per_figure=620 max=4800 foreground=4 min_figure=300 frames=7
 ```
 
 | Field | What it does | Env override |

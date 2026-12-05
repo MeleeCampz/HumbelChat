@@ -276,8 +276,14 @@ IMAGE_NEGATIVE_PROMPT: str = os.getenv("IMAGE_NEGATIVE_PROMPT", _DEFAULT_IMAGE_N
 # Over budget, the composer compresses the LEAST distinctive clauses first and
 # logs what it cut.
 IMAGE_PROMPT_BASE_CHARS: int = _safe_int(os.getenv("IMAGE_PROMPT_BASE_CHARS"), 1100)
+#: Room per named figure inside `budget = min(IMAGE_PROMPT_MAX_CHARS, base + per_figure x
+#: figures)`. **620 since 2026-12-06** (was 420): with 420 a six-figure party was budgeted at
+#: 3 620 and the ladder cut mood, palette and quirks EVERY time — the 4 800 ceiling was
+#: unreachable below nine figures. Replaying all 162 recorded plans of 2026-12-05: 420 gives
+#: 132 cuts (106 of them in 3-8-figure plans), 620 gives 51 (25), and NO prompt exceeds the
+#: 4 800 ceiling either way. The per-figure floor still protects the thin block.
 IMAGE_PROMPT_CHARS_PER_FIGURE: int = _safe_int(
-    os.getenv("IMAGE_PROMPT_CHARS_PER_FIGURE"), 420)
+    os.getenv("IMAGE_PROMPT_CHARS_PER_FIGURE"), 620)
 #: Hard ceiling regardless of figure count. Raised 3 600 → 4 800 on 2026-12-05 after the
 #: batch measured what the OLD ceiling cost: at eight figures the ladder compressed 18
 #: clauses and took Marvin's "teacup-shaped metal body" and "articulated brass-and-steel
