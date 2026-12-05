@@ -276,7 +276,16 @@ def test_an_over_long_look_is_reported_as_a_cost_not_cut():
 # eight figures the old 3 600 cap compressed 18 clauses, two of them Marvin's machine
 # body, so the repeat painted him as a furry animal.
 
-def test_a_prop_goes_before_a_beat_when_the_scene_is_over_its_cap():
+def test_props_are_capped_by_count_not_by_the_scene_word_budget():
+    """Measured twice on 2026-12-05, in both directions.
+
+    First the batch showed the old order was wrong: a six-figure town square kept four
+    props and dropped three of six beats, so the action went while the fourth ornament
+    stayed. Then the "props before beats" fix over-corrected: the same scene dropped
+    ALL FOUR props — statue, walkways, stalls, civic hall — leaving an empty square and
+    six beats in it. The rule that survived is a COUNT: at most three props, tail first,
+    and the word cap applies to place/time/weather + beats alone.
+    """
     names = ["Seta Onix", "Marvin", "Romi Stachelpfote", "Bubo Krallensturm",
              "Colum Bidae", "Trixy Smoldersome"]
     beats = [{"who": n, "verb": "holds", "object": "the line",
@@ -286,15 +295,11 @@ def test_a_prop_goes_before_a_beat_when_the_scene_is_over_its_cap():
     plan = _typed_plan(figures, beats,
                        setting={"place": "on the wide timber steps", "props": props})
     c = _compose(plan)
-    kinds = ["prop" if "dropped the prop" in x else
-             "beat" if "dropped the beat" in x else "" for x in c.cuts]
-    kinds = [k for k in kinds if k]
-    assert "prop" in kinds, c.cuts
-    # The ORDER is the claim: decoration goes before action, so no beat may be cut
-    # while a prop is still standing.
-    first_beat = kinds.index("beat") if "beat" in kinds else len(kinds)
-    assert "prop" in kinds[:first_beat] or "beat" not in kinds,         f"a beat went before a prop: {kinds}"
-    assert not [k for k in kinds[:first_beat] if k == "beat"], kinds
+    prop_cuts = [x for x in c.cuts if "dropped the prop" in x]
+    assert prop_cuts, c.cuts
+    assert "ornament number 0" in c.prompt, "the FIRST props are kept"
+    assert "ornament number 3" not in c.prompt, "only the tail prop goes"
+    assert all(f"{n}" in c.prompt for n in names), "every figure is still painted"
 
 
 def test_every_figure_keeps_its_species_and_body_at_eight_figures():

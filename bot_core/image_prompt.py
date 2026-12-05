@@ -179,6 +179,10 @@ _MIN_FIGURE_CHARS = 300
 #: How many extra scene words a typed plan may use per figure above three: one beat is
 #: up to 12 words, so a cast of six needs room to say what six characters are doing.
 _SCENE_WORDS_PER_EXTRA_FIGURE = 10
+#: How many scene props a frame may carry. Not a word budget: they are short concrete
+#: nouns, and counting them against the scene cap cost a town square its statue, its
+#: walkways and its stalls (measured, v2 E).
+_MAX_SCENE_PROPS = 3
 
 
 def _norm(text: str) -> str:
@@ -2256,23 +2260,25 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
     if plan.setting.typed() or plan.beats:
         limit = _MAX_SCENE_WORDS + _SCENE_WORDS_PER_EXTRA_FIGURE * max(
             0, len(plan.figures) - 3)
-    # A PROP before a BEAT (v2 E, measured 2026-12-05): the batch's town-square scene
-    # kept four props and dropped three of six beats — "Trixy gestures toward the
-    # courthouse steps" went while the fourth ornament stayed. A beat is what a
-    # character is DOING; the tail prop is decoration. Props go first, from the tail.
-    if plan.setting.props and len(scene.split()) > limit:
-        props = list(plan.setting.props)
-        while props and len(render_scene(plan).split()) > limit:
-            dropped = props.pop()
-            plan = _replace_props(plan, props)
-            cuts.append(f"scene: dropped the prop {dropped!r} — the scene ran to the "
-                        f"cap for this cast ({limit}) and a prop is decoration, a beat "
-                        f"is what a figure is doing")
+    # PROPS ARE NOT COUNTED against the scene cap (v2 E, measured 2026-12-05 twice):
+    # the cap protects the renderer from long prose, and a prop is a short concrete
+    # noun ("a toppled bollard"). Counting them made a six-figure town-square scene
+    # drop ALL FOUR props — statue, walkways, stalls, civic hall — leaving an empty
+    # square with six beats in it, which is the opposite trade. So: at most
+    # `_MAX_SCENE_PROPS` props (tail first, from the tail of the list), then the word
+    # cap applies to place/time/weather + beats alone.
+    props = list(plan.setting.props)
+    if len(props) > _MAX_SCENE_PROPS:
+        for extra in props[_MAX_SCENE_PROPS:]:
+            cuts.append(f"scene: dropped the prop {extra!r} — the scene carries at "
+                        f"most {_MAX_SCENE_PROPS}; props are not capped by word "
+                        "count, so the tail one goes")
+        props = props[:_MAX_SCENE_PROPS]
+        plan = _replace_props(plan, props)
         scene = render_scene(plan).strip().rstrip(". ")
         scene = (scene[0].upper() + scene[1:]) if scene else ""
-        if len(scene.split()) <= limit:
-            return scene, cuts
-    words = len(scene.split())
+    core = render_scene(_replace_props(plan, [])).strip()
+    words = len(core.split())
     if words <= limit:
         return scene, cuts
     if plan.setting.typed() or plan.beats:
@@ -2280,8 +2286,8 @@ def _scene_for_prompt(plan: ImagePlan, names: list[str]) -> tuple[str, list[str]
         while beats and len(render_scene(_replace_beats(plan, beats)).split()) > limit:
             gone_beat = beats.pop()
             cuts.append(f"scene: dropped the beat {_beat_text(gone_beat)!r} — the scene "
-                        f"ran to {words} words against the cap for this cast "
-                        f"({limit}); a whole beat goes, never half a clause")
+                        f"ran to the cap for this cast ({limit}) without its props; a "
+                        f"whole beat goes, never half a clause")
         short = render_scene(_replace_beats(plan, beats)).strip().rstrip(". ")
         return (short[0].upper() + short[1:]) if short else "", cuts
     scene, gone = _trim_scene(scene, names, _MAX_SCENE_WORDS)
