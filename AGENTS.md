@@ -164,8 +164,10 @@ Two paths, one outcome (`bot_core/images.py::rewrite_prompt`):
   appearance triggers one **enforced lookup pass** before composing again, and the
   correction pass is only painted when it composes with FEWER open findings; the
   agent loop refuses a repeated identical tool call instead of re-running it.
-- **Fallback — prose.** `prompts/image_rewrite_system.md` (the pre-#84 path) runs
-  only when the plan path fails.
+- **No second path.** The pre-#84 prose fallback was deleted in the v2 rewrite (2026-12-05,
+  `bot_core/image_records.py` step 4): when no usable plan comes back after ONE corrective
+  attempt, the caller paints the user's words verbatim. Two contracts could not both hold the
+  composer's guarantees, and the fallback had 0 uses in the measured window.
 
 Vault coupling: `Characters/Player Characters.md` holds each character's Visual
 Anchor as **typed field lines** (`> species:`, `> body:`, `> face:`, `> outfit:`,

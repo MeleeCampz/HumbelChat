@@ -566,14 +566,14 @@ async def main(verbose: bool) -> int:
             rep.check(n, None, "no _LookupWindow at this shape")
     mp.undo()
 
-    # ── 10. the fallback ladder: no plan -> prose -> the raw request ──
+    # ── 10. the fallback ladder: no plan -> the raw request (one path, v2 step 4) ──
     mp = MP()
     card = Card()
     card.install(mp)
     model = with_chat(mp, ["not a plan at all", PROSE_ANSWER])
     out = await I.prepare_prompt("a lantern on the bridge")
-    rep.check("no <image_plan> block falls back to the prose rewrite path",
-              out == PROSE_ANSWER, out[:60])
+    rep.check("no <image_plan> block (even after the retry) paints the RAW request",
+              out == "a lantern on the bridge", out[:60])
     mp.undo()
 
     mp = MP()

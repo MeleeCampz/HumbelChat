@@ -815,8 +815,8 @@ def extract_plan(text: str) -> ImagePlan | None:
 
     Tolerant on purpose: a fenced block, a stray line before the tag or prose
     after it are all fine — a chatty model that produced the JSON beats a rewrite
-    that has to be thrown away. No block (or unparseable JSON) returns None and
-    the caller falls back to the prose path.
+    that has to be thrown away. No block (or unparseable JSON) returns None, and
+    the caller (after one retry) paints the raw request.
     """
     blocks = re.findall(r"<image_plan>(.*?)</image_plan>", text or "", re.S)
     if not blocks:

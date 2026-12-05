@@ -863,8 +863,12 @@ def test_an_empty_plan_is_an_error_not_an_empty_prompt():
 
 
 def test_plan_path_rejects_a_prompt_shaped_answer_and_retries(monkeypatch, tmp_path):
-    """The plan contract is asked for; a prose answer falls back to the older
-    path rather than painting a plan."""
+    """The plan contract is asked for; a prose answer never becomes the prompt.
+
+    Measured failure (2026-11-18): the model answered a group request with "I'll
+    search the knowledge base…" and the old guard was what kept that from being
+    painted. With one path (v2 step 4) the answer is simply not a plan: one
+    retry, then the raw request."""
     sheet = tmp_path / "Player Characters.md"
     sheet.write_text(_SHEET, encoding="utf-8")
     monkeypatch.setattr(images, "_party_sheet_file", lambda: sheet)
@@ -886,9 +890,13 @@ def test_plan_path_rejects_a_prompt_shaped_answer_and_retries(monkeypatch, tmp_p
     client.chat.completions.create = AsyncMock(side_effect=create)
     monkeypatch.setattr(images, "_chat_client", lambda: client)
 
-    out = asyncio.run(images.rewrite_prompt("die ganze Gruppe"))
-    assert out.startswith(BASE), "the prose fallback prompt is what gets painted"
-    assert len(calls) >= 3
+    # v2 step 4: there is no prose fallback. A prose answer is not a prompt; the path
+    # retries once, then raises and the CALLER paints the user's words verbatim.
+    with pytest.raises(images.ImageGenError, match="no plan"):
+        asyncio.run(images.rewrite_prompt("die ganze Gruppe"))
+    assert len(calls) >= 2, "the corrective retry did not run"
+    painted = asyncio.run(images.prepare_prompt("die ganze Gruppe"))
+    assert painted == "die ganze Gruppe", "a narration answer was painted as a prompt"
 
 
 def test_the_scene_word_cap_is_enforced():

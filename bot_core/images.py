@@ -39,7 +39,7 @@ from openai import OpenAIError as OpenAIError  # re-exported: bot_core.session_i
 
 # image_backend is the 4070 face: Studio HTTP + the gpu-switch helper.
 from bot_core import agent_loop, image_backend, image_prompt, image_records, prompt_profile
-from bot_core.agent_loop import CompletionFn, looks_like_tool_call_fragment, run_agent_loop
+from bot_core.agent_loop import CompletionFn, run_agent_loop
 from bot_core.ai_client import _create_with_reasoning_fallback
 from bot_core.errors import extract_reply_text
 # `ImageGenError as ImageGenError` is the explicit-re-export form mypy accepts
@@ -72,19 +72,16 @@ log = logging.getLogger("bot.bot_core.images")
 
 
 # ── Prompt rewriting (chat model — MUST run BEFORE the mode switch) ───────
-# ── Rewrite policy (layered: repo file + vault character rules) ────────────
-# The prompt-engineering policy is NOT hardcoded here — it lives in two
-# editable places so rule changes never need a code edit:
-#   1. prompts/image_rewrite_system.md (repo, ships in the image) — world,
-#      style, template, budgets, generic rules.
-#   2. the vault note HumbleWood/Image Generation Policy.md —
-#      CHARACTER-specific rules (googly eyes, species hotfixes, pronouns),
-#      editable directly in Obsidian; fills the {{CHARACTER_RULES}} slot.
-# Both are re-read on EVERY rewrite call, so edits apply to the next image
-# without a restart. Missing files degrade to safe built-ins (logged).
+# ── The rewrite contract + the vault's character rules ─────────────────────
+# The prompt-engineering policy is NOT hardcoded here. Two editable places, both
+# re-read on EVERY rewrite call (an edit applies to the next image, no restart):
+#   1. prompts/image_plan_system.md (repo, ships in the image) — the plan contract:
+#      shape, field rules, hard limits. The COMPOSER writes the prompt from it.
+#   2. the vault note HumbleWood/Image Generation Policy.md — CHARACTER-specific
+#      rules (googly eyes, species hotfixes, pronouns), edited in Obsidian; it
+#      fills the {{CHARACTER_RULES}} slot.
+# Missing files degrade to safe built-ins (logged).
 
-_POLICY_FILE = Path(__file__).resolve().parent.parent / "prompts" \
-    / "image_rewrite_system.md"
 _CHAR_RULES_FILE = Path(KB_PATH) / "humblewood" / "HumbleWood" \
     / "Image Generation Policy.md"
 
@@ -114,20 +111,6 @@ _DEFAULT_CHARACTER_RULES = (
     "dossier and the campaign profile, and invent nothing about a named character)"
 )
 
-# Last-resort policy if the repo file is missing from the image entirely. Like every
-# other fallback here it carries no campaign prose: the opening style sentence comes
-# from the Campaign Prompt Profile, through {{OPENING_STYLE}}.
-_FALLBACK_POLICY = (
-    "You are a prompt engineer for an image model. Rewrite the user's request into "
-    "ONE rich prompt: [STYLE] open with this sentence VERBATIM: {{OPENING_STYLE}}; "
-    "[SCENE] setting/action in at most 45 words, closing with 'Exactly N named "
-    "figures in this image.'; [CHARACTERS] one line per character, each character's "
-    "Visual Anchor reused verbatim when their sheet has one; [LIGHTING] at most "
-    "15 words. No negations in the prompt; include user-requested text VERBATIM.\n"
-    "Character rules: {{CHARACTER_RULES}}\n"
-    "Party dossier: {{PARTY_DOSSIER}}\n"
-    "Ground campaign specifics with the knowledge-base tools before writing."
-)
 
 # The party sheet is a THIRD editable layer: the party itself (names, species,
 # pronouns, Visual Anchors) is read straight from the vault on every rewrite,
@@ -145,187 +128,20 @@ def _party_sheet_file() -> Path | None:
     return prompt_profile.party_sheet_path()
 
 
-def _base_style() -> str:
-    """The style sentence the policy makes the model open with VERBATIM.
-
-    Also the structural check that a rewrite is a PROMPT and not narration. An
-    empty profile line means the campaign has no fixed opening, and then there is
-    nothing to check — see `_looks_like_prompt`.
-    """
-    return prompt_profile.load().style
-
-_MAX_ANCHOR_CHARS = 900   # a Visual Anchor runs ~550; a runaway quote must not
-# monopolise the system prompt (it is truncated with a warning instead)
-
-_NO_DOSSIER = ("(No party dossier available — look the campaign characters up "
-               "with the knowledge-base tools.)")
 
 
-def _parse_party_sheet(raw: str) -> list[tuple[str, str, str]]:
-    """(name, species/pronoun line, Visual Anchor) per character block.
-
-    Sheet shape (the convention the sheets follow):
-      `# Name` → a free line (species, class, pronouns) → portraits →
-      `## Appearance` → `## Visual Anchor …` with the anchor as a `>` quote.
-    Characters without an anchor are skipped: without one there is nothing to
-    inject, and the model's own no-anchor creature rules apply to them.
-    """
-    out: list[tuple[str, str, str]] = []
-    name = desc = anchor = ""
-    expect_anchor = False
-    in_fence = False
-
-    def flush() -> None:
-        if name and anchor:
-            out.append((name, desc, anchor))
-
-    for line in raw.splitlines():
-        s = line.strip()
-        if s.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue    # a '# ' inside a stat block is not a character heading
-        if s.startswith("# "):
-            flush()
-            name, desc, anchor, expect_anchor = s[2:].strip(), "", "", False
-        elif name and not desc and s and not s.startswith(("#", ">", "!", "[")):
-            desc = s
-        elif s.startswith("## "):
-            expect_anchor = "visual anchor" in s.lower()
-        elif expect_anchor and s.startswith("> "):
-            anchor = s[2:].strip()
-            expect_anchor = False
-    flush()
-    return out
 
 
-def _load_party_dossier() -> str:
-    """The party roster + every Visual Anchor, re-read on EVERY rewrite."""
-    sheet = _party_sheet_file()
-    if sheet is None:
-        return ""
-    try:
-        raw = sheet.read_text(encoding="utf-8")
-    except OSError as exc:
-        log.warning("party sheet unreadable (%s) — no party dossier injected", exc)
-        return ""
-    entries = _parse_party_sheet(raw)
-    if not entries:
-        log.warning("party sheet has no parsable 'Visual Anchor' quote — "
-                    "no party dossier injected")
-        return ""
-    lines = [
-        "The player characters, read from the vault right now. Each Visual Anchor",
-        "is given in FULL: when that character is in the image, copy their anchor",
-        "VERBATIM from here — do not rephrase it, do not shorten it, and do not use",
-        "a tool call to look it up. Anyone not listed is NOT a party member.",
-        "",
-        "Everything ELSE the request names (an NPC, a merchant, a bandit, a",
-        "monster, a place, an item) has no entry here and MUST be looked up in the",
-        "knowledge base BEFORE you write it: the session logs carry 'Lexikon:",
-        "Personen' rosters that name recurring NPCs and describe them, and",
-        "monsters come from the rules. NEVER invent an appearance for a named NPC.",
-        "Batch it: emit every lookup you",
-        "need as ONE array of tool calls in a SINGLE decision turn — the loop only",
-        "has a few turns, so one search per turn runs out of budget.",
-    ]
-    for name, desc, anchor in entries:
-        a = anchor
-        if len(a) > _MAX_ANCHOR_CHARS:
-            a = a[:_MAX_ANCHOR_CHARS].rsplit(" ", 1)[0] + "…"
-            log.warning("Visual Anchor of %s exceeds %d chars — truncated in the "
-                        "dossier", name, _MAX_ANCHOR_CHARS)
-        lines.append(f"- {name}" + (f" — {desc}" if desc else "")
-                     + f"\n  Visual Anchor: {a}")
-    return "\n".join(lines)
 
 
-def _norm_prompt(text: str) -> str:
-    """Compare prompts past the model's punctuation habits.
-
-    Live outputs carry stray spaces ('storybook charm . Seta stands…'), so the
-    check compares letters/digits only.
-    """
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
-def looks_like_image_prompt(text: str) -> bool:
-    """False for narration: the policy makes a real prompt OPEN with the base
-    style sentence, so its absence means the model answered with something
-    else — a plan, a comment, an apology. Observed live 2026-11-18: a group
-    request returned "I need to look up the Player Characters sheet…" and that
-    text would otherwise have been PAINTED.
-
-    A paraphrased-but-real prompt still passes on the distinctive opening
-    phrase, so the guard rejects narration rather than wording drift.
-    """
-    n = _norm_prompt(text)
-    if not n:
-        return False
-    style = _norm_prompt(_base_style())
-    if not style:
-        # No style sentence configured for this campaign, so there is no opening
-        # phrase to key on. Rejecting everything would turn a profile without a
-        # style line into a bot that never paints.
-        return True
-    if n.startswith(style):
-        return True
-    head = _norm_prompt(_base_style().split(" — ")[0])
-    return bool(head) and head in n[:220]
 
 
-# One corrective retry: cheap (the narration cases answered in ~3 s with no
-# tool calls) and it recovers the reply instead of dropping to the raw request.
-_RETRY_NUDGE = (
-    "Your previous answer was not an image prompt — it was a plan or a comment. "
-    "The party and their Visual Anchors are already in your system prompt, so no "
-    "lookup is needed. Write the final prompt NOW: open with the base style "
-    "sentence VERBATIM, then scene, then one line per character, then lighting. "
-    "Reply with the prompt only.\n\nRequest: "
-)
 
 
-def _load_rewrite_system() -> str:
-    """Assemble the rewrite system prompt (repo policy + vault char rules)."""
-    try:
-        raw = _POLICY_FILE.read_text(encoding="utf-8")
-        # The file starts with a human-facing header (how the layering works);
-        # only the policy sections themselves belong in the system prompt.
-        policy = raw.split("## World", 1)[1] if "## World" in raw else raw
-    except OSError as exc:
-        log.error("rewrite policy file missing (%s) — using built-in fallback",
-                  exc)
-        policy = _FALLBACK_POLICY
-    try:
-        char_rules = _strip_editor_preamble(
-            _CHAR_RULES_FILE.read_text(encoding="utf-8"))
-        if not char_rules:
-            raise OSError("empty")
-    except OSError as exc:
-        log.warning("character-rules vault note missing (%s) — using built-in "
-                    "default", exc)
-        char_rules = _DEFAULT_CHARACTER_RULES
-    return (policy
-            .replace("{{OPENING_STYLE}}", _opening_style())
-            .replace("{{CHARACTER_RULES}}", char_rules)
-            .replace("{{PARTY_DOSSIER}}", _load_party_dossier() or _NO_DOSSIER)
-            .strip())
 
 
-def _opening_style() -> str:
-    """Style sentence + the campaign's own sentence about its beings.
-
-    The same opening the composer writes (`compose_prompt` prepends
-    `base_style` then `world_rule`), so the prose fallback and the plan path open a
-    prompt identically — and neither has campaign wording baked into the repo.
-    """
-    profile = prompt_profile.load()
-    style = (profile.style or "").rstrip(". ")
-    rule = (profile.world_rule or "").rstrip(". ")
-    if style and rule:
-        return f"{style}. {rule}"
-    return style or rule
 
 
 
@@ -338,8 +154,7 @@ def _chat_client() -> AsyncOpenAI:
 
 
 def _make_completer(client: AsyncOpenAI) -> CompletionFn:
-    """The completion callable the agent loop drives (shared by both rewrite
-    paths — the plan path and the older prose path)."""
+    """The completion callable the agent loop drives (the one rewrite path)."""
 
     async def _complete(
         messages: list[dict[str, Any]], model: str, *, thinking: bool,
@@ -359,10 +174,9 @@ def _make_completer(client: AsyncOpenAI) -> CompletionFn:
                 model=model,
                 messages=list(messages),
                 # IMAGE_REWRITE_MAX_TOKENS grows with the reasoning effort: a
-                # plan is short (~600 chars) but the loop's forced-answer turn
-                # repeats the gathered context, the older prose path writes
-                # ~2000-char prompts, and any of those can be eaten by the
-                # thinking budget (observed live: a party prompt died at 671
+                # A plan is short (~600 chars) but the loop's forced-answer
+                # turn repeats the gathered context, and a plan can be eaten by
+                # the thinking budget (observed live: a party prompt died at 671
                 # chars at a 2048 cap).
                 max_tokens=IMAGE_REWRITE_MAX_TOKENS,
             ),
@@ -880,8 +694,8 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
                             record: image_records.ImageRecord | None = None) -> str:
     """Plan the image with the chat model, then COMPOSE the prompt in code.
 
-    Raises ImageGenError when no usable plan comes back; rewrite_prompt then
-    falls back to the older prose path.
+    Raises ImageGenError when no usable plan comes back (after one corrective
+    attempt); rewrite_prompt re-raises and the caller paints the raw request.
     """
     system = _load_plan_system()
     anchors = _load_anchors()
@@ -1022,26 +836,23 @@ async def rewrite_prompt(text: str, memory_key: Any = None,
     retrieval is skipped while the card paints — see _LookupWindow). Callers use
     it to tell the user instead of going silent.
 
-    Two paths, in order (#84 — analysis doc §9.3):
-    1. **plan + composer** — the model answers with an `<image_plan>` block (a
-       scene, the figures, their poses, an optional field override, and a
-       looked-up `look` for anyone off the roster) and bot_core.image_prompt
-       writes the prompt from the vault Visual Anchor fields. Every guarantee the
-       policy used to ask for is now structural: style sentence first, each
-       character described exactly once, a figure-count line, no negations, a
-       budget that compresses the least distinctive clauses first.
-    2. **the older prose path** — the model writes the prompt itself. Kept as the
-       fallback: when a backend hiccup produces no plan, a hand-written prompt is
-       still better than a raw request, and a hand-written prompt that turns out
-       to be narration is still rejected.
+    **One path** (v2 step 4: the pre-#84 prose fallback is deleted). The model
+    answers with an `<image_plan>` block (a scene, the figures, their poses, an
+    optional field override, and a looked-up `look` for anyone off the roster);
+    `bot_core.image_prompt` writes the prompt from the vault Visual Anchor fields.
+    Every guarantee the old policy used to ask for is structural: style sentence
+    first, each character described exactly once, a figure-count line, no
+    negations, a budget that compresses the least distinctive clauses first.
 
     The rewrite goes through the SAME bounded tool-calling loop as normal chat
     (bot_core.agent_loop) with the SAME knowledge-base tools, so campaign
     specifics in the request (characters, companions, places, items) are grounded
-    instead of invented. Speed is not a concern — reliability is: the loop NEVER
-    raises; every failure degrades to a single-turn answer over the gathered
-    context. Raises ImageGenError when both paths fail (the caller then paints
-    the raw request rather than failing).
+    instead of invented. The loop NEVER raises; it degrades to a single-turn
+    answer over the gathered context.
+
+    Raises ImageGenError when no usable plan comes back (after ONE corrective
+    attempt); the caller then paints the user's words verbatim — it never invents
+    a second contract to write the prompt.
     """
     client = _chat_client()
     complete = _make_completer(client)
@@ -1049,88 +860,18 @@ async def rewrite_prompt(text: str, memory_key: Any = None,
         return await _rewrite_composed(text, complete, memory_key,
                                        on_phase=on_phase, record=record)
     except ImageGenError as exc:
-        log.warning("composed rewrite unavailable (%s) — falling back to the "
-                    "prose rewrite path", str(exc)[:160])
+        log.warning("rewrite produced no usable plan (%s) — the raw request will be "
+                    "painted", str(exc)[:160])
         if record is not None:
             record.error = f"plan path failed: {exc}"[:400]
+        raise
     except Exception as exc:  # noqa: BLE001 — a composer bug must never block a paint
-        log.exception("composer path failed unexpectedly (%s) — falling back to the "
-                      "prose rewrite path", exc)
+        log.exception("composer path failed unexpectedly (%s)", exc)
         if record is not None:
             record.error = f"composer crashed: {type(exc).__name__}: {exc}"[:400]
-    return await _rewrite_prose(text, complete)
+        raise ImageGenError(f"prompt rewrite failed: {type(exc).__name__}") from exc
 
 
-async def _rewrite_prose(text: str, complete: CompletionFn) -> str:
-    """The pre-#84 path: the model writes the whole prompt itself."""
-    log.info("prompt rewrite started (prose path): %s", text[:120])
-    system = _load_rewrite_system()
-    try:
-        # First the request as given; if the answer turns out to be narration
-        # rather than a prompt, ONE corrective retry (see _RETRY_NUDGE).
-        for i, msg in enumerate((text, _RETRY_NUDGE + text)):
-            out, meta = await run_agent_loop(
-                complete=complete,
-                model=DEFAULT_MODEL or "",  # P14 §E: see run_agent_loop's `model: str`
-                system_prompt=system,
-                user_message=msg,
-                budget_seconds=IMAGE_REWRITE_AGENT_BUDGET_SECONDS,
-            )
-            out = (out or "").strip().strip('"')
-            if not out:
-                raise ImageGenError("empty rewrite")
-            # The loop NEVER raises — on total backend failure it returns an
-            # apology sentence instead of a prompt. Those sentinels must fall
-            # back to the RAW user prompt, not be painted.
-            if meta.fallback and any(
-                s in out.lower()
-                for s in ("unexpected error", "couldn't finish that lookup")
-            ):
-                raise ImageGenError(f"rewrite unusable ({meta.fallback_reason})")
-            # Defense in depth: a mangled tool-call fragment is never a usable
-            # image prompt (the loop already rejects these — but the fallback
-            # single-turn path can still emit one, observed live 2026-10-28).
-            if looks_like_tool_call_fragment(out):
-                raise ImageGenError(
-                    "rewrite returned a tool-call fragment: " + out[:80].replace("\n", " "))
-            if not looks_like_image_prompt(out):
-                if i == 0:
-                    log.warning(
-                        "rewrite answer is not a prompt (%d chars, opens %r) — "
-                        "one corrective retry", len(out), out[:70].replace("\n", " "))
-                    continue
-                raise ImageGenError(
-                    "rewrite produced no prompt (base style sentence absent): "
-                    + out[:80].replace("\n", " "))
-            log.info(
-                "prompt rewrite done: %d iteration(s), tools=%s fallback=%s%s%s — %s",
-                meta.iterations, ",".join(meta.tool_calls) or "-",
-                meta.fallback,
-                f" ({meta.fallback_reason})" if meta.fallback else "",
-                " [after retry]" if i else "",
-                out[:200] + ("…" if len(out) > 200 else ""),
-            )
-            return out
-        raise ImageGenError("rewrite produced no prompt")  # unreachable
-    except ImageGenError:
-        raise
-    except Exception as e:  # noqa: BLE001 — fall back to raw prompt in the caller
-        raise ImageGenError(f"prompt rewrite failed: {e.__class__.__name__}") from e
-
-
-
-# ── A lookup that arrives mid-painting waits for the card ─────────────
-# The rewrite runs on the CHAT card, but its KB tools run on the 4070: while a
-# painting window is open the dense leg is skipped (RAG_IMAGE_MODE_LEXICAL_ONLY)
-# and the reranker is stopped outright (live 2026-11-19: a second /image rewrote
-# at 15:00:54, inside the first one's window that opened at 15:00:35 —
-# "Retrieval GPU mode: rag → image (dense leg skipped while image)").
-#
-# So a rewrite whose fix is READING the vault must not answer with lexical-only
-# guesses. But it must not idle either: the window restores rag mode on its way
-# out anyway, so queueing behind it is free. Findings the model fixes from its
-# own words (a collective subject, a repeated name, a meta aside) never wait —
-# they need no retrieval, and making them wait would just cost the user time.
 _VAULT_FIX_CODES = frozenset({
     "figure_ungrounded", "identity_left_in_scene", "look_contradicted",
 })

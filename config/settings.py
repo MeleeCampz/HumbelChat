@@ -272,7 +272,7 @@ IMAGE_NEGATIVE_PROMPT: str = os.getenv("IMAGE_NEGATIVE_PROMPT", _DEFAULT_IMAGE_N
 # we control rather than whatever a 3-bit model managed to write. It scales
 # with the cast because the anchors ARE the content: six full Visual Anchors +
 # scene line measure 3,566 characters, and "every requested character beats
-# brevity" is the repo's own rule (prompts/image_rewrite_system.md).
+# brevity" is the plan contract's own rule (prompts/image_plan_system.md).
 # Over budget, the composer compresses the LEAST distinctive clauses first and
 # logs what it cut.
 IMAGE_PROMPT_BASE_CHARS: int = _safe_int(os.getenv("IMAGE_PROMPT_BASE_CHARS"), 1100)
@@ -469,7 +469,7 @@ RECAP_REASONING_EFFORT: str | None
 #: behaviour (thinking on, model default effort).
 MERGE_LOG_REASONING_EFFORT: str | None
 #: /image prompt rewrite — EVERY turn of it: tool-picking (decision), plan
-#: answer, lookup pass, prose fallback. Not gated on the loop's per-turn
+#: answer and the lookup pass. Not gated on the loop's per-turn
 #: thinking flag: measured live, a plan answer comes out of a decision turn, so
 #: gating left the setting inert (a whole rewrite ran reasoning-off). Default
 #: "medium" after measuring it on the live backend (12 rewrites, 2 requests ×

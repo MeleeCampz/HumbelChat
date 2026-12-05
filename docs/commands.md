@@ -107,10 +107,11 @@ does the prompt work and replies with the FINAL prompt that would be sent — no
 GPU mode switch, no generation (for iterating on prompts without burning images).
 
 Three layers build the rewrite system prompt, all re-read on every generation
-(so editing any of them takes effect without a restart): `prompts/image_rewrite_system.md`
-(structure, world, hard limits), the vault note `HumbleWood/Image Generation Policy.md`
-(the `{{CHARACTER_RULES}}` placeholder), and — since 2026-11-18 — the party roster read
-from `HumbleWood/Characters/Player Characters.md` (the `{{PARTY_DOSSIER}}` placeholder):
+(so editing any of them takes effect without a restart): `prompts/image_plan_system.md`
+(the plan contract: shape, field rules, hard limits), the vault note
+`HumbleWood/Image Generation Policy.md` (the `{{CHARACTER_RULES}}` placeholder), and the
+party roster read from `HumbleWood/Characters/Player Characters.md` (the `{{PARTY_ROSTER}}`
+placeholder):
 every player character with their Visual Anchor injected in full, so a group request
 cannot drift into invented characters. That third layer exists because the live failure
 mode was exactly that: "die ganze Gruppe" produced a badger named Bramble and an antlered

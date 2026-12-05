@@ -154,18 +154,6 @@ class TestRewritePrompt:
     def _resp(content: str):
         return MagicMock(choices=[MagicMock(message=MagicMock(content=content))])
 
-    async def test_plain_answer_returned_stripped(self, monkeypatch):
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock(
-            return_value=self._resp('  "Semi-realistic fantasy illustration — detailed '
-                                    'fur and feather texture, natural light, storybook '
-                                    'charm. A blue-tit bird-folk warlock perched on a '
-                                    'mossy log." '))
-        monkeypatch.setattr(images, "_chat_client", lambda: client)
-        out = await images.rewrite_prompt("a bird")
-        assert out == ('Semi-realistic fantasy illustration — detailed fur and feather '
-                       'texture, natural light, storybook charm. A blue-tit bird-folk '
-                       'warlock perched on a mossy log.')
 
     async def test_all_empty_raises(self, monkeypatch):
         # Every turn empty (reasoning truncation) → the loop's forced final is
@@ -173,26 +161,10 @@ class TestRewritePrompt:
         client = MagicMock()
         client.chat.completions.create = AsyncMock(return_value=self._resp("   "))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        with pytest.raises(images.ImageGenError, match="empty rewrite"):
+        with pytest.raises(images.ImageGenError, match="no plan"):
             await images.rewrite_prompt("a bird")
         assert client.chat.completions.create.call_count >= 2
 
-    async def test_empty_then_recovery(self, monkeypatch):
-        # First turn empty (nudged), second a real answer → recovered. This is
-        # the FALLBACK prose path exercised directly (#84: the plan path runs
-        # first in rewrite_prompt and has its own tests in TestComposedRewrite).
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock(side_effect=[
-            self._resp(""),
-            self._resp("Semi-realistic fantasy illustration — detailed fur and feather "
-                       "texture, natural light, storybook charm. A blue-tit warlock in "
-                       "a moonlit clearing."),
-        ])
-        monkeypatch.setattr(images, "_chat_client", lambda: client)
-        complete = images._make_completer(client)
-        assert await images._rewrite_prose("a bird", complete) == \
-            ("Semi-realistic fantasy illustration — detailed fur and feather texture, "
-             "natural light, storybook charm. A blue-tit warlock in a moonlit clearing.")
 
     async def test_total_backend_failure_raises(self, monkeypatch):
         # The agent loop never raises — it returns an apology sentence on total
@@ -201,7 +173,7 @@ class TestRewritePrompt:
         client = MagicMock()
         client.chat.completions.create = AsyncMock(side_effect=RuntimeError("boom"))
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        with pytest.raises(images.ImageGenError, match="rewrite"):
+        with pytest.raises(images.ImageGenError, match="plan unusable|rewrite"):
             await images.rewrite_prompt("a bird")
 
     async def test_broken_tool_call_fragment_raises_not_painted(self, monkeypatch):
@@ -217,7 +189,7 @@ class TestRewritePrompt:
         client.chat.completions.create = AsyncMock(
             return_value=self._resp(fragment))  # every turn, incl. the fallback
         monkeypatch.setattr(images, "_chat_client", lambda: client)
-        with pytest.raises(images.ImageGenError, match="tool-call fragment"):
+        with pytest.raises(images.ImageGenError, match="no plan"):
             await images.rewrite_prompt("Romi eating a nice steaming mushroom soop")
         # prepare_prompt degrades to the RAW user prompt instead.
         assert await images.prepare_prompt(
@@ -251,7 +223,7 @@ class TestRewritePrompt:
         # The lookup happened, and the composed prompt opens with the style
         # sentence and states the figure count (both are now code guarantees).
         assert executed == ["search_kb"]
-        assert out.startswith(images._base_style())
+        assert out.startswith(images.prompt_profile.load().style)
         assert "Exactly 1 named figure" in out
         assert "Marvin" in out
 
@@ -513,185 +485,10 @@ class TestRewriteReasoningEffort:
         assert cap("medium") == cap("high") == cap("xhigh") == 6144
 
 
-class TestPromptShapeGuard:
-    """A rewrite must be a PROMPT, not narration (found live 2026-11-18).
-
-    A group request returned the model's plan — "I need to look up the Player
-    Characters sheet…" — with no tool calls, and nothing in the old guards
-    would have stopped it from being PAINTED.
-    """
-
-    @staticmethod
-    def _resp(content: str):
-        return MagicMock(choices=[MagicMock(message=MagicMock(content=content))])
-
-    def test_the_policy_file_has_no_style_sentence_of_its_own(self):
-        """The fallback policy used to paste the style sentence a second time, which
-        meant a profile edit and the policy file could drift apart — the model was
-        told to copy VERBATIM a sentence the composer no longer used. The file now
-        carries the `{{OPENING_STYLE}}` placeholder and no wording of its own, so the
-        Campaign Prompt Profile is the only source."""
-        policy = images._POLICY_FILE.read_text(encoding="utf-8")
-        assert "{{OPENING_STYLE}}" in policy
-        assert "Semi-realistic fantasy illustration" not in policy
-        style = images._base_style()
-        if style:
-            assert style not in policy
-
-    def test_real_prompts_pass(self, vault_profile):
-        base = images._base_style()
-        assert images.looks_like_image_prompt(base)
-        assert images.looks_like_image_prompt(base + ". Colum stands on a log.")
-        # live model habit: stray space before the period
-        assert images.looks_like_image_prompt(base + " . Seta stands in a clearing.")
-        # paraphrased opening still passes (drift, not narration)
-        assert images.looks_like_image_prompt(
-            "Semi-realistic fantasy illustration with soft fur texture, a raccoon "
-            "artificer at a workbench.")
-
-    def test_narration_and_empty_rejected(self, vault_profile):
-        assert not images.looks_like_image_prompt(
-            "I need to look up the Player Characters sheet to get all party members "
-            "and their Visual Anchors.")
-        assert not images.looks_like_image_prompt(
-            "Sure! Here is what I would draw: a hedgehog monk.")
-        assert not images.looks_like_image_prompt("")
-        assert not images.looks_like_image_prompt("   ")
-
-    async def test_narration_gets_one_corrective_retry(self, monkeypatch,
-                                                        vault_profile):
-        # Fallback prose path, driven directly (see TestComposedRewrite for the
-        # plan path that normally runs first).
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock(side_effect=[
-            self._resp("I need to look up the Player Characters sheet first."),
-            self._resp(images._base_style() + ". Colum and Seta face a bandit; Colum "
-                       "lunges, Seta nocks an arrow."),
-        ])
-        monkeypatch.setattr(images, "_chat_client", lambda: client)
-        complete = images._make_completer(client)
-        out = await images._rewrite_prose("die ganze Gruppe", complete)
-        assert out.startswith(images._base_style())
-        # the retry restates the request and says no lookup is needed
-        sent = client.chat.completions.create.call_args_list[1].kwargs["messages"]
-        assert sent[-1]["content"].startswith("Your previous answer was not an image prompt")
-        assert "die ganze Gruppe" in sent[-1]["content"]
-
-    async def test_narration_twice_raises_not_painted(self, monkeypatch,
-                                                       vault_profile):
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock(
-            return_value=self._resp("Let me search the knowledge base for that."))
-        monkeypatch.setattr(images, "_chat_client", lambda: client)
-        with pytest.raises(images.ImageGenError, match="no prompt"):
-            await images.rewrite_prompt("die ganze Gruppe")
-        # degrades to the RAW request rather than painting a plan
-        assert await images.prepare_prompt("die ganze Gruppe") == "die ganze Gruppe"
 
 
-def _parse_party_sheet_safe():
-    """Read the sheet the test points at (patched or the campaign profile's) and
-    parse it."""
-    return images._parse_party_sheet(images._party_sheet_file().read_text(encoding="utf-8"))
 
 
-class TestPartyDossier:
-    """Party roster + Visual Anchors injected into the rewrite system prompt
-    from the vault sheet, so group requests never depend on a retrieval win."""
-
-    _SHEET = """# Colum Bidae
-Birdfolk (blue tit), Warlock. Pronouns: he/him.
-
-![[Colum.webp]]
-
-## Appearance
-A small plump blue-tit warlock bird.
-Rendering: high-detail digital fantasy illustration.
-
-## Visual Anchor (group images — reuse VERBATIM for named appearances)
-
-> A small plump blue-tit warlock bird: golden breast, blue wings.
-
-# Romi Stachelpfote
-Hedge (hedgehog), Monk. Pronouns: he/him.
-
-## Appearance
-A small round hedgehog.
-
-## Visual Anchor (group images — reuse VERBATIM for named appearances)
-
-> A small anthropomorphic hedgehog monk: taupe quills, golden rose.
-
-# Some NPC Without An Anchor
-Squirrel rogue.
-
-## Appearance
-A squirrel.
-"""
-
-    def _point_at(self, monkeypatch, tmp_path, text=None):
-        sheet = tmp_path / "Player Characters.md"
-        sheet.write_text(text if text is not None else self._SHEET, encoding="utf-8")
-        monkeypatch.setattr(images, "_party_sheet_file", lambda: sheet)
-        return sheet
-
-    def test_parses_names_species_line_and_anchor(self, monkeypatch, tmp_path):
-        self._point_at(monkeypatch, tmp_path)
-        entries = images._parse_party_sheet(images._party_sheet_file().read_text(encoding="utf-8"))
-        assert [e[0] for e in entries] == ["Colum Bidae", "Romi Stachelpfote"]
-        assert entries[0][1].startswith("Birdfolk (blue tit)")
-        assert entries[1][2] == ("A small anthropomorphic hedgehog monk: taupe "
-                                 "quills, golden rose.")
-
-    def test_dossier_reaches_the_system_prompt_verbatim(self, monkeypatch, tmp_path):
-        self._point_at(monkeypatch, tmp_path)
-        s = images._load_rewrite_system()
-        assert "{{PARTY_DOSSIER}}" not in s
-        assert "Visual Anchor: A small plump blue-tit warlock bird: golden breast, " \
-               "blue wings." in s
-        assert "copy their anchor" in s
-        # the Appearance/Rendering blocks are NOT injected — anchors only
-        assert "high-detail digital fantasy illustration" not in s
-        # a character without an anchor is not advertised as party
-        assert "Some NPC Without An Anchor" not in s
-
-    def test_dossier_orders_batched_lookup_of_named_non_party_characters(self, tmp_path,
-                                                                         monkeypatch):
-        # The party half of a group prompt needs no retrieval; the NPC half MUST
-        # be retrieved, in ONE batch — and the dossier is where that instruction
-        # reliably reaches the model (it sits in the system prompt, not in a
-        # policy section the model may skim past).
-        sheet = tmp_path / "Player Characters.md"
-        sheet.write_text(
-            "# Colum Bidae\n## Visual Anchor\n> A small plump blue-tit warlock "
-            "bird, blue wings.\n\n", encoding="utf-8")
-        monkeypatch.setattr(images, "_party_sheet_file", lambda: sheet)
-        head = images._load_party_dossier()
-        for needle in ("MUST be looked up in the",
-                       "knowledge base BEFORE you write it",
-                       "Lexikon",
-                       "NEVER invent an appearance for a named NPC",
-                       "ONE array of tool calls in a SINGLE decision turn"):
-            assert needle in head, needle
-
-    def test_missing_sheet_degrades_to_a_lookup_instruction(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(images, "_party_sheet_file", lambda: tmp_path / "absent.md")
-        s = images._load_rewrite_system()
-        assert "No party dossier available" in s
-        assert "{{PARTY_DOSSIER}}" not in s
-
-    def test_fenced_blocks_are_not_read_as_character_headings(self, monkeypatch, tmp_path):
-        # A stat block inside the sheet must not create a fake party member.
-        self._point_at(monkeypatch, tmp_path, text=self._SHEET + "\n```\n# Fake Head\n"
-                       "## Visual Anchor\n> fake anchor.\n```\n")
-        names = [e[0] for e in _parse_party_sheet_safe()]
-        assert names == ["Colum Bidae", "Romi Stachelpfote"]
-
-    def test_sheet_without_anchors_degrades_too(self, monkeypatch, tmp_path):
-        self._point_at(monkeypatch, tmp_path,
-                       text="# Nobody\nSquirrel rogue.\n\n## Appearance\nA squirrel.\n")
-        assert images._load_party_dossier() == ""
-        assert "No party dossier available" in images._load_rewrite_system()
 
 
 class TestModeSwitching:
@@ -1098,134 +895,8 @@ class TestPreparePrompt:
         assert await images.prepare_prompt("bird") == "bird"
 
 
-class TestRewriteSystemPolicy:
-    """Base-prompt policy strings (regression guards for user decisions)."""
-
-    def test_gogglies_only_column_bidae(self, vault_policy_note):
-        # 2026-10-27 correction: NOBODY has googly eyes except Colum Bidae (he).
-        # 2026-11-17 vault rename: "Column Bidae" → "Colum Bidae".
-        s = images._load_rewrite_system()
-        assert "Googly eyes are NOT a species trait" in s
-        assert "belong ONLY to Colum Bidae" in s
-        assert "give EVERY one of them those" not in s
-
-    def test_fixed_template_with_length_budgets(self):
-        # 2026-10-28 optimization: fixed [STYLE][SCENE][CHARACTERS][LIGHTING]
-        # structure + verbatim visual anchors + hard character budget.
-        s = images._load_rewrite_system()
-        for part in ("[STYLE]", "[SCENE]", "[CHARACTERS]", "[LIGHTING]"):
-            assert part in s
-        assert "copy the ENTIRE anchor block VERBATIM" in s
-        assert "under 1300 characters" in s
-        assert "up to 2000 characters" in s
-        # species words must come from the sheet, never be invented (live: Seta
-        # kept coming out a mangled 'cochran')
-        assert "Never invent or mangle a species word" in s
-        # group scenes: the party anchors are IN the system prompt now, so
-        # there is no sheet lookup left to fail, and no silent character drop
-        # (live: 'the whole party' came back with 3 of 5 members; 2026-11-18:
-        # it came back with invented members instead)
-        assert "EVERY entry of the Party dossier" in s
-        assert "never re-read the 'Player Characters' sheet" in s
-        assert "never silently drop any" in s
-        # negations stay OUT of the positive prompt (negative prompt handles them)
-        assert "Never write negations" in s
-
-    def test_named_npc_rule_batching_and_amounts(self):
-        # Everything the tricky group prompts exposed, now stated as policy: a
-        # NAMED character outside the dossier is looked up before being written
-        # (Frey and Alisa came out as invented fox-folk / hare-folk until this
-        # rule existed); the lookups go out as ONE batched array because the
-        # agent loop has only a few decision turns and one search per turn runs
-        # out before the model can write; and an amount in the request is a fact
-        # about the scene, not lettering to paint (a render once drew a pouch
-        # labeled "70 Gold").
-        s = images._load_rewrite_system()
-        for needle in ("every NAMED character the Party dossier does not list is "
-                       "looked up before you write it",
-                       "ONE array of tool calls in a SINGLE decision turn",
-                       "never assign a species or a colouring to a named NPC from "
-                       "imagination",
-                       "NOT lettering to render"):
-            assert needle in s, needle
-
-    def test_no_collective_subject_and_a_figure_count(self):
-        # Both group images that came back wrong had the cast named TWICE: a
-        # collective subject in the scene sentence ("Party members battle…",
-        # "the whole upright party squaring off…") plus six individually
-        # described characters. The model then painted an unnamed crowd on top
-        # of the enumerated cast — a second Colum in the background in one
-        # image, no individual Colum at all in the other. Policy answer: a
-        # collective subject is banned and the scene sentence must state how
-        # many bodies the image contains.
-        s = images._load_rewrite_system()
-        for needle in ("NEVER give the cast a collective subject",
-                       "an extra UNNAMED crowd on top of the characters",
-                       "Exactly N named figures in this image",
-                       "list each character EXACTLY ONCE",
-                       "never add an unnamed look-alike"):
-            assert needle in s, needle
-
-    def test_character_style_lines_never_copied_into_prompt(self):
-        s = images._load_rewrite_system()
-        assert "do NOT copy them into the final prompt" in s
-
-    def test_no_painterly_style_prescribed(self):
-        # 'painterly' may only appear as a prohibition, never as the style itself.
-        assert "semi-realistic painterly" not in images._load_rewrite_system().lower()
 
 
-class TestRewritePolicyLoading:
-    """The policy is layered: repo file + vault character-rules note, both
-    re-read per generation; missing files degrade to built-in defaults."""
-
-    def test_vault_character_rules_are_injected(self, monkeypatch, tmp_path):
-        note = tmp_path / "note.md"
-        note.write_text("ZZZ_CUSTOM_RULE_MARKER applies.", encoding="utf-8")
-        monkeypatch.setattr(images, "_CHAR_RULES_FILE", note)
-        assert "ZZZ_CUSTOM_RULE_MARKER" in images._load_rewrite_system()
-
-    def test_missing_vault_note_falls_back_to_default(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(images, "_CHAR_RULES_FILE", tmp_path / "absent.md")
-        s = images._load_rewrite_system()
-        # The default is a neutral marker, not another campaign's rules: the built-in
-        # used to inject "Googly eyes … belong ONLY to Colum Bidae", which is
-        # Humblewood canon living in Python (retired 2026-11-22, analysis §20).
-        assert "character-rules note is missing" in s
-        assert "belong ONLY to Colum Bidae" not in s
-
-    def test_the_opening_style_sentence_comes_from_the_profile(self, monkeypatch):
-        """Neither rewrite path carries a style sentence in the repo."""
-        def fake_load():
-            return images.prompt_profile.Profile(
-                style="ZZZ_STYLE_SENTENCE", world_rule="ZZZ_WORLD_RULE",
-                negative_prompt="", party_sheet="", base_chars=1100,
-                chars_per_figure=420, max_chars=3600, foreground_figures=4,
-                source="<test>")
-        monkeypatch.setattr(images.prompt_profile, "load", fake_load)
-        assert images._opening_style() == "ZZZ_STYLE_SENTENCE. ZZZ_WORLD_RULE"
-        s = images._load_rewrite_system()
-        assert "ZZZ_STYLE_SENTENCE. ZZZ_WORLD_RULE" in s
-        assert "Semi-realistic fantasy illustration" not in s
-
-    def test_a_profile_with_no_world_rule_gets_no_such_sentence(self, monkeypatch):
-        def fake_load():
-            return images.prompt_profile.Profile(
-                style="ZZZ_STYLE_ONLY", world_rule="", negative_prompt="",
-                party_sheet="", base_chars=1100, chars_per_figure=420,
-                max_chars=3600, foreground_figures=4, source="<test>")
-        monkeypatch.setattr(images.prompt_profile, "load", fake_load)
-        assert images._opening_style() == "ZZZ_STYLE_ONLY"
-
-    def test_missing_repo_file_falls_back_to_builtin_policy(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(images, "_POLICY_FILE", tmp_path / "absent.md")
-        s = images._load_rewrite_system()
-        assert "[STYLE]" in s  # built-in fallback, not a crash
-
-    def test_human_header_and_placeholder_not_injected(self):
-        s = images._load_rewrite_system()
-        assert "Source of truth for" not in s  # human-facing header stripped
-        assert "{{CHARACTER_RULES}}" not in s  # placeholder fully replaced
 
 
 class TestBackendHardening:
@@ -1399,7 +1070,7 @@ class TestRewritePromptShape:
 
     def test_the_vault_note_owners_instructions_are_not_sent_to_the_model(
             self, vault_policy_note):
-        for loaded in (images._load_plan_system(), images._load_rewrite_system()):
+        for loaded in (images._load_plan_system(),):
             assert "Edit freely" not in loaded
             assert "This note is loaded into" not in loaded
         # The rules themselves still arrive — only the human-facing header goes.
@@ -2179,25 +1850,18 @@ class TestRewriteLoopCaps:
         assert all(k["budget_seconds"] == images.IMAGE_REWRITE_AGENT_BUDGET_SECONDS
                    for k in seen)
 
-    async def test_the_prose_fallback_states_it_too(self, monkeypatch,
-                                                    vault_profile):
-        seen = self._spy(monkeypatch, [
-            "not a plan at all",                       # plan path yields nothing
-            # The prose fallback's output must look like a finished prompt, which
-            # means it opens with the style sentence the fallback was loaded with.
-            images._opening_style() + " A hedgehog cleric kneels by a moss-covered"
-            " shrine, warm lantern light, no text in the frame.",
-        ])
-
+    async def test_a_failed_plan_paints_the_raw_request(self, monkeypatch):
+        """The prose fallback is gone (v2 step 4): one path, and when even the
+        retried plan is unusable the CALLER paints the user's words verbatim — it
+        never invents a second contract to write the prompt."""
         async def no_plan(*a, **kw):
-            raise images.ImageGenError("no plan")
+            raise images.ImageGenError("rewrite produced no plan")
 
         monkeypatch.setattr(images, "_rewrite_composed", no_plan)
-        out = await images.rewrite_prompt("a cleric kneeling by a shrine")
-        assert "shrine" in out
-        assert seen, "the prose fallback ran no agent loop"
-        assert seen[-1]["budget_seconds"] == (
-            images.IMAGE_REWRITE_AGENT_BUDGET_SECONDS)
+        monkeypatch.setattr(images, "_chat_client", lambda: MagicMock())
+        with pytest.raises(images.ImageGenError, match="no plan"):
+            await images.rewrite_prompt("a cleric kneeling by a shrine")
+        assert await images.prepare_prompt("a cleric kneeling by a shrine") ==             "a cleric kneeling by a shrine"
 
     def test_the_image_budget_is_not_the_chat_budget(self):
         """One number cannot serve both: the chat loop's cap is a decision-turn
