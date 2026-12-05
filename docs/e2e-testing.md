@@ -203,6 +203,31 @@ It prints `PASS/FAIL` per command, the isolation verdict, and one `E2E_FULL_JSON
 `report.json` is written next to the scratch tree (deleted unless `--keep`). `paint` and
 `discord` are refused by name.
 
+## 4. Recorded requests and the replay harness (`bot_core/image_records.py`)
+
+Every image request writes **two JSON lines with the same `request_id`** — a `rewrite` stage
+(plan, model turns, gathered evidence, findings, cuts, block sizes, final prompt, compose
+timings) and a `paint` stage (seconds, bytes, size; or the error). They land in
+`data/image_records/<date>.jsonl` (`IMAGE_RECORD_DIR`, `IMAGE_RECORD_ENABLED`), inside the
+`./data` bind mount, so the host can read them. A record never fails a generation: an
+unwritable directory is one warning.
+
+The point is the replay harness:
+
+```bash
+# re-render the recorded PLANS through the current composer — no model, no GPU
+.\.venv\Scripts\python.exe scripts\image_replay.py data\image_probes6-12-05_v2_baselineecords.jsonl
+.\.venv\Scripts\python.exe scripts\image_replay.py data\image_records6-12-05.jsonl --json
+
+# paint the re-rendered prompts (needs the container: Studio + .env)
+docker compose exec -T bot python scripts/image_replay.py /app/data/image_records/2026-12-05.jsonl --paint
+```
+
+It reads both the product records and the 2026-12-05 step-1 baseline file, and it renders
+through `bot_core.images.compose_from_plan` — the same seam the live path uses, so a replay
+cannot drift into measuring a different function. A record whose old prompt IS today's render
+comes back `changed: False`; that is the fidelity check.
+
 ## Environment variables (all three tools)
 
 | Var | Meaning |

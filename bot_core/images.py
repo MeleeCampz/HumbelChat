@@ -732,6 +732,33 @@ def _drop_sheet_hits(line: str) -> str:
     return f"{head}hit(s):{json.dumps(left, ensure_ascii=False)}"
 
 
+def compose_from_plan(plan: image_prompt.ImagePlan,
+                      anchors: dict[str, image_prompt.Anchor],
+                      profile: prompt_profile.Profile, *,
+                      request_text: str,
+                      read_paths: Sequence[str] | None = None,
+                      snippet_paths: Sequence[str] | None = None,
+                      retrieved: str = "") -> image_prompt.Composed:
+    """The ONE place a plan becomes a prompt.
+
+    Both live composition paths go through this (the first plan and the correction pass),
+    and so does `scripts/image_replay.py` — a replay that rebuilds the composer's call by
+    hand measures a different function than the one that paints, which is exactly the
+    divergence the v2 rewrite exists to remove.
+    """
+    return image_prompt.compose_prompt(
+        plan, anchors, profile.style,
+        foreground=profile.foreground_figures,
+        budget_kwargs=_budget_kwargs(profile),
+        read_paths=read_paths,
+        snippet_paths=snippet_paths,
+        retrieved=retrieved,
+        request_text=request_text,
+        world_rule=profile.world_rule,
+        max_clauses_per_figure=profile.clauses_per_figure,
+        enforce=IMAGE_CODE_CORRECTIONS)
+
+
 def _budget_kwargs(profile: prompt_profile.Profile | None = None) -> dict[str, int]:
     p = profile or prompt_profile.load()
     return {"base": p.base_chars,
@@ -792,16 +819,11 @@ async def _correction_pass(*, complete: CompletionFn, system: str, msg: str, out
     gathered = "\n\n".join(g for g in
                            (meta.gathered_context,
                             retry_meta.gathered_context) if g)
-    revised = image_prompt.compose_prompt(
-        retry, anchors, profile.style,
-        foreground=profile.foreground_figures,
-        budget_kwargs=_budget_kwargs(profile),
+    revised = compose_from_plan(
+        retry, anchors, profile, request_text=text,
         read_paths=opened,
         snippet_paths=_snippet_paths_from(gathered, opened),
-        retrieved=_vault_evidence(gathered), request_text=text,
-        world_rule=profile.world_rule,
-        max_clauses_per_figure=profile.clauses_per_figure,
-        enforce=IMAGE_CODE_CORRECTIONS)
+        retrieved=_vault_evidence(gathered))
     for w in revised.warnings:
         if w.startswith("budget "):
             log.warning("composer budget: %s", w)
@@ -903,10 +925,9 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
             raise ImageGenError(
                 "rewrite produced no plan block: " + out[:80].replace("\n", " "))
         final_plan = plan
-        composed = image_prompt.compose_prompt(
-            plan, anchors, profile.style,
-            foreground=profile.foreground_figures,
-            budget_kwargs=_budget_kwargs(profile),
+        composed = compose_from_plan(
+            plan, anchors, profile,
+            request_text=text,
             # An NPC appearance is only painted when it came from a file THIS
             # rewrite read. The live dry run caught the model writing a confident
             # "large badger-folk with grey-black fur" for Boss Frey — a character
@@ -916,13 +937,7 @@ async def _rewrite_composed(text: str, complete: CompletionFn,
             read_paths=_read_paths_from(meta.tool_calls_detail),
             snippet_paths=_snippet_paths_from(
                 meta.gathered_context, _read_paths_from(meta.tool_calls_detail)),
-            retrieved=_vault_evidence(meta.gathered_context),
-            # The request's own words: the spelling a campaign name really has
-            # ("Frey" painted for "Boss Frey" was measured live, analysis §15).
-            request_text=text,
-            world_rule=profile.world_rule,
-            max_clauses_per_figure=profile.clauses_per_figure,
-            enforce=IMAGE_CODE_CORRECTIONS)
+            retrieved=_vault_evidence(meta.gathered_context))
         for w in composed.warnings:
             if w.startswith("budget "):
                 log.warning("composer budget: %s", w)

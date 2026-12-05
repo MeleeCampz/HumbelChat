@@ -118,7 +118,8 @@ source = ["bot_core", "commands", "kb", "utils", "config", "main", "scripts"]
 # Everything else under scripts/ is omitted BY NAME, not by a wildcard that
 # swallows the next script someone adds: the rag_* measurement probes, the
 # rag_eval / rag_benchmark / rag_answer_eval harnesses, the qa_p*_rehearsal
-# rehearsals, the e2e_* spikes and the hand-run maintenance tools. They read
+# rehearsals, the e2e_* spikes, the hand-run maintenance tools and the image
+# A/B harness (scripts/image_replay.py: renders records, paints only in the container). They read
 # gitignored data/, talk to live sidecars, and run by hand — a 0 % entry for them
 # would drag the swept total while measuring nothing. scripts/coverage_floors.py
 # and scripts/type_gate.py (P14 §E) are omitted for a narrower reason: their own tests
@@ -152,6 +153,7 @@ omit = [
     "scripts/contextual_reindex.py",
     "scripts/regen_session_merge.py",
     "scripts/image_rewrite_trace.py",
+    "scripts/image_replay.py",
     "scripts/gguf_head_check.py",
     "scripts/_sandbox_shim.py",
 ]
