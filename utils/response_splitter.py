@@ -155,9 +155,16 @@ async def send_long_response(
     reply_text = sanitize_html(reply_text)
 
     chunks = split_long_message(reply_text, f"--- {char_name} ---" if char_name else "")
+    # A single-message reply carries NO part counter — the rule the module already
+    # documents ("a just-fits reply carries no header") and that /ocr pins
+    # (test_utility_commands: "a reply that fits ONE message carries its header and no
+    # part counter"). This is the fallback `send_long_response_embedded` takes for a
+    # reply too small to embed, so before this EVERY short plain `!ai`/`/ai` answer
+    # shipped as "[1/1] …", which reads like the first page of something longer.
+    multi = len(chunks) > 1
 
     for idx, chunk in enumerate(chunks, 1):
-        meta = f"[{idx}/{len(chunks)}] "
+        meta = f"[{idx}/{len(chunks)}] " if multi else ""
         full_msg = f"{meta}{chunk}".strip()
 
         try:

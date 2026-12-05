@@ -190,3 +190,38 @@ class TestSendLongResponseFailure:
 
         ix.followup.send = capture
         await send_long_response(ix, text)  # still must not raise
+
+
+class TestSingleMessageCarriesNoPartCounter:
+    """A one-message reply must not be numbered.
+
+    `send_long_response_embedded` deliberately returns False for a reply "too small
+    to benefit from embed formatting", so this plain path is what every short
+    `!ai` / `/ai` answer falls back to — and it stamped `[1/1] …` on all of them
+    (observed live 2026-12-05: "Master, you pinged. I am online and operational."
+    arrived as "[1/1] Master, you pinged…", which reads like page one of something).
+    The rule is /ocr's: a reply that fits ONE message carries its header and no
+    part counter.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_short_reply_is_not_numbered(self, ix):
+        from utils.response_splitter import send_long_response
+
+        await send_long_response(
+            ix, "Master, you pinged. I am online and operational.", "Marvin #14")
+        assert len(ix._sent) == 1
+        # One chunk: no part counter AND no character header — the header is only
+        # written when the reply actually splits.
+        assert ix._sent[0] == "Master, you pinged. I am online and operational.", ix._sent[0]
+
+    @pytest.mark.asyncio
+    async def test_a_split_reply_still_carries_its_counters(self, ix):
+        from utils.response_splitter import send_long_response
+
+        text = "\n\n".join(f"Paragraph {i}: " + ("lorem ipsum dolor sit amet " * 30)
+                           for i in range(12))
+        await send_long_response(ix, text, "Marvin #14")
+        assert len(ix._sent) > 1
+        assert ix._sent[0].startswith("[1/"), ix._sent[0][:20]
+        assert ix._sent[-1].startswith(f"[{len(ix._sent)}/"), ix._sent[-1][:20]
