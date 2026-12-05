@@ -700,5 +700,6 @@ PASS 17   FAIL 0   SKIP 3   INFO 2
 * The **9 `NEEDS_A_PERSON`** rows (fences/embeds on a phone, `/ocr`'s long band, `/remind`
   delivery, ephemeral visibility, the typing indicator, image cast).
 * `--allow-restart` and `--allow-helper-post` were NOT taken in this run.
-* `E2E_DRIVER_TOKEN` was in the host's `.env` for §18.3 and is removed again afterwards; the
-  driver reads it from there (docs/e2e-testing.md §2) and it never enters git.
+* `E2E_DRIVER_TOKEN` stays in the host's `.env` (gitignored) so the driver is ready for the next
+  run; docs/e2e-testing.md §2 has the 2-minute setup if the account is ever replaced. It is a
+  second bot account used only in `#private-bot`.
