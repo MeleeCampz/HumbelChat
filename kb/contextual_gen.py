@@ -196,6 +196,7 @@ async def generate_missing_context_lines(
     reembed: bool = True,
     timeout: float | None = None,
     model: str | None = None,
+    attempts: int = 3,
 ) -> int:
     """Fill missing context lines for *index*'s chunks; return lines generated.
 
@@ -303,7 +304,7 @@ async def generate_missing_context_lines(
         )
         prompt = BATCH_PROMPT.format(file_path=file_path, chunks_block=chunks_block, n=len(batch))
         ok = False
-        _ATTEMPTS = 3
+        _ATTEMPTS = max(1, attempts)
         for attempt in range(_ATTEMPTS):
             if should_stop is not None and should_stop():
                 return generated

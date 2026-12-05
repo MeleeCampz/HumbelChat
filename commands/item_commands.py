@@ -207,8 +207,8 @@ async def handle_item_search_command(
         log.exception("item_search: unexpected error")
         try:
             await interaction.followup.send("Item search failed unexpectedly — check the bot logs.")
-        except Exception:  # noqa: BLE001 - last-resort, nothing left to do
-            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort, nothing left to do
+            log.debug("item_search: the error notice could not be delivered either: %r", exc)
 
 
 async def handle_item_stats_command(
@@ -294,8 +294,8 @@ async def handle_item_stats_command(
         log.exception("item_stats: unexpected error")
         try:
             await interaction.followup.send("Item stats failed unexpectedly — check the bot logs.")
-        except Exception:  # noqa: BLE001 - last-resort, nothing left to do
-            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort, nothing left to do
+            log.debug("item_stats: the error notice could not be delivered either: %r", exc)
 
 
 def _mark_result_text(action: str, item: item_tables.Item) -> str:
@@ -377,8 +377,8 @@ async def _handle_mark_command(
         log.exception("%s: unexpected error", action)
         try:
             await interaction.followup.send(f"{action.capitalize()} failed unexpectedly — check the bot logs.")
-        except Exception:  # noqa: BLE001 - last-resort, nothing left to do
-            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort, nothing left to do
+            log.debug("%s: the error notice could not be delivered either: %r", action, exc)
 
 
 async def handle_item_exclude_command(
@@ -438,5 +438,5 @@ async def handle_item_reset_rolls_command(
         log.exception("reset_rolls: unexpected error")
         try:
             await interaction.followup.send("Reset failed unexpectedly — check the bot logs.")
-        except Exception:  # noqa: BLE001 - last-resort, nothing left to do
-            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort, nothing left to do
+            log.debug("reset_rolls: the error notice could not be delivered either: %r", exc)

@@ -856,8 +856,10 @@ async def handle_session_info(interaction: discord.Interaction) -> None:
                 f"⚠️ Delivery interrupted — {missing} of {len(parts)} part(s) "
                 f"could not be sent."
             )
-        except discord.DiscordException:
-            pass  # nothing left to try; the warning above is for the logs
+        except discord.DiscordException as exc:
+            # Nothing left to try; the warning above is for the logs. Debug names
+            # the second failure, so the two are not one line.
+            log.debug("session: the interruption notice could not be delivered: %r", exc)
 
 
 # ── /session_file (backlog #43) ─────────────────────────────────────────────

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from config.settings import (
     CONTEXTUAL_BACKGROUND_FILL,
+    CONTEXTUAL_FILL_ATTEMPTS,
     CONTEXTUAL_FILL_BATCH_PAUSE_S,
     CONTEXTUAL_FILL_INITIAL_DELAY_S,
     CONTEXTUAL_FILL_MAX_ROUNDS,
@@ -224,6 +225,7 @@ async def contextual_sidecar_worker(bot: discord.Client) -> None:
                     should_stop=_closed,
                     batch_pause=CONTEXTUAL_FILL_BATCH_PAUSE_S,
                     reembed=True,
+                    attempts=CONTEXTUAL_FILL_ATTEMPTS,
                 )
             else:
                 # Vector-lag-only round (e.g. a file was re-synced: its chunks got

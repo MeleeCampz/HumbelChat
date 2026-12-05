@@ -727,3 +727,33 @@ class TestBM25IDFFloor:
             ("Ledger.md", "Ledger", "toll bridge", [0.0, 1.0]),
         ])
         assert R._lexical_ranking(idx, "toll bridge", limit=10) == []
+
+
+class TestBM25DegenerateInputs:
+    """The three guards in `BM25.scores` that nothing else reaches: no query tokens, a
+    corpus with no usable tokens (avgdl == 0 — the division the guard protects), a
+    zero-length document, and a term missing from the IDF table. None changes ranking
+    behaviour; each exists so a punctuation-only query or an empty chunk cannot turn a
+    retrieval call into a ZeroDivisionError/KeyError."""
+
+    def test_an_empty_or_tokenless_query_scores_everything_zero(self):
+        bm = BM25(["toll bridge", "grain tariffs"])
+        assert bm.scores("") == [0.0, 0.0]
+        assert bm.scores("   !!!   ") == [0.0, 0.0]   # tokenizes to nothing
+
+    def test_a_corpus_with_no_tokens_at_all_scores_zero(self):
+        bm = BM25(["", "!!!"])
+        assert bm.avgdl == 0.0
+        assert bm.scores("anything") == [0.0, 0.0]
+
+    def test_a_zero_length_document_is_skipped_not_divided(self):
+        bm = BM25(["toll bridge", ""])
+        scores = bm.scores("toll")
+        assert scores[0] > 0.0 and scores[1] == 0.0
+
+    def test_a_term_missing_from_the_idf_table_is_ignored(self):
+        """Defensive: `idf` is built from the whole corpus so this cannot happen in
+        normal use — a partial/corrupt table must degrade, not KeyError."""
+        bm = BM25(["toll bridge", "grain tariffs"])
+        bm.idf.pop("toll", None)
+        assert bm.scores("toll") == [0.0, 0.0]

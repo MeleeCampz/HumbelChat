@@ -340,8 +340,11 @@ async def run_agent_loop(
             if not _is_tool_call(retry):
                 return retry
             text = retry
-        except Exception:  # noqa: BLE001 — keep the stripped original
-            pass
+        except Exception as exc:  # noqa: BLE001 — keep the stripped original
+            # The retry was prose after all, or the parse blew up. Either way we
+            # fall back to stripping what we have — but say which one, so the two
+            # are not one silent line in the logs.
+            log.debug("agent loop: retry parse fell back to the original text: %r", exc)
         prose = _strip_tool_json(text)
         return prose or ("I couldn't finish that lookup within the tool "
                          "budget; please try asking again.")

@@ -400,7 +400,10 @@ register_slash_commands(bot)
 #  Contextual sidecar fill (#52): the loop itself lives in bot_core/contextual_fill.py
 @bot.event
 async def on_ready() -> None:
-    assert bot.user is not None  # on_ready only fires after login
+    if bot.user is None:  # pragma: no cover - on_ready only fires after login
+        # An explicit guard, not `assert`: asserts vanish under `python -O` and the
+        # next line would then become an AttributeError on None.
+        raise RuntimeError("on_ready fired before login (bot.user is None)")
     log.info("Logged in as %s (ID: %s)", bot.user, bot.user.id)
 
     # One-time sync on first run only — avoids command duplication from
@@ -502,8 +505,8 @@ async def on_shutdown() -> None:
         try:
             if not t.done():
                 t.cancel()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("shutdown: cancel() on a background task raised: %r", exc)
         if isinstance(t, asyncio.Task) and not t.done():
             cancelled.append(t)
 

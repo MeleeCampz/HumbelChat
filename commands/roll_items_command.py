@@ -319,5 +319,5 @@ async def handle_roll_items_command(
             await interaction.followup.send(
                 "Item rolling failed unexpectedly — check the bot logs."
             )
-        except Exception:  # noqa: BLE001 - last-resort, nothing left to do
-            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort, nothing left to do
+            log.debug("roll_items: the error notice could not be delivered either: %r", exc)

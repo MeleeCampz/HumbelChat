@@ -133,8 +133,8 @@ async def handle_upload_kb(
         from config.settings import CHUNK_TARGET
         if CHUNK_TARGET:
             approx_chunks_display = f" (approx {summary['size'] // CHUNK_TARGET} chunks)"
-    except Exception:  # noqa: BLE001 — a display number must not fail an upload
-        pass
+    except Exception as exc:  # noqa: BLE001 — a display number must not fail an upload
+        log.debug("kb: the chunk-count estimate was unavailable: %r", exc)
 
     await cd.reply_to_interaction(
         interaction,

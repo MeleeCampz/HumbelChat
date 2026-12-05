@@ -2005,8 +2005,8 @@ class KBIndexStore:
         finally:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("index: closing the incremental-save connection failed: %r", exc)
 
     async def _save_to_disk(self, *, changed: set[str] | None = None) -> None:
         if self._index is not None:

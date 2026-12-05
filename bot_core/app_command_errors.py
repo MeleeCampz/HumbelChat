@@ -144,8 +144,11 @@ async def on_app_command_error(
         if not interaction.response.is_done():
             await interaction.response.send_message(user_msg, ephemeral=True)
             return
-    except Exception:
-        pass
+    except Exception as exc:
+        # The primary (deferred-response) path refused; fall through to the
+        # follow-up/channel ladder below. Debug: this is also how an interaction
+        # that was already answered looks.
+        log.debug("app_command_errors: primary response unavailable: %r", exc)
     webhook_dead = False
     try:
         await interaction.followup.send(user_msg, ephemeral=True)

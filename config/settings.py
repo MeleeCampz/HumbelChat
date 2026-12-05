@@ -962,6 +962,10 @@ CONTEXTUAL_FILL_INITIAL_DELAY_S: int = _positive_int(
 # live /ai traffic (60 s default); a catch-up run over a few hundred chunks can
 # safely drop it to ~5 s. 0 = no pause (not recommended on the chat GPU).
 CONTEXTUAL_FILL_BATCH_PAUSE_S: float = _safe_float(os.getenv("CONTEXTUAL_FILL_BATCH_PAUSE_S"), 60.0)
+# Attempts per fill batch before it is given up on (resumable on the next round).
+# Was a `_ATTEMPTS = 3` local inside kb/contextual_gen.py; every other fill budget
+# is a knob, so this one is too. Always >= 1 (0 would skip generation entirely).
+CONTEXTUAL_FILL_ATTEMPTS: int = max(1, _safe_int(os.getenv("CONTEXTUAL_FILL_ATTEMPTS"), 3))
 # Chunks per mutation in a contextual re-embed (#80). A whole-KB lag repair is
 # ~5700 chunks = minutes of embedding; windowing keeps the mutation lock, the
 # SQLite upsert and the sidecar stamp bounded, so /upload_kb and /sync_kb keep

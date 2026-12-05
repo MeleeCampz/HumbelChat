@@ -1301,8 +1301,8 @@ async def complete_text(
             # (success, timeout, cancellation); idempotent in the openai SDK.
             try:
                 await stream.close()
-            except Exception:  # noqa: BLE001 — cleanup must not mask the error
-                pass
+            except Exception as exc:  # noqa: BLE001 — cleanup must not mask the error
+                log.debug("stream close failed (already ending the loop): %r", exc)
         text = "".join(parts)
     except Exception as e:  # noqa: BLE001 — classified below
         _friendly_ai_error(e, model=model, backend_url=INFER_URL)
@@ -1581,8 +1581,8 @@ async def ask_ai_stream(
                         # openai's AsyncStream.close() is async — awaiting it is
                         # what actually releases the HTTP connection (P3 #3 fix).
                         await stream.close()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("stream close failed after cancellation: %r", exc)
             except asyncio.CancelledError:
                 # Abandoned (e.g. /ai stop, P3 #25). Do not persist a partial turn.
                 log.info(

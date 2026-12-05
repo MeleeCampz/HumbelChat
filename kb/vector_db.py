@@ -593,6 +593,8 @@ class KBVectorIndex:
             import logging
             logging.getLogger("kb.vector_db").warning("Vector index build failed: %s", msg)
         except Exception:
+            # The logging call itself is what failed — there is nowhere left to
+            # report it. The caller still gets the exception it was reporting on.
             pass
 
 

@@ -1036,7 +1036,7 @@ def build_embeds_for_channel(
                     if not tail2:
                         out.append(first_embed)
                         continue
-            except Exception:  # defensive
-                pass
+            except Exception as exc:  # defensive
+                log.debug("embed_formatter: title-preserving rebuild failed, using the chunked path: %r", exc)
         out.extend(_embeds_for_chunk(chunk, color=color))
     return out or [embed]

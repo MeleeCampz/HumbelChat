@@ -527,3 +527,42 @@ constructs in script paths. **No new defect found.**
   all — a "fix" there is a behaviour change, not a cleanup.
 * The 15 blind `except: pass` swallows and the rest of the sweep's deliberate non-fixes are the
   consolidated register in backlog #107.
+
+## 17. Backlog #107 cleanup pass (2026-12-05) — the code-only items are done
+
+The consolidated register (#107) was worked through for everything that needs no decision and no
+host. Landed:
+
+* **Blind swallows (SWEEP §6.3).** 17 of the 18 now log at `debug` (`agent_loop` retry fallback,
+  the two `ai_client` stream-close cleanups, `app_command_errors` primary-response path, both
+  `roll_buttons` cosmetic confirms, the four `item_commands` last-resort notices,
+  `roll_items_command`, `session_commands`, `kb_commands` chunk estimate, `kb/index` conn close,
+  `main` shutdown `cancel()`, `embed_formatter` defensive rebuild, `ai_command` progress task). The
+  18th — `kb/vector_db._log_error` — is annotated instead: the logging call is itself what failed,
+  so there is nowhere left to report it. `bot_core/ai_client.py`'s earlier fix (BaseException →
+  `(CancelledError, Exception)`) is in the same set.
+* **Two modules named by a test (SWEEP §6.5).** `tests/test_kb_utils_logging.py` (5 tests:
+  missing dir, empty dir, ranking + `top_n`, hidden/`.chunks.jsonl` filters, the racing-delete
+  guard) and `tests/test_registration_surface.py` (3 tests: the pinned 28-command surface, choices
+  read at registration time, a second `register_slash_commands()` refused rather than stacked).
+* **`lexical.py` uncovered guards.** `TestBM25DegenerateInputs` (4: no query tokens, `avgdl == 0`,
+  a zero-length document, a term missing from the IDF table).
+* **`contextual_gen` attempts knob.** `CONTEXTUAL_FILL_ATTEMPTS` (settings + `.env.example`),
+  threaded through `generate_missing_context_lines(attempts=…)` from `bot_core/contextual_fill.py`.
+* **The two production `assert`s** → explicit `RuntimeError` guards (`main.on_ready`,
+  `commands/utility_commands` `/remind`), so `python -O` cannot turn them into an `AttributeError`.
+* **P1's `_FENCE_RE`** was already fixed (module-level `_FENCE_OPEN_RE`); the register line was stale.
+
+Deliberately left, with the reason:
+
+| item | why it needs you, not a pass |
+|---|---|
+| `_get_persist_path` env re-read (cosmetic) | needs a second "resolved" flag; five test files reset `_persist_path = None` to force re-resolution and would all have to reset it too — churn for one dict lookup per save |
+| four floors in the 0.05 rounding allowance | needs a fresh `--cov` measurement, not a code edit |
+| 59 direct `followup.send` sites; `/end_session` recap clip | delivery-surface / product behaviour |
+| `KBVectorIndex.query()` has no caller; `kb/index._docs` invalidation API | packages that own a decision or a multi-writer API |
+| `scripts/*` typing; `sessions.py` split; `main.py` handlers | multi-file refactors, not a cleanup |
+| image prompt pipeline | frozen by the table owner (AGENTS.md) |
+| the whole of #107 §A and §B | host run and owner decisions — yours |
+
+Measured: **2600 passed** (was 2588; +12 new tests), `ruff` clean, `type_gate` clean (66 files).

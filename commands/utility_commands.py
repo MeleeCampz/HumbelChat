@@ -110,7 +110,10 @@ async def handle_remind_command(
     clamped = delay > MAX_REMINDER_DELAY_SEC
     delay = clamp_reminder_delay(delay)
 
-    assert interaction.channel is not None  # slash commands always have a channel
+    if interaction.channel is None:  # pragma: no cover - slash commands carry a channel
+        # Explicit guard, not `assert`: stripped under `python -O`, it would turn
+        # this into an AttributeError on None.
+        raise RuntimeError("/remind: interaction has no channel")
     channel_id = interaction.channel.id
 
     # Fail fast: refuse to schedule into a channel we cannot actually write

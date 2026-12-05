@@ -281,11 +281,11 @@ class _TurnProgress:
             self._task.cancel()
             try:
                 await self._task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception) as exc:
                 # The task we just cancelled, or one that had already failed.
                 # NOT BaseException: swallowing KeyboardInterrupt/SystemExit here
                 # would delay a real interrupt for the length of the turn.
-                pass
+                log.debug("turn progress task ended during finish(): %r", exc)
             self._task = None
         if self._msg is not None:
             try:

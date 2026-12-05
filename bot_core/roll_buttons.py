@@ -434,8 +434,10 @@ async def _handle_toggle(interaction: discord.Interaction, table: str, name: str
     text = f"✅ Marked as used: **{name}**" if consumed else f"↩️ Put back: **{name}**"
     try:
         await interaction.response.send_message(text, ephemeral=True)
-    except discord.HTTPException:
-        pass  # cosmetic only; the state change already happened
+    except discord.HTTPException as exc:
+        # Cosmetic only; the state change already happened. Debug so a channel
+        # that quietly refuses ephemeral replies is still findable.
+        log.debug("roll_buttons: cosmetic confirmation not sent: %r", exc)
 
     await asyncio.to_thread(_update_record_items, msg.id, pairs)
 
@@ -472,5 +474,5 @@ async def _respond(
     except app_commands.AppCommandError:
         try:
             await interaction.followup.send(content, ephemeral=ephemeral)
-        except discord.HTTPException:
-            pass
+        except discord.HTTPException as exc:
+            log.debug("roll_buttons: follow-up confirmation not sent: %r", exc)
