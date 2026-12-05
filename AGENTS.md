@@ -24,25 +24,29 @@ Two physical cards, two backends — **never mix them up**:
   `./scripts/gpu_switch.sh status|image|rag`. The helper derives its mode from
   live container state and REFUSES an image switch while Studio is unreachable
   (no half-switched card).
-- **Prompt shape is enforced as code, not as prose rules** (analysis §22): a scene
-  sentence over the word cap is cut at CLAUSE boundaries from the tail (never the
-  opening setting clause, never a description hanging off a cast name — the old
-  `split()[:45]` cut mid-clause and shipped `…grips a gear, Marvin.`, a name with no
-  verb, which §17/§18 measure as the shape the renderer skips); a scene sentence the
-  MODEL wrote that way is reported as the fixable finding `scene_dangling_name`; and
-  `IMAGE_PROMPT_MIN_FIGURE_CHARS` is the per-figure FLOOR (the ladder may not cut a
-  block below it — the thin block is the one §22.1 measures the renderer dropping), and
-  `IMAGE_PROMPT_FRAME_SPLIT_AT` is the frame split: a cast past that ceiling is painted
-  as `1/2`, `2/2` frames in ONE image-mode window instead of one crowded prompt.
-  **0 = off; the ceiling is a measurement (v2 step 12, arms 5/6/7/8), not a guess.**
+- **Prompt shape is enforced as code, not as prose rules** (analysis §22): the scene
+  sentence is WRITTEN BY THE COMPOSER from a typed `setting` + `beats` (v2 step 6), so a
+  crowd noun, a negation, a dangling name ("…grips a gear, Marvin.") and a verb-as-object
+  are unrepresentable rather than reported; the scene cap drops WHOLE BEATS from the tail
+  (plus props beyond `_MAX_SCENE_PROPS=3`), never a clause; `IMAGE_PROMPT_MIN_FIGURE_CHARS`
+  is the per-figure FLOOR (the ladder may not cut a block below it — the thin block is the
+  one §22.1 measures the renderer dropping); and `IMAGE_PROMPT_FRAME_SPLIT_AT` is the frame
+  split: a cast past that ceiling is painted as `1/2`, `2/2` frames in ONE image-mode
+  window. **This campaign sets it to 7**: eight figures lost a character in 2 of 2 seeds
+  unsplit and painted 8/8 as two frames in 2 of 2 (2026-12-05).
 - **The renderer is stochastic and the rewrite is stochastic**: request 01 painted 7/7
   and, an hour later with no change of shape or cap, 5/6. Never conclude "shape X loses
   figures" from one render of one request — repeat the arms or the finding is noise.
+  **Since 2026-12-05 an arm can be PAIRED**: `generate_images(..., seeds=[…])` pins the
+  sampler (this stack samples at 8 steps / CFG 1.0, where the seed is the only variable
+  left in the renderer, and Studio writes it into the gallery record). Same seed + two
+  prompt shapes = a comparison instead of a coin toss.
 - **What actually predicts a skipped figure is the thinness of ITS block, not the
   length of the prompt** (§22.1: 845 tokens lost nothing, 840 tokens lost their
-  antagonist, and the lost block was 43 tokens against a 99-token median). The composer
-  reports it as the fixable finding `figure_thin_line` — under 60 % of the median
-  figure block in an image of 3+ figures, measured AFTER the budget ladder has cut.
+  antagonist, and the lost block was 43 tokens against a 99-token median). The clause
+  cap and the `figure_thin_line` report that policed it are DELETED (v2 step 7): the
+  ladder skips any figure at or below the floor, and a frame that still does not fit sets
+  `Composed.crowded` instead of shaving a character.
   Reporting it is NOT a fix, measured four ways on the prompt that loses Boss Frey: a
   line the correction turn enriched, a block moved to the front row, a block moved to
   LEAD (both with the word multiset held identical), and a block rewritten with the
@@ -69,6 +73,12 @@ Two physical cards, two backends — **never mix them up**:
   `backed_clauses` still runs and still names which clauses were retrieved, which is what makes
   a `look_invented` report honest. A correction pass still may not win a tie by thinning a
   figure: `thinnest_block` keeps the first plan when the fixable-finding count is unchanged.
+- **A negative prompt does nothing on this checkpoint.** Studio paints the Turbo GGUF at
+  **steps 8, guidance 1.0** (read back from its own gallery record), and at CFG 1.0 a
+  negative prompt is ignored by the model — which is why the composer is positive-only by
+  design ("No text, lettering, logos or watermarks." is a POSITIVE sentence at the tail).
+  `IMAGE_NEGATIVE_PROMPT` is still forwarded for a future non-Turbo checkpoint; it is not
+  what keeps humans and watermarks out of the frame.
 - **Prompt rewriting ALWAYS happens before the switch** (the rewrite's KB agent
   tools include the reranker, which the switch takes offline).
 - **…but a rewrite is not locked to a painting window**, so back-to-back `/image`
