@@ -36,45 +36,40 @@ description: Git branch strategy and push rules — feature branches freely, mas
 2. Run the test suite if product code changed: see the `run-tests` skill.
 3. Push feature branches freely; protected-branch pushes happen only when
    the user decides.
-## Credentials: this repo does NOT use the vault token
+## Credentials: your normal GitHub login, never the vault token
 
-Until 2026-12-06 `git push` here silently used the **vault PAT** — the fine-grained token that
-lives in `.env` (`OBSIDIAN_VAULTS`) for the Obsidian vault sync, scoped to
-`MeleeCampz/HumblewoodObsidianVault` only. It can read this repo (HumbelChat is public) and it
-**cannot write it**, so every push ended in
-`remote: Permission to MeleeCampz/HumbleChat.git denied to MeleeCampz` / HTTP 403.
+This repo uses the **same credential as every other repo on the host** — Git Credential Manager
+(`credential.helper=manager`, account `MeleeCampz`). There is no repo-local override.
 
-The repo-local config now opts out of the shared credential store and keeps its own:
+**The failure that made this section (2026-12-06):** GCM had captured the **vault PAT** — the
+fine-grained token that lives in `.env` (`OBSIDIAN_VAULTS`) for the Obsidian vault sync — as the
+`github.com` credential. HumbleChat is public, so the token could still *read* it, but every push
+ended in `remote: Permission to MeleeCampz/HumbleChat.git denied to MeleeCampz` / HTTP 403: a
+fine-grained PAT's access is per repository, and that one is scoped to `HumblewoodObsidianVault`.
 
-```
-credential.helper = (empty)                        # resets the global GCM chain for THIS repo
-credential.helper = store --file=.git/credentials  # a code-scoped PAT, per repo, never committed
-```
+What was done, and what must stay true:
 
-Seed it once, from a terminal inside the repo (a PAT with **Contents: Read and write** on
-`MeleeCampz/HumbleChat`; do NOT reuse the vault token):
-
-```bash
-printf 'protocol=https
-host=github.com
-username=MeleeCampz
-password=<CODE_PAT>
-
-' \
-  | git credential approve
-```
-
-or simply run a `git push` once and answer the prompt — the `store` helper saves it in
-`.git/credentials` (inside `.git/`, so it can never be committed or synced).
-
-**Verify the separation** (must report "no credential supplied", not a token):
+* the vault PAT was **erased from GCM** (`git-credential-manager erase`) — it belongs in `.env
+  only, where `bot_core/vault_sync.py` embeds it in the clone URL it manages;
+* **no credential is embedded in this repo's remote** (`https://github.com/MeleeCampz/HumbelChat.git`);
+* the vault's own clone keeps its token in ITS remote URL (that is the documented design —
+  `docs/obsidian-vault.md` §B3) — do not "clean" it, the bot's sync needs it;
+* GCM now holds the normal login. If it is ever missing (or the vault token gets stored again),
+  the symptom is the 403 above, and the fix is:
 
 ```bash
 printf 'protocol=https
 host=github.com
 
-' | git credential fill   # exit 128 / prompts
+' | git-credential-manager erase   # drop the wrong one
+git-credential-manager github login                                         # your own account
 ```
 
-The vault sync is unaffected: it pushes with the token embedded in the URL it reads from `.env`,
-not with this repo's credential.
+Check what is stored without printing it (`git credential fill` prints the secret — hash it):
+
+```bash
+printf 'protocol=https
+host=github.com
+
+' | git credential fill | sed -E 's/^(password=).*/<redacted>/'
+```
