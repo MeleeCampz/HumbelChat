@@ -36,7 +36,7 @@ from typing import Any
 
 import discord
 
-from bot_core import image_records
+from bot_core import image_format, image_records
 from bot_core import images as I
 from bot_core import progress
 from bot_core.ai_client import _make_client, _validate_model, complete_text
@@ -201,19 +201,6 @@ async def _select_moments(
 
 # ── Delivery helpers ─────────────────────────────────────────────────────
 
-def _to_webp(png: bytes) -> bytes | None:
-    """Convert a painted PNG to webp (vault images are webp); None when the
-    bytes are not a real image or Pillow is unavailable."""
-    try:
-        from PIL import Image
-        img = Image.open(io.BytesIO(png))
-        buf = io.BytesIO()
-        img.save(buf, format="WEBP", quality=92)
-        return buf.getvalue()
-    except Exception:  # noqa: BLE001 — conversion is a nicety, never a failure
-        return None
-
-
 #: Moment-title slug length cap in the archived filename (short on purpose —
 #: the vault filename should read like a label, not like the prompt).
 _TITLE_SLUG_MAX = 40
@@ -256,7 +243,7 @@ def _archive(
         images_dir.mkdir(parents=True, exist_ok=True)
         num = session_number_from_folder(pathlib.Path(where).name)
         stem = f"Session_{num}" if num else f"session-{session.get('id', 'unknown')}"
-        webp = _to_webp(png)
+        webp = image_format.to_webp(png)
         data, ext = (webp, "webp") if webp is not None else (png, "png")
         slug = _slugify_title(title)
         moment = f"moment-{index}" + (f"_{slug}" if slug else "")
@@ -418,6 +405,13 @@ async def _run_highlights(
                 )
             except Exception as e:  # noqa: BLE001 — archived on disk regardless
                 log.warning("highlight image %d send failed: %s", index, e)
+            # Same three-stage record as /image: the paint line has the renderer's numbers,
+            # this one says what was uploaded (#88).
+            if _record is not None:
+                _record.stage = "deliver"
+                _record.paint = {"delivered": [{"format": filename.rsplit(".", 1)[-1],
+                                                "bytes": len(data)}]}
+                image_records.write(_record)
 
     if len(results) and not any(isinstance(r, bytes) for r in results):
         await _safe_send(

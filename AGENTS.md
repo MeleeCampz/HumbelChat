@@ -214,6 +214,14 @@ seeded, in `data/image_probes/2026-12-06_*`:
   `data/image_probes/2026-12-06_res1280/MEASURE.md`. Do not raise it "because it is better"
   without the owner's word — the latency is the price they declined.
 
+**What leaves the bot is webp, at q95, from one encoder** (#88): `bot_core/image_format.to_webp`
+serves both delivery sites — `/image` attachments and the archived session moments — at
+12–14 % of the PNG the renderer produced (q95 measured against 2× crops, not just PSNR;
+`IMAGE_WEBP_QUALITY`, `0` = ship the PNG). Conversion happens at the DELIVERY boundary and
+never inside `image_backend`: probe artifacts and `paint.bytes` stay the renderer's PNG, which
+is what every round-2 measurement compares. A failed encode ships the PNG and costs nothing but
+a log line.
+
 **An invented NPC is invented once** (`IMAGE_NPC_WRITEBACK`, default on): after a successful
 paint the composer's `look_invented` looks are written to one note of its own,
 `Characters/Improvised NPCs.md` (never a character sheet, never overwriting a line), and the

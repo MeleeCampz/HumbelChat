@@ -24,6 +24,7 @@ import time
 import discord
 
 from bot_core import channel_delivery as cd
+from bot_core import image_format
 from bot_core import progress
 from bot_core import image_records
 from bot_core.images import (
@@ -78,6 +79,24 @@ async def _send_dry_run_prompt(interaction: discord.Interaction, final_prompt: s
         await cd.reply_to_interaction(
             interaction, f"{head}\n{_FENCE_OPEN}{piece}{_FENCE_CLOSE}", label="/image",
         )
+
+
+def attachments(painted: list[bytes], stamp: int
+                ) -> tuple[list[discord.File], list[dict[str, object]]]:
+    """What the channel receives, one Discord file per painted frame (#88).
+
+    Each frame is encoded ONCE, at the delivery boundary: `bot_core/image_format` decides webp vs
+    the PNG as painted (a codec must never cost the user their image), and the returned metadata
+    is what the record's `deliver` stage carries — the renderer's byte count is already on the
+    paint line, so the two sizes never get confused.
+    """
+    files: list[discord.File] = []
+    delivered: list[dict[str, object]] = []
+    for i, blob in enumerate(painted, 1):
+        data, filename = image_format.attachment(blob, f"image-{stamp}-{i}")
+        delivered.append({"format": filename.rsplit(".", 1)[-1], "bytes": len(data)})
+        files.append(discord.File(io.BytesIO(data), filename=filename))
+    return files, delivered
 
 
 async def handle_generate_image_command(
@@ -270,8 +289,24 @@ async def handle_generate_image_command(
     if len(painted) > 1:
         preview += f" ({len(painted)} frames)"
     stamp = int(time.time())
-    files = [discord.File(io.BytesIO(blob), filename=f"image-{stamp}-{i + 1}.png")
-             for i, blob in enumerate(painted)]
+    # #88: what leaves the bot is webp (12-14% of the PNG, measured — `image_format`), for every
+    # frame of a split cast. Each frame is encoded ONCE; a failed conversion ships the PNG it
+    # painted, with one log line, because a codec must never cost the user their image.
+    files = []
+    delivered: list[dict[str, object]] = []
+    for i, blob in enumerate(painted, 1):
+        data, filename = image_format.attachment(blob, f"image-{stamp}-{i}")
+        delivered.append({"format": filename.rsplit(".", 1)[-1], "bytes": len(data)})
+        files.append(discord.File(io.BytesIO(data), filename=filename))
+    # Both numbers on one record: `paint.bytes` is what the renderer produced, `delivered` is what
+    # the channel got (#88). They are different questions and a reader must never have to guess
+    # which one a size refers to.
+    if delivered:
+        # Its own stage: the paint line already carries the renderer's numbers, so this one
+        # answers "what did the channel get" without overwriting them.
+        record.stage = "deliver"
+        record.paint = {"delivered": delivered}
+        image_records.write(record)
     # Final answer IN PLACE on the progress message (text + images together).
     try:
         await progress_msg.edit(content=f"🎨 {preview}", attachments=files)
@@ -290,6 +325,6 @@ async def handle_generate_image_command(
             # already landed underneath it — retire it.
             await _cleanup()
         else:
-            log.error("/image: the finished PNG could not be posted to channel %s — "
+            log.error("/image: the finished image could not be posted to channel %s — "
                       "it is lost for this request (the prompt is in the log)",
                       getattr(interaction, "channel_id", None))

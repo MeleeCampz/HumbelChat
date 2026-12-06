@@ -90,7 +90,9 @@ Schedule a one-time reminder (minimum 10 seconds ahead); the bot posts a `⏰ Re
 ```
 
 Paint an image from a short prompt via the Unsloth Studio diffusion model and
-send it as a PNG. The campaign wording comes from the Campaign Prompt Profile
+send it as a **webp** (since #88: ~12–14 % of the PNG the renderer produces, at a
+quality measured to be visually identical in 2× crops — `IMAGE_WEBP_QUALITY`, and a PNG
+fallback whenever Pillow cannot encode). A split cast arrives as `1/2`, `2/2`. The campaign wording comes from the Campaign Prompt Profile
 (`data/knowledge/Campaign Prompt Profile.md` — [`docs/campaign-profile.md](campaign-profile.md)),
 not from the code: this campaign's profile says semi-realistic fantasy illustration
 with no painterly/watercolor look and builds the world's SCALE into that sentence, and

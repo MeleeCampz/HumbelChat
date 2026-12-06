@@ -8,7 +8,7 @@ Usage: python3 scripts/type_gate.py            # the canonical gate
 WHAT THE GATE IS
 ----------------
 `mypy bot_core commands kb utils config main.py` under this project's pyproject config,
-which sets `strict = true` globally. As of P14 §E that command reports **0 errors over 69 production source files** on the
+which sets `strict = true` globally. As of P14 §E that command reports **0 errors over 70 production source files** on the
 interpreter the sweep was written on (Python 3.14 — and clean again with
 `--python-version=3.12`, the deployment's version), and because the strictness is global rather
 than a list of favouritism, a partial invocation (`mypy bot_core/sessions.py`) is held to the same

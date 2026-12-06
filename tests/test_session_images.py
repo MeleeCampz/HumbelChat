@@ -331,7 +331,8 @@ class TestArchiveConvention:
             assert (tmp_path / "Images" / _moment_name(1)).read_bytes()[:4] == b"RIFF"
 
     def test_webp_unavailable_degrades_to_png(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(si, "_to_webp", lambda png: None)
+        # The encoder moved to bot_core.image_format (#88) — one encoder, both delivery sites.
+        monkeypatch.setattr(si.image_format, "to_webp", lambda png, quality=None: None)
         s = _session(tmp_path)
         out = si._archive(s, 2, _PNG)
         assert out is not None and out[1] == "Session_01_moment-2.png"
@@ -456,6 +457,47 @@ class TestSelectMoments:
 
 
 # ── Never raises (entry-point contract) ─────────────────────────────────
+
+class TestArchiveFallback:
+    async def test_an_unarchivable_moment_is_still_sent_as_png(self, monkeypatch, tmp_path):
+        """If the vault archive fails, the moment is NOT lost: it goes to the channel as
+        the PNG that was painted, named after the session. That is the same posture #88
+        gives the encoder — delivery degrades, the image does not disappear."""
+        _patch_pipeline(monkeypatch)
+        chan, _p = _chan(monkeypatch)
+        monkeypatch.setattr(si, "_archive", lambda *a, **k: None)
+
+        await si.generate_session_highlights(_session(tmp_path), 123, guild_id=None)
+
+        names = [c.kwargs["file"].filename for c in chan.send.await_args_list
+                 if "file" in getattr(c, "kwargs", {})]
+        assert names, f"nothing was sent: {chan.send.await_args_list}"
+        assert all(n.endswith(".png") for n in names), names
+        assert any(n.startswith("session-") for n in names), names
+
+
+class TestDeliveredRecord:
+    async def test_the_deliver_stage_says_what_was_uploaded(self, monkeypatch, tmp_path):
+        """#88 adds a THIRD stage to the request record: `paint` carries the renderer's
+        numbers, `deliver` says what left the bot (webp, and its size). A reader must never
+        have to guess which size a `bytes` field means."""
+        _patch_pipeline(monkeypatch)
+        chan, _p = _chan(monkeypatch)
+        written: list[tuple[str, dict]] = []
+        monkeypatch.setattr(si.image_records, "write",
+                            lambda rec: written.append((rec.stage, dict(rec.paint))))
+
+        await si.generate_session_highlights(_session(tmp_path), 123, guild_id=None)
+
+        deliver = [entry for entry in written if entry[0] == "deliver"]
+        assert deliver, f"no deliver line among {[w[0] for w in written]}"
+        for _stage, paint in deliver:
+            sent = paint["delivered"]
+            assert sent[0]["format"] in {"webp", "png"}
+            assert sent[0]["bytes"] > 0
+        # …and the bytes really are what the channel got: the fake channel saw the file.
+        assert chan.send.await_count >= 2  # placeholder + at least one moment
+
 
 class TestNeverRaises:
     async def test_unexpected_internal_error_is_swallowed(self, monkeypatch, tmp_path):

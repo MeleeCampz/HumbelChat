@@ -8,13 +8,18 @@ reconstructed from a live run afterwards, and the 2026-12 review could only meas
 21-rewrite window because nothing kept the plan, the evidence, the findings and the
 prompt together. This module keeps them, per request, as one JSON line.
 
-Two lines per request
----------------------
+Two lines per request — three when something was delivered
+---------------------------------------------------------
 A rewrite and a paint are separated by a mode switch on another card, so they are
 recorded as two stages with the SAME ``request_id``:
 
     {"stage": "rewrite", "request_id": "...", plan, evidence, findings, cuts, prompt …}
-    {"stage": "paint",   "request_id": "...", paint: {seconds, bytes, size, file}}
+    {"stage": "paint",   "request_id": "...", paint: {seconds, bytes, size, file, seed}}
+    {"stage": "deliver", "request_id": "...", paint: {delivered: [{format, bytes} …]}}
+
+The DELIVER line exists because "what the renderer produced" and "what the channel
+got" are different sizes once delivery encodes (webp, backlog #88): `paint.bytes` is
+the Studio PNG, `delivered` is the upload. Two numbers, one place to compare them.
 
 A reader groups by ``request_id`` and takes the last line. That ordering keeps a
 record complete even when the paint never happens (the rewrite line is already on

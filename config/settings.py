@@ -312,6 +312,13 @@ IMAGE_PROMPT_FOREGROUND_FIGURES: int = _safe_int(
 #: request invents afresh (`bot_core/npc_notes.py`).
 IMAGE_NPC_WRITEBACK: bool = _safe_bool(os.getenv("IMAGE_NPC_WRITEBACK"), True)
 
+#: What delivered images are encoded as (backlog #88). Studio hands back a PNG of 2.5–3.6 MB;
+#: webp at this quality is 12–14% of that with no visible difference in the 2x crops measured
+#: on real renders (`data/image_probes/2026-12-06_webp/MEASURE.md`: q92 11% / 37.6 dB, q95
+#: 13.7% / 38.3 dB, q100 18% / 38.8 dB, lossless 48% / exact). 0 = ship the PNG as painted.
+#: `bot_core/image_format.to_webp` is the only encoder in the tree.
+IMAGE_WEBP_QUALITY: int = _safe_int(os.getenv("IMAGE_WEBP_QUALITY"), 95)
+
 IMAGE_PROMPT_MIN_FIGURE_CHARS: int = _safe_int(
     os.getenv("IMAGE_PROMPT_MIN_FIGURE_CHARS"), 300)
 

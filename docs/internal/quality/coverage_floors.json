@@ -43,7 +43,8 @@
         "commands/generate_image_command.py": 89.47,
         "bot_core/image_records.py": 97.96,
         "bot_core/progress.py": 100.0,
-        "bot_core/npc_notes.py": 85.87
+        "bot_core/npc_notes.py": 85.87,
+        "bot_core/image_format.py": 95.0
       },
       "floor_pct": 92.03,
       "last_verified": {
