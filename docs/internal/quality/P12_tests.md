@@ -340,9 +340,13 @@ hand-written coverage reports — including the ownership rules the floors file 
   applied, recorded, and attached only to the package that actually dropped;
 * the `SOURCE_DIRS` in the test, the package map in the floors file, and
   `[tool.coverage.run] source` in `pyproject.toml` are the same list;
-* the 0.05 `TOLERANCE` is a rounding allowance, leashed by two tests: a package 0.04 of a
-  point below its floor passes (floors are stored to one decimal, a measurement is not),
-  a package 0.20 below it fails.
+* **since 2026-12-06:** floors are stored at the precision they are measured with
+  (`--update` writes `round(pct, 2)`) and `TOLERANCE` is **0** — a floor is the
+  measurement, not the measurement plus a half-step. The old pair (`round(pct, 1)` +
+  0.05) let a package pass up to 0.04 of a point under its own recorded number, printed
+  as `ok (rounding)`; a number nobody can act on is not a ratchet. Leashed by two tests:
+  a floor met exactly passes, 0.01 of a point below it fails and a whole-point drop fails
+  loudly.
 
 **Floors after this package** (all held; `coverage_floors.json` carries the per-file numbers):
 

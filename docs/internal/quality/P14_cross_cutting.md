@@ -29,7 +29,8 @@ Measured with `ast`, not by importing: importing the tree to ask what imports wh
 bodies, which is the thing this package is watching.
 
 Today's shape, printed by the test: **39 production modules, 110 import-time edges, 0
-import-time cycles, 80 function-level ("deferred") edges.**
+import-time cycles, 80 function-level ("deferred") edges.** (81 since 2026-12-06 — see
+below.)
 
 Four rules, each of which bites:
 
@@ -44,13 +45,22 @@ Four rules, each of which bites:
 3. **§C — layer order**: `utils(0) → config(1) → kb / bot_core(2) → commands(3) → main(4)`. An
    upward module-level import (`kb` importing `commands`, `channel_delivery` importing `main`)
    fails, with the P3 finding quoted as the reason.
-4. **Deferred edges are allowed and ratcheted at 80**, and the two CYCLES among them are
+4. **Deferred edges are allowed and ratcheted at 81**, and the two CYCLES among them are
    named in `DEFERRED_CYCLES_OPEN` with what they are for. `ask_ai()` retrieves the RAG context
    for the prompt it is about to send, and the query rewriter needs a completion client to
    rewrite with; the agent's KB tools call retrieval, which rewrites through the AI layer that
    runs the agent loop. Both directions are function-level *on purpose* — the same seams at
    module level are the cycles rule 1 forbids. Adding a third is a decision with a reason in
    the test file, not a refactor detail.
+
+   **2026-12-06 — one edge added, named here as rule 4 requires:**
+   `bot_core/image_backend` → `bot_core/npc_notes` is module-level (it is a leaf that reads
+   settings and the campaign profile), but `bot_core/npc_notes` → `kb/retrievers` stays
+   function-level: the note is written after a paint, inside a GPU window, and importing the
+   whole KB index (store, embedder, sqlite sidecar) into the paint path to re-index ONE small
+   markdown file is exactly the coupling this ratchet is for. The other two edges this round
+   first proposed (`npc_notes` → `prompt_profile`, `image_backend` → `npc_notes`) were moved
+   to module level instead of being recorded.
 
 ---
 

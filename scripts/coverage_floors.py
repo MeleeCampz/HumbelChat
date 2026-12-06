@@ -32,14 +32,13 @@ Three failure modes this is specifically shaped to catch:
   code into a new module is visible as a statement-count change rather than a
   mysterious coverage drop.
 
-One allowance, printed rather than hidden: floors are stored to ONE decimal
-(`--update` writes `round(pct, 1)`) and a measurement has two, so a package can sit a
-hair under the number it was recorded with when nothing changed. `TOLERANCE` (0.05) is
-that half-step, and a package that passes only inside it is printed as
-`ok (rounding)` with a footer naming it — a lenient check has to look lenient, or the
-next reader reads "92.76% floor 92.80% ok" as a broken gate and stops trusting the
-output. tests/test_coverage_ratchet.py keeps it a rounding allowance and not a drift
-budget: 0.04 down passes, 0.20 down fails.
+Floors are stored at the SAME precision they are measured with: `--update` writes
+`round(pct, 2)` and `TOLERANCE` is 0, so a floor is the measurement, not a measurement
+plus a half-step of slack. The old `round(pct, 1)` + `TOLERANCE = 0.05` pair meant a
+package could sit 0.04 of a point under its own recorded number and still pass — printed
+as `ok (rounding)`, which was honest, but the number in the file was then not a number
+anybody could act on. tests/test_coverage_ratchet.py pins both halves: a 2-decimal floor
+passes at the measurement and fails a hair below it, and a whole-point drop fails loudly.
 
 Exit codes: 0 all floors held · 1 something fell · 2 the floors file or the
 measurement is unusable (bad JSON, missing report, suite not green).
@@ -56,7 +55,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FLOORS = ROOT / "docs" / "internal" / "quality" / "coverage_floors.json"
 REPORT = ROOT / "coverage.json"
-TOLERANCE = 0.05  # rounding noise in coverage.py percentages
+#: No slack: the floors file stores two decimals (`round(pct, 2)`) and coverage.py
+#: reports two, so a floor is comparable to the measurement as written. Kept as a
+#: named constant so the comparison reads as a tolerance even though it is zero.
+TOLERANCE = 0.0
 
 #: The command the floors were measured with. Kept here so a re-measure is the
 #: same measurement, not a different one.
@@ -151,7 +153,6 @@ def main() -> int:
     files = measure(args.report)
     results: dict[str, dict[str, float]] = {}
     failures: list[str] = []
-    rounding_passes: list[str] = []
 
     for name, pkg in sorted(packages.items()):
         listed = pkg.get("files", {})
@@ -159,15 +160,13 @@ def main() -> int:
         floor = float(pkg.get("floor_pct", 0.0))
         recorded_stmts = float(pkg.get("stmts", 0) or 0)
         results[name] = {"pct": pct, "stmts": stmts, "missing": missing, "floor": floor}
-        status = "ok" if pct + TOLERANCE >= floor else "BELOW"
-        # A pass that only holds because of the rounding allowance has to SAY so. The
-        # floors file stores one decimal (--update writes round(pct,1)) and a measurement
-        # has two, so "92.76% floor 92.80% ok" is a real state of the ratchet — but printed
-        # without a marker it reads like the gate is broken, which is how a lenient check
-        # gets ignored instead of read.
-        if status == "ok" and pct < floor:
-            status = "ok (rounding)"
-            rounding_passes.append(name)
+        # Compare at the stored precision: coverage.py reports two decimals and the
+        # floors file now stores two, so `round(..., 2)` is the same number on both sides
+        # and float noise in the subtraction cannot fail a floor that is met exactly.
+        status = ("ok" if round(pct, 2) + TOLERANCE >= round(floor, 2) else "BELOW")
+        if status != "ok" and round(pct, 2) == round(floor, 2):
+            # A floor met EXACTLY is a pass, and saying so is what keeps "ok" believable.
+            status = "ok"
         drift = ""
         if recorded_stmts and abs(stmts - recorded_stmts) > 0.5:
             drift = f"  statements {recorded_stmts:.0f} -> {stmts:.0f}"
@@ -180,7 +179,7 @@ def main() -> int:
             got = files.get(rel)
             if got is None:
                 continue
-            if got["pct"] + TOLERANCE < float(file_floor):
+            if round(got["pct"], 2) + TOLERANCE < round(float(file_floor), 2):
                 failures.append(f"{name} / {rel}: {got['pct']:.2f}% is below its "
                                 f"recorded {file_floor:.2f}%")
         for line in offenders:
@@ -213,13 +212,13 @@ def main() -> int:
             return 1
         for name, pkg in packages.items():
             r = results[name]
-            pkg["floor_pct"] = round(r["pct"], 1)
+            pkg["floor_pct"] = round(r["pct"], 2)
             pkg["stmts"] = int(r["stmts"])
             pkg["missing"] = int(r["missing"])
             for rel in pkg["files"]:
                 got = files.get(rel)
                 if got is not None:
-                    pkg["files"][rel] = round(got["pct"], 1)
+                    pkg["files"][rel] = round(got["pct"], 2)
             # `re_measured_by` is the EVIDENCE for the floor — how it was established
             # and what moved. A routine re-measure must not overwrite it (that is the
             # half of this file worth reading); the routine stamp goes to
@@ -255,19 +254,14 @@ def main() -> int:
 
     if args.json:
         print(json.dumps({"swept_pct": round(swept, 2), "packages": results,
-                          "rounding_passes": rounding_passes,
                           "failures": failures}, indent=1))
-
-    if rounding_passes:
-        print(f"\n{len(rounding_passes)} package(s) pass inside the {TOLERANCE}-point rounding "
-              f"allowance — floors are stored to one decimal, a measurement has two: "
-              f"{', '.join(rounding_passes)}")
 
     if failures:
         print(f"\nCOVERAGE RATCHET FAILED ({len(failures)}):")
         for line in failures:
             print(f"  - {line}")
         return 1
+
     print("\nall package floors held.")
     return 0
 

@@ -33,7 +33,7 @@ import discord
 
 from bot_core.channel_delivery import (
     ChannelNotDeliverableError,
-    MAX_MESSAGE_CHARS,
+    SINGLE_MESSAGE_CHARS,
     resolve_channel,
 )
 
@@ -61,7 +61,9 @@ REQUIRED: frozenset[str] = frozenset(
 #: Discord caps a message at 2000 characters; keep the report well inside it —
 #: derived from the limit the delivery surface publishes (P9 §G), because this
 #: report is posted with a footer and a header on top of it.
-MAX_REPORT_CHARS = MAX_MESSAGE_CHARS - 100
+#: One message, with room for the caller's own wrapper — the shared number, not a
+#: local subtraction (see `channel_delivery.SINGLE_MESSAGE_CHARS`).
+MAX_REPORT_CHARS = SINGLE_MESSAGE_CHARS
 
 _FOOTER = (
     "_Slash-command replies use the interaction webhook and keep working even "

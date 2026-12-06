@@ -226,8 +226,10 @@ with CRLF, so its header edit reads as a 214-line diff while the change is four 
 LF now, like the rest of the tree; the remaining CRLF outlier is `tests/test_rag_cpu_pipeline.py`,
 left as an open hygiene item rather than smuggled into a scripts commit.
 
-Also in `8342399`: `scripts/coverage_floors.py` prints **`ok (rounding)`** for a package that
-passes only inside the ratchet's 0.05-point allowance, with a footer naming them — because
+Also in `8342399`: `scripts/coverage_floors.py` printed **`ok (rounding)`** for a package
+passing only inside the ratchet's 0.05-point allowance. **Deleted 2026-12-06** together
+with the allowance itself: floors are stored to two decimals now and TOLERANCE is 0, so
+there is no band between the floor and the measurement to name. The reason it existed —
 `92.76% floor 92.80%  ok` otherwise reads like a broken gate, and a gate that reads like a
 broken gate gets ignored instead of read. Two tests pin the leash (0.04 down passes and says
 so; 0.20 down fails and does not claim rounding).

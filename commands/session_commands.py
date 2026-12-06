@@ -40,7 +40,8 @@ log = logging.getLogger("bot.session_commands")
 # delivery surface publishes instead of re-typing "1800" and hoping 2000 is right.
 _OVERVIEW_POST_LIMIT = cd.MAX_MESSAGE_CHARS - 200
 # Discord message cap is 2000 chars; keep view messages under it.
-_VIEW_MSG_LIMIT = cd.MAX_MESSAGE_CHARS - 100
+#: One message, with room for the header this view puts in front of it.
+_VIEW_MSG_LIMIT = cd.SINGLE_MESSAGE_CHARS
 # How many recent notes to show (in full) in /session_info.
 _INFO_NOTE_LIMIT = 10
 

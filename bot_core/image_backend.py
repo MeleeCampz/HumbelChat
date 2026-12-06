@@ -39,7 +39,7 @@ import httpx
 from openai import (APIConnectionError, APIStatusError, APITimeoutError,
                    AsyncOpenAI)
 
-from bot_core import image_records
+from bot_core import image_records, npc_notes
 
 from config.settings import (
     GPU_HEAL_ON_START,
@@ -858,8 +858,6 @@ async def generate_images(
     # cast carries the figures it painted.
     for rec in {id(r): r for r in (records or []) if r is not None}.values():
         try:
-            from bot_core import npc_notes
-
             await npc_notes.persist_and_index(rec)
         except Exception as exc:  # noqa: BLE001 — never costs the image
             log.warning("improvised NPC note: %s", exc)

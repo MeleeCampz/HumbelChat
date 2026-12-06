@@ -29,7 +29,9 @@ import datetime as _dt
 import logging
 import pathlib
 import re
+from typing import Any
 
+from bot_core import prompt_profile
 from config import settings
 
 log = logging.getLogger(__name__)
@@ -56,7 +58,7 @@ def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
 
-def note_path(profile=None) -> pathlib.Path:
+def note_path(profile: Any = None) -> pathlib.Path:
     """Next to the party sheet when there is one, else `Characters/` under the KB root.
 
     Beside the party sheet on purpose: the note is about the same campaign's characters, and a
@@ -64,12 +66,11 @@ def note_path(profile=None) -> pathlib.Path:
     """
     if profile is None:
         try:
-            from bot_core import prompt_profile
-
             profile = prompt_profile.load()
         except Exception:  # noqa: BLE001 — no profile means "use the KB root"
             profile = None
-    sheet = profile.sheet_path() if profile is not None else None
+    sheet: pathlib.Path | None = None if profile is None else pathlib.Path(
+        profile.sheet_path()) if profile.sheet_path() is not None else None
     if sheet is not None:
         return sheet.parent / NOTE_NAME
     return pathlib.Path(settings.KB_PATH) / "Characters" / NOTE_NAME
@@ -107,7 +108,8 @@ def add_looks(text: str, looks: dict[str, str], date: str) -> tuple[str, list[st
     return out, written, skipped
 
 
-def looks_from_plan(plan: dict | None, invented: list[str] | None) -> dict[str, str]:
+def looks_from_plan(plan: dict[str, Any] | None,
+                    invented: list[str] | None) -> dict[str, str]:
     """The `look` of every figure the composer called invented — nothing else is written."""
     if not plan or not invented:
         return {}
@@ -123,7 +125,8 @@ def looks_from_plan(plan: dict | None, invented: list[str] | None) -> dict[str, 
     return out
 
 
-def persist(record, profile=None, today: str | None = None) -> tuple[pathlib.Path, list[str], list[str]] | None:
+def persist(record: Any, profile: Any = None, today: str | None = None
+            ) -> tuple[pathlib.Path, list[str], list[str]] | None:
     """Write this record's invented looks into the note. Sync; the caller indexes it."""
     if not settings.IMAGE_NPC_WRITEBACK:
         return None
@@ -147,7 +150,7 @@ def persist(record, profile=None, today: str | None = None) -> tuple[pathlib.Pat
     return path, written, skipped
 
 
-async def persist_and_index(record, profile=None) -> list[str]:
+async def persist_and_index(record: Any, profile: Any = None) -> list[str]:
     """Persist, then index the note so the next rewrite's search can find it."""
     done = persist(record, profile=profile)
     if done is None:

@@ -349,6 +349,12 @@ EMBED_TOTAL_CHARS = 6000
 #: A plain text message. Kept as the name older call sites use; it IS
 #: :data:`MAX_MESSAGE_CHARS`, not a second measurement of the same rule.
 MESSAGE_TEXT_CHARS = MAX_MESSAGE_CHARS
+
+#: A body that has to fit ONE message with room for whatever the caller wraps around
+#: it (a header line, a footer, an ellipsis). Both users of this number had their own
+#: `MAX_MESSAGE_CHARS - 100` (`perms_report.MAX_REPORT_CHARS`,
+#: `session_commands._VIEW_MSG_LIMIT`), which is one rule written twice.
+SINGLE_MESSAGE_CHARS: int = MAX_MESSAGE_CHARS - 100
 #: Buttons/selects on one message.
 MAX_COMPONENTS = 25
 

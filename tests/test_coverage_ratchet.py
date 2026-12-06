@@ -95,22 +95,23 @@ class TestTheRatchetDecides:
         assert proc.returncode == 1
         assert "Pdemo: 75.00% is below its floor 90.00%" in proc.stdout, proc.stdout
 
-    def test_a_fraction_of_a_point_is_the_rounding_it_is_allowed(self, tmp_path):
-        """Floors are STORED rounded to one decimal (`--update` writes round(pct,1))
-        while a measurement is exact, so a package can sit a hair under the number
-        it was recorded with without anything having changed. TOLERANCE is that
-        half-step (0.05) and this test is its leash: it is a rounding allowance,
-        not a budget for drift."""
-        floors = _floors({**_PKG, "Pdemo": {**_PKG["Pdemo"], "stmts": 2500, "missing": 251}})
-        report = _report({"bot_core/one.py": (2500, 251)})     # 89.96 vs floor 90.0
-        got = _run(tmp_path, report, floors)
+    def test_a_floor_met_exactly_passes_and_a_hair_below_it_fails(self, tmp_path):
+        """Floors are stored at the precision they are measured with: `--update` writes
+        round(pct, 2) and TOLERANCE is 0. So 89.96 IS 89.96, and 89.95 is a point-zero-
+        one loss that fails — there is no half-step where a package passes under its own
+        recorded number."""
+        floors = _floors({**_PKG, "Pdemo": {**_PKG["Pdemo"], "floor_pct": 89.96,
+                                      "stmts": 2500,
+                                      "files": {"bot_core/one.py": 89.96}}})
+        exact = _report({"bot_core/one.py": (2500, 251)})      # 89.96
+        got = _run(tmp_path, exact, floors)
         assert got.returncode == 0, got.stdout + got.stderr
-        assert "89.96" in got.stdout
-        # …and it says so. A pass printed as a plain "ok" under a floor it is numerically
-        # below reads like a broken gate, and a gate that reads like a broken gate gets
-        # ignored.
-        assert "ok (rounding)" in got.stdout, got.stdout
-        assert "rounding allowance" in got.stdout, got.stdout
+        assert "floor  89.96%" in got.stdout
+
+        under = _report({"bot_core/one.py": (2500, 251.25)})   # 89.95
+        got = _run(tmp_path, under, floors)
+        assert got.returncode == 1, got.stdout + got.stderr
+        assert "is below its floor 89.96%" in got.stdout
 
     def test_a_real_drop_is_not_hidden_by_that_allowance(self, tmp_path):
         """The same package, 0.20 of a point down: an actual loss must fail even

@@ -343,11 +343,11 @@ class TestDeferredEdgesAreKnown:
 
     def test_deferred_edge_count_does_not_grow(self):
         """Ratchet, not a value judgment: each lazy import is a call-time coupling
-        that a reader cannot see at the top of the file. 80 is where the tree
-        stands after P10 moved main's wiring out; a new one must be named in
-        P14_cross_cutting.md §A before it lands."""
-        assert len(_all_edges()) <= 80, (
-            f"{len(_all_edges())} deferred cross-module edges (ratchet 80). "
+        that a reader cannot see at the top of the file. 81 is where the tree
+        stands after 2026-12-06 named its one new edge (see EDGE_RAISED); a new
+        one must be named in P14_cross_cutting.md §A before it lands."""
+        assert len(_all_edges()) <= 81, (
+            f"{len(_all_edges())} deferred cross-module edges (ratchet 81). "
             "Either wire it at module level or record why the lazy import is needed."
         )
         # Where the sweep started: 81 of these at 49b648a. The ratchet is one below
