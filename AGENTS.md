@@ -187,8 +187,34 @@ an opaque blob). Keep the field labels when editing the sheet — analysis and
 measurement in `docs/internal/IMAGE_PROMPT_PIPELINE_ANALYSIS_2026-11.md`.
 
 Budgets are settings, not guesses: `IMAGE_PROMPT_BASE_CHARS`,
-`IMAGE_PROMPT_CHARS_PER_FIGURE`, `IMAGE_PROMPT_MAX_CHARS`,
+`IMAGE_PROMPT_CHARS_PER_FIGURE` (**620 since 2026-12-06**, was 420 — at 420 a six-figure
+party was budgeted 3 620 and the ladder cut mood/palette/quirks EVERY time, so the 4 800
+ceiling was unreachable below nine figures; over 162 recorded plans 420 gives 132 cuts and
+620 gives 51, none over the ceiling), `IMAGE_PROMPT_MAX_CHARS`,
 `IMAGE_PROMPT_FOREGROUND_FIGURES`.
+
+**Lookalike figures merge, and the levers are measured** (2026-12-06): Seta and Romi — two
+small round rodent-folk — were painted as ONE figure even in a 3-figure frame. Three arms,
+seeded, in `data/image_probes/2026-12-06_*`:
+
+* **2048² canvas** completes the 3-figure cast 2/2 seeds (1024²: 2/3 in both) but costs
+  8.7× the wall clock (78 s vs 9 s) and does **nothing** at six figures. Default stays 1024;
+  2K is an option for hero frames, not a setting to flip.
+* **A spatial anchor clause** (`> layout: spatial=on` in the campaign profile) — "On the left,
+  Seta Onix: …" / centre / right — completed the same 3-figure cast 2/2 seeds where plain
+  painted 1/2, for ~10 words per front-row figure. `Profile.spatial` defaults to False, so
+  code without the profile line composes byte-identically.
+* **Neither fixes a crowded frame**: at six figures the anchor only moved which pair merged
+  (Colum+Bubo → Romi+Bubo), 5/6 distinct in both arms. Do not re-derive a canvas or anchor fix
+  for the six-figure merge; the wolf pack is not the cause either (it never took a figure
+  slot, and `frames` stays 7).
+
+**An invented NPC is invented once** (`IMAGE_NPC_WRITEBACK`, default on): after a successful
+paint the composer's `look_invented` looks are written to one note of its own,
+`Characters/Improvised NPCs.md` (never a character sheet, never overwriting a line), and the
+note is indexed, so the next rewrite's search finds it and repeats the description. Measured
+live: run 1 invented `Snarl Fisk` and wrote the line, run 2 cited the note as its source and
+recorded no invention at all (`data/image_probes/2026-12-06_npc/MEASURE.md`).
 
 Reasoning effort on the rewrite is `IMAGE_REASONING_EFFORT` (default `medium`):
 applied to **every** rewrite turn (tool-picking, plan answer, lookup, prose
