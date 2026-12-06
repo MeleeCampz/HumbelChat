@@ -204,10 +204,15 @@ seeded, in `data/image_probes/2026-12-06_*`:
   Seta Onix: …" / centre / right — completed the same 3-figure cast 2/2 seeds where plain
   painted 1/2, for ~10 words per front-row figure. `Profile.spatial` defaults to False, so
   code without the profile line composes byte-identically.
-* **Neither fixes a crowded frame**: at six figures the anchor only moved which pair merged
-  (Colum+Bubo → Romi+Bubo), 5/6 distinct in both arms. Do not re-derive a canvas or anchor fix
-  for the six-figure merge; the wolf pack is not the cause either (it never took a figure
-  slot, and `frames` stays 7).
+* **Neither fixes a crowded frame at 1024**: the anchor only moved which pair merged
+  (Colum+Bubo → Romi+Bubo), 5/6 distinct in both arms; the wolf pack is not the cause either
+  (it never took a figure slot, and `frames` stays 7).
+* **1280x1280 DOES fix it, and it is deliberately NOT the default** (owner, 2026-12-06): the
+  same six-figure prompt at the same seeds painted **4/4 casts whole at 1280 vs 2/4 at 1024**,
+  at ~33 s per paint against ~9 s. `IMAGE_DEFAULT_SIZE` stays 1024; the arm and its caveats
+  (one request, and a duplicated Trixy in three of four frames) are in
+  `data/image_probes/2026-12-06_res1280/MEASURE.md`. Do not raise it "because it is better"
+  without the owner's word — the latency is the price they declined.
 
 **An invented NPC is invented once** (`IMAGE_NPC_WRITEBACK`, default on): after a successful
 paint the composer's `look_invented` looks are written to one note of its own,
