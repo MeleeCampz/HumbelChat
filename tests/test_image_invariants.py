@@ -411,6 +411,24 @@ def test_the_default_order_is_style_first_and_the_hook_can_move_it():
     assert scene_first.prompt.index("On a mossy forest path") < scene_first.prompt.index(STYLE)
 
 
+def test_the_spatial_anchor_hook_is_off_by_default_and_says_where_a_figure_stands():
+    """`spatial=True` is a measured lever (2/2 pairs painted the whole cast with it,
+    1/2 without); the live default is profile data, never this keyword."""
+    default = _compose(TWO)
+    assert "On the left" not in default.prompt, default.prompt[:200]
+    kwargs = {"base": 1100, "per_figure": 420, "hard_cap": 100000, "min_figure": 0}
+    anchored = ip.compose_prompt(TWO, _anchors(), STYLE, foreground=4,
+                                 budget_kwargs=kwargs, world_rule=WORLD_RULE,
+                                 spatial=True)
+    assert "On the left, " in anchored.prompt
+    assert "On the right, " in anchored.prompt
+    assert anchored.figures == default.figures == 2
+    # The anchors are words, not a reorder: the figures are still in plan order.
+    left = anchored.prompt.index("On the left, ")
+    right = anchored.prompt.index("On the right, ")
+    assert left < right
+
+
 def test_the_scene_cap_hook_defaults_to_the_scaled_cap():
     wide = ip.compose_prompt(TWO, _anchors(), STYLE, foreground=4,
                              budget_kwargs={"base": 1100, "per_figure": 420,

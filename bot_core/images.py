@@ -529,7 +529,8 @@ def compose_from_plan(plan: image_prompt.ImagePlan,
         snippet_paths=snippet_paths,
         retrieved=retrieved,
         request_text=request_text,
-        world_rule=profile.world_rule)
+        world_rule=profile.world_rule,
+        spatial=profile.spatial)
 
 
 def _evidence_text(evidence: Sequence[Any]) -> str:

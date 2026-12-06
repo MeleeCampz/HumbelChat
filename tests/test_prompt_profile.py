@@ -7,6 +7,29 @@ from __future__ import annotations
 from bot_core import prompt_profile
 
 
+def test_the_layout_line_switches_the_spatial_anchor(monkeypatch, tmp_path):
+    """`> layout: spatial=on` is how the table owner flips a measured lever without a
+    deploy; the code default stays off, so a deployment without the line behaves as
+    it did before (the live default is DATA, never a constant in the composer).
+    """
+    path = tmp_path / "profile.md"
+    path.write_text("> layout: spatial=on" + chr(10), encoding="utf-8")
+    monkeypatch.setenv("IMAGE_PROMPT_PROFILE", str(path))
+    assert prompt_profile.load().spatial is True
+
+    for off in ("off", "no", "0", "false"):
+        path.write_text("> layout: spatial=" + off + chr(10), encoding="utf-8")
+        assert prompt_profile.load().spatial is False, off
+
+    path.write_text("> style: something" + chr(10), encoding="utf-8")
+    assert prompt_profile.load().spatial is False
+
+    path.write_text("> layout: sideways=on" + chr(10), encoding="utf-8")
+    loaded = prompt_profile.load()
+    assert loaded.spatial is False
+    assert any("unknown layout name" in w for w in loaded.warnings), loaded.warnings
+
+
 def test_a_lost_profile_file_says_so(monkeypatch, tmp_path):
     """A deployment without a profile is legal; a deployment that LOST one is not silent.
 

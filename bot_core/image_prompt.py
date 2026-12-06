@@ -2337,6 +2337,7 @@ def compose_prompt(
     world_rule: str = "",
     order: str = "style-first",       # measurement hook (see scene_line below)
     scene_words: int | None = None,   # measurement hook: override the typed scene cap
+    spatial: bool = False,            # measurement hook: per-figure frame anchor
 ) -> Composed:
     """Assemble the final prompt from the plan + the vault anchors.
 
@@ -2586,12 +2587,27 @@ def compose_prompt(
                                 "kept as written, and reported to the model")
             fields["look"] = _unique_first(
                 [p for p in _split(f.look) if p], shared)
+        # SPATIAL hook (measurement only, `spatial=True`): a front-row figure is told
+        # where on the canvas it stands, because two similar species in one frame are
+        # painted as one figure (`_merge`: Seta the quokka archer and Romi the hedgehog
+        # came back as a single hedgehog-archer at 1024). The live path passes nothing:
+        # this is an arm to measure, not a decision — the same clause order that a
+        # position change never bought (§22) is not the same as a clause that SAYS the
+        # position, which is why it gets its own arm.
+        place = ""
+        if spatial and i < front_n and front_n >= 2:
+            if i == 0:
+                place = "On the left, "
+            elif i == front_n - 1:
+                place = "On the right, "
+            else:
+                place = "At the centre, "
         renders.append(_FigureRender(
             # The vault spelling of the name, when an anchor matched: it is the
             # name the sheet and every earlier image used, and a plan abbreviation
             # ("Seta") must not drift into a different character.
             name=f.name,
-            prefix="Behind them, smaller and softer, " if i >= front_n else "",
+            prefix=f"{place}Behind them, smaller and softer, " if i >= front_n else place,
             pose=pose, fields=fields, extra=extra))
 
     r = _Render(scene_line=scene_line, entity_line=entity_line, figures=renders,

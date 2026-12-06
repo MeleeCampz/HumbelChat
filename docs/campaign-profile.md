@@ -28,6 +28,7 @@ Typed lines, the same shape as a Visual Anchor (plain `key: value` lines also wo
 > negative: humans, watermark, signature, modern objects, extra limbs
 > party_sheet: humblewood/HumbleWood/Characters/Player Characters.md
 > budget: base=1100 per_figure=620 max=4800 foreground=4 min_figure=300 frames=7
+> layout: spatial=on
 ```
 
 | Field | What it does | Env override |
@@ -37,6 +38,7 @@ Typed lines, the same shape as a Visual Anchor (plain `key: value` lines also wo
 | `negative` | The tail every prompt ends with | `IMAGE_NEGATIVE_PROMPT` |
 | `party_sheet` | The sheet whose `Visual Anchor` field lines are painted verbatim, and the roster injected into the rewrite's system prompt. Empty = no anchors: the model describes everyone it names | `IMAGE_PARTY_SHEET` |
 | `budget` | `base`, `per_figure`, `max`, `foreground`, `min_figure` (the per-figure FLOOR the ladder may not cut below), `frames` (split a cast into `1/2`, `2/2` when a plan names more figures than this; 0 = off) — see [configuration.md](configuration.md) | the matching `IMAGE_PROMPT_*` numbers |
+| `layout` | `spatial` (`on`/`off`) — every front-row figure is told where it stands (`"On the left, Seta Onix: ..."`, centre, right). Measured 2026-12-06: in the 3-figure frame that bled Seta into Romi, 2/2 seeded pairs painted the whole cast with it and 1/2 without. Code default `off`; this profile is the switch | — (no env var) |
 
 **Precedence:** an environment variable that is actually set → the profile file → the
 neutral defaults (`docs/configuration.md`). A missing line gets no sentence; there is

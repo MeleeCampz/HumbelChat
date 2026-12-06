@@ -49,7 +49,8 @@ from config import settings
 log = logging.getLogger(__name__)
 
 #: Field names the profile understands. An unknown one is reported, never ignored.
-KNOWN_FIELDS = ("style", "world_rule", "negative", "party_sheet", "budget")
+KNOWN_FIELDS = ("style", "world_rule", "negative", "party_sheet", "budget",
+                "layout")
 
 #: The names a profile written before 2026-11-20 uses. `animal_floor` is the same
 #: single sentence under its old name; `animal_floor_living` was the machine-aware
@@ -70,6 +71,7 @@ _DEFAULTS: dict[str, Any] = {
     "chars_per_figure": settings.IMAGE_PROMPT_CHARS_PER_FIGURE,
     "max_chars": settings.IMAGE_PROMPT_MAX_CHARS,
     "foreground_figures": settings.IMAGE_PROMPT_FOREGROUND_FIGURES,
+    "spatial": False,
     "min_figure_chars": settings.IMAGE_PROMPT_MIN_FIGURE_CHARS,
     "frame_split_at": settings.IMAGE_PROMPT_FRAME_SPLIT_AT,
 }
@@ -112,6 +114,11 @@ class Profile:
     source: str               # the file it came from, or "<defaults>"
     min_figure_chars: int = 300    # the ladder may not cut a figure below this
     frame_split_at: int = 0        # 0 = off; a cast bigger than this splits into frames
+    #: Tell each front-row figure where on the canvas it stands ("On the left, Seta: ...").
+    #: Measured 2026-12-06 (`_spatial`): 2/2 seeded pairs painted the whole cast with it,
+    #: 1/2 without — the same 3-figure frame that bled Seta into Romi. Off by default in
+    #: code, ON in the campaign profile's `> layout:` line so the table owner can flip it.
+    spatial: bool = False
     warnings: tuple[str, ...] = ()
 
     def sheet_path(self) -> Path | None:
@@ -149,6 +156,32 @@ def _read_file(path: Path) -> dict[str, str]:
         if key in KNOWN_FIELDS and value and key not in out:
             out[key] = value
     return out
+
+
+#: `> layout: spatial=on` — how a frame is laid out, as data. Everything here is a
+#: measured lever with a code default of "off", so a campaign can be switched without
+#: a deploy and a deployment without a campaign file behaves as it did before.
+_LAYOUT_KEYS = {"spatial": "spatial"}
+
+
+def _layout(text: str, current: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """`spatial=on` -> `{"spatial": True}`; `off`, `no`, `0` are the same thing."""
+    out = dict(current)
+    warn = ""
+    for part in re.split(r"[,;\s]+", text):
+        if not part:
+            continue
+        m = re.match(r"\s*([a-z_]+)\s*=\s*([A-Za-z0-9_]+)\s*$", part)
+        if not m:
+            warn = f"unparsed layout part: {part.strip()!r}"
+            continue
+        key = _LAYOUT_KEYS.get(m.group(1))
+        if key is None:
+            warn = (f"unknown layout name: {m.group(1)!r} "
+                    f"(known: {', '.join(_LAYOUT_KEYS)})")
+            continue
+        out[key] = m.group(2).lower() in ("on", "yes", "true", "1")
+    return out, warn
 
 
 def _budget(text: str, current: dict[str, int]) -> tuple[dict[str, int], str | None]:
@@ -198,6 +231,12 @@ def load() -> Profile:
         if key in fields:
             values[key if key != "negative" else "negative_prompt"] = fields[key]
 
+    if "layout" in fields:
+        merged, warn = _layout(fields["layout"], values)
+        values.update(merged)
+        if warn:
+            warnings.append(f"profile layout: {warn}")
+
     if "budget" in fields:
         merged, warn = _budget(fields["budget"], values)
         values.update(merged)
@@ -238,6 +277,7 @@ def load() -> Profile:
         foreground_figures=int(values["foreground_figures"]),
         min_figure_chars=int(values["min_figure_chars"]),
         frame_split_at=int(values["frame_split_at"]),
+        spatial=bool(values.get("spatial", False)),
         source=source,
         warnings=tuple(warnings),
     )
