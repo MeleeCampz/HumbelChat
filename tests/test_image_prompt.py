@@ -660,11 +660,17 @@ def test_six_real_anchors_fit_without_a_single_cut(vault_sheet):
     plan = ip.ImagePlan(scene="Six party members hold a muddy ford at dusk",
                         figures=[ip.Figure(n, "holding the line") for n in anchors],
                         lighting="cold dusk", palette="moss green", mood="tense")
+    # The shipped numbers, not a fixture: `per_figure` 620 and the 4 800 ceiling exist
+    # BECAUSE this test's subject (the six real anchors) outgrew 3 600 + 420/figure.
+    # 2026-12-06 the sheet gained the details its own portraits show (Marvin's white
+    # porcelain teacup, Seta's paw-print emblem, Bubo's crescents): the six-figure prompt
+    # is now ~4 590 of 4 800, so ~200 chars of anchor text are all that is left before
+    # this measurement starts cutting the mood line again.
     c = ip.compose_prompt(plan, anchors, BASE,
-                          budget_kwargs={"base": 1100, "per_figure": 420,
-                                         "hard_cap": 3600})
+                          budget_kwargs={"base": 1100, "per_figure": 620,
+                                         "hard_cap": 4800})
     assert c.cuts == [], c.cuts
-    assert len(c.prompt) <= 3600
+    assert len(c.prompt) <= 4800
     assert all(n in c.prompt for n in anchors)
 
 
