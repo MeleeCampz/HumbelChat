@@ -742,16 +742,25 @@ class TestRecovery:
         assert "note before crash" in content
 
     def test_recovery_rebuilds_location_when_folder_gone(self):
-        """Whole folder gone — the session is rebuilt at a free sibling path."""
+        """Whole folder gone — the session is rebuilt AT THE PATH STATE RECORDS.
+
+        It used to be rebuilt at a free sibling path (`SESSION_02_Gone`, then `_03_`,
+        …), which is how a state file pointing at a test dir (`/tmp/sess_check/…`)
+        minted 28 empty `SESSION_NN_Next` folders in the real vault by 2026-12-06 — one
+        per restart (#94). A recorded dir is the session's address; recreate that.
+        """
         session, _ = S.start_session(name="Gone")
         S.add_note("survive in state")
+        before = {p.name for p in S.notes_dir().iterdir()}
         shutil.rmtree(session["dir"])
         self._simulated_restart()
         resumed = S.get_current_session()
         assert resumed is not None
+        assert resumed["dir"] == session["dir"], "no sibling folder may be minted"
         assert pathlib.Path(resumed["file"]).exists()
         content = pathlib.Path(resumed["file"]).read_text(encoding="utf-8")
         assert "survive in state" in content
+        assert {p.name for p in S.notes_dir().iterdir()} == before
 
     def test_recovery_repoints_when_only_dir_survives(self):
         """Persisted state lost its ``file`` key — the dir's notes.md is used."""
@@ -948,3 +957,37 @@ class TestMomenteCaptions:
         text = notes.read_text(encoding="utf-8")
         assert text.index("### A") < text.index("### B")
         assert text.count("## Momente") == 1
+
+class TestNoOrphanSessionFolders:
+    """#94: a resumed session whose folder vanished must be recreated at the path
+    STATE records — never as a new `SESSION_NN_<name>` beside the real sessions.
+
+    The vault had 28 empty `SESSION_NN_Next` folders by 2026-12-06, one per boot: the
+    persisted state pointed at a test path (`/tmp/sess_check/…`), the folder did not
+    exist, and the recovery path rebuilt the location from the session NAME with the
+    next free index inside the real sessions dir.
+    """
+
+    def test_a_state_pointing_outside_the_notes_dir_mints_nothing_in_it(
+            self, tmp_path):
+        outside = tmp_path / 'sess_check' / 'SESSION_02_Next'
+        path = pathlib.Path(os.environ['SESSIONS_PERSIST_FILE'])
+        path.write_text(json.dumps({
+            'session': {'id': 'x', 'name': 'Next', 'started_at': time.time() - 60,
+                        'ended_at': None, 'notes': [], 'overview': None,
+                        'merged_log': None,
+                        'dir': str(outside), 'file': str(outside / 'notes.md')},
+            'last_ended': None, 'last_start_at': None,
+            'next_session_reminders': [],
+        }), encoding='utf-8')
+        before = {p.name for p in S.notes_dir().iterdir()}
+
+        S._state['session'] = None
+        S.load_persisted()
+
+        live = S.get_current_session()
+        assert live is not None, 'the session must survive the recovery'
+        assert pathlib.Path(live['dir']) == outside
+        assert pathlib.Path(live['file']).is_file(), 'notes.md recreated at the recorded path'
+        assert {p.name for p in S.notes_dir().iterdir()} == before, (
+            'a vanished folder outside the sessions dir must not mint a SESSION_NN here')

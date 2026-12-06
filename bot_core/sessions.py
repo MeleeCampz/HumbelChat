@@ -390,16 +390,20 @@ def recover_active_session() -> dict[str, Any] | None:
             # The folder survived but notes.md didn't — recreate it in place.
             pass
         else:
-            # No usable location at all — rebuild the location from state so
-            # the session keeps working (crash mid-creation, folder deleted,
-            # a vault sync that did not pull it back).  Bump past any existing
-            # sibling folders, same guard as start_session.
-            file_path = _session_file_path(s.get("name") or None, 1)
-            while file_path.parent.exists():
-                file_path = _bump_file_index(file_path, s.get("name") or None)
-            path = file_path
-            s["file"] = str(file_path)
-            s["dir"] = str(file_path.parent)
+            # No usable location at all — rebuild it AT THE PATH STATE RECORDS, never at
+            # a new index under the sessions dir.  The old code minted a fresh
+            # ``SESSION_NN_<name>`` (bumping past siblings) for every boot of a session
+            # whose folder had vanished — 28 empty ``SESSION_NN_Next`` folders in this
+            # vault by 2026-12-06, one per restart of a state file that pointed at a
+            # test path (/tmp/sess_check).  A recorded dir is the address of the
+            # session; if it is gone, recreate THAT, wherever it is.
+            recorded = pathlib.Path(s["dir"]) if s.get("dir") else None
+            if recorded is not None:
+                path = recorded / "notes.md"
+            else:                       # state without a dir: derive one, once
+                path = _session_file_path(s.get("name") or None, 1)
+            s["file"] = str(path)
+            s["dir"] = str(path.parent)
         log.warning("Resumed session %r had no notes file on disk — recreating at %s",
                     s.get("name"), s["file"])
     # Ensure the notes attachment exists too (deleted folder / legacy session)
