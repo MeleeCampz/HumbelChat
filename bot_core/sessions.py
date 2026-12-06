@@ -139,14 +139,29 @@ def session_number_from_folder(folder_name: str) -> str | None:
 
 
 def _append_momente_embed(notes_md: pathlib.Path, session_name: str | None,
-                          filename: str) -> None:
-    """Append ``![[filename]]`` to notes.md's ``## Momente`` section, creating
-    the section (or the file) at the end when missing.
+                          filename: str, title: str = "",
+                          description: str = "") -> None:
+    """Append one moment to notes.md's ``## Momente`` section, creating the section
+    (or the file) at the end when missing.
 
-    Append-only on purpose: notes.md may hold hand edits, and the section
-    only ever grows. Idempotent — an existing embed is never duplicated.
+    A moment is written as a small block — a heading with the moment's TITLE, the image
+    embed, then the one-sentence DESCRIPTION of what was painted (#92)::
+
+        ### Der Tote Rowan
+        ![[Session_12_moment-1_der_tote_rowan.webp]]
+        Rowan fällt aus der Hosen of Holding, Bubo spricht mit den Toten.
+
+    That is what makes ``## Momente`` readable in the vault and indexable by the KB: a
+    bare ``![[file]]`` names a file, not a moment. An entry without a title keeps the
+    legacy shape (the embed alone), so an older caller still works.
+
+    Append-only on purpose: notes.md may hold hand edits, and the section only ever
+    grows. Idempotent — an existing embed is never duplicated (the check is the
+    filename, because a title can be re-worded, a file name cannot).
     """
     line = f"![[{filename}]]"
+    head = " ".join((title or "").split())
+    desc = " ".join((description or "").split())
     try:
         text = notes_md.read_text(encoding="utf-8") if notes_md.is_file() else ""
         if line in text:
@@ -157,13 +172,18 @@ def _append_momente_embed(notes_md: pathlib.Path, session_name: str | None,
             text += "\n"
         if _MOMENTE_SECTION not in text:
             text += f"\n{_MOMENTE_SECTION}\n\n"
-        text += f"{line}\n"
+        block = [f"### {head}"] if head else []
+        block.append(line)
+        if desc:
+            block.append(desc)
+        text += "\n".join(block) + "\n\n"
         notes_md.write_text(text, encoding="utf-8")
     except OSError as e:
         log.warning("could not embed image %r into %s: %s", filename, notes_md, e)
 
 
-def embed_moment_image(session: dict[str, Any], filename: str) -> None:
+def embed_moment_image(session: dict[str, Any], filename: str,
+                       title: str = "", description: str = "") -> None:
     """Embed a painted session moment in the session's notes.md and re-index
     the file (the session's single RAG document must stay current).
 
@@ -176,7 +196,8 @@ def embed_moment_image(session: dict[str, Any], filename: str) -> None:
         log.warning("session %r has no notes file to embed %r into",
                     session.get("name"), filename)
         return
-    _append_momente_embed(pathlib.Path(file), session.get("name"), filename)
+    _append_momente_embed(pathlib.Path(file), session.get("name"), filename,
+                          title=title, description=description)
     _index_session_paths(session)
 
 # ── Disk layout ──────────────────────────────────────────────────────────

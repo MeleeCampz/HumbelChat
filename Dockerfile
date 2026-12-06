@@ -20,9 +20,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # curl — reachability probes for INFER_URL during setup.
 # git — Obsidian vault sync (clone/pull/commit/push of KB vaults, #19).
+# git-lfs — the vault tracks images as LFS objects (.gitattributes: *.webp/*.png …).
+# Without it every vault `git push` died on the pre-push hook ("This repository is
+# configured for Git LFS but 'git-lfs' was not found on your path") and the vault on
+# GitHub kept 131-byte POINTERS while the container had the real images — that is why
+# the portraits had to be fetched by hand with `git lfs pull` on 2026-12-06 (#92).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
+        git-lfs \
+    && git lfs install --system \
     && rm -rf /var/lib/apt/lists/*
 
 # CPU-only torch first: keeps the image small (skips multi-GB CUDA wheels) and

@@ -891,3 +891,60 @@ class TestTheLegacySorterIsNamed:
         assert S._LEGACY_FOLDER_RE.match("SESSION_04_the-arch") is None
         assert S._LEGACY_FOLDER_RE.match("2026-01-05") is None
         assert S._LEGACY_FOLDER_RE.match("2026-01-05_2") is not None
+
+class TestMomenteCaptions:
+    """#92: a moment in `## Momente` is a HEADING + embed + description, not a bare
+    `![[file]]` — a file name says nothing about the moment and nothing the KB can
+    match on."""
+
+    def test_title_and_description_are_written_around_the_embed(self, tmp_path):
+        from bot_core import sessions as S
+
+        notes = tmp_path / "notes.md"
+        notes.write_text("# Session: Test\n", encoding="utf-8")
+        S._append_momente_embed(notes, "Test", "Session_01_moment-1_die_bruecke.webp",
+                                title="Die Brücke",
+                                description="Die Gruppe überquert die alte Brücke im Nebel.")
+        text = notes.read_text(encoding="utf-8")
+        assert "## Momente" in text
+        assert "### Die Brücke" in text
+        assert "![[Session_01_moment-1_die_bruecke.webp]]" in text
+        assert "Die Gruppe überquert die alte Brücke im Nebel." in text
+        # heading, then the embed, then the sentence — in that order, on consecutive lines
+        lines = text.splitlines()
+        i = lines.index("### Die Brücke")
+        assert lines[i + 1] == "![[Session_01_moment-1_die_bruecke.webp]]"
+        assert lines[i + 2] == "Die Gruppe überquert die alte Brücke im Nebel."
+
+    def test_a_titleless_moment_keeps_the_legacy_shape(self, tmp_path):
+        from bot_core import sessions as S
+
+        notes = tmp_path / "notes.md"
+        notes.write_text("# Session: Test\n", encoding="utf-8")
+        S._append_momente_embed(notes, "Test", "Session_01_moment-2.webp")
+        text = notes.read_text(encoding="utf-8")
+        assert "![[Session_01_moment-2.webp]]" in text
+        assert "### " not in text, "no heading without a title"
+
+    def test_the_same_file_is_never_embedded_twice(self, tmp_path):
+        from bot_core import sessions as S
+
+        notes = tmp_path / "notes.md"
+        notes.write_text("# Session: Test\n", encoding="utf-8")
+        for _ in range(2):
+            S._append_momente_embed(notes, "Test", "Session_01_moment-1_a.webp",
+                                    title="A", description="first")
+        text = notes.read_text(encoding="utf-8")
+        assert text.count("![[Session_01_moment-1_a.webp]]") == 1
+        assert text.count("### A") == 1
+
+    def test_a_second_moment_lands_under_the_first(self, tmp_path):
+        from bot_core import sessions as S
+
+        notes = tmp_path / "notes.md"
+        notes.write_text("# Session: Test\n", encoding="utf-8")
+        S._append_momente_embed(notes, "Test", "Session_01_moment-1_a.webp", "A", "one")
+        S._append_momente_embed(notes, "Test", "Session_01_moment-2_b.webp", "B", "two")
+        text = notes.read_text(encoding="utf-8")
+        assert text.index("### A") < text.index("### B")
+        assert text.count("## Momente") == 1

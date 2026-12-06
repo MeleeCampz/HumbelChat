@@ -216,7 +216,8 @@ def _slugify_title(title: str) -> str:
 
 
 def _archive(
-    session: dict[str, Any], index: int, png: bytes, title: str = ""
+    session: dict[str, Any], index: int, png: bytes, title: str = "",
+    description: str = "",
 ) -> tuple[bytes, str] | None:
     """Persist a painted moment to the vault Images/ folder as
     ``Session_NN_moment-<i>_<title-slug>.webp`` (png when webp is unavailable —
@@ -250,7 +251,7 @@ def _archive(
         filename = f"{stem}_{moment}.{ext}"
         (images_dir / filename).write_bytes(data)
         try:
-            embed_moment_image(session, filename)
+            embed_moment_image(session, filename, title=title, description=description)
         except Exception as e:  # noqa: BLE001 — the vault file exists; the note did not take it
             log.warning("highlight %s archived but not embedded in the notes of %r: %s",
                         filename, session.get("name"), e)
@@ -391,7 +392,8 @@ async def _run_highlights(
             reason = str(result)[:80] if prompt else "its prompt came out empty"
             failures.append(f"**{moment['title']}** ({reason})")
             continue
-        archived = _archive(session, index, result, moment["title"])
+        archived = _archive(session, index, result, moment["title"],
+                            moment.get("scene", ""))
         if archived is not None:
             data, filename = archived
         else:
