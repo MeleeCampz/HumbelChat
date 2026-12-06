@@ -65,6 +65,19 @@ host=github.com
 git-credential-manager github login                                         # your own account
 ```
 
+**Why it comes back (2026-12-06, second time):** a push inside the *vault* repo (
+`data/knowledge/humblewood`) handed GCM the token embedded in that repo's URL, and GCM stores ONE
+credential per host+user — so it overwrote the normal login again. The vault clone therefore has
+`credential.helper = ""` (no helper at all): it authenticates from its URL, and it can no longer
+write into GCM. Do not remove that line, and if the 403 ever returns, check this first:
+
+```bash
+git -C data/knowledge/humblewood config --get-all credential.helper   # must be exactly one empty line
+python -c "import subprocess;print(len([l for l in subprocess.run(['git','credential','fill'],"\
+"input='protocol=https\nhost=github.com\n\n',capture_output=True,text=True).stdout.splitlines()"\
+" if l.startswith('password=')][0]))"                                   # 40 = normal login, 93 = vault PAT
+```
+
 Check what is stored without printing it (`git credential fill` prints the secret — hash it):
 
 ```bash
