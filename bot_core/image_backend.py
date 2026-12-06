@@ -852,4 +852,15 @@ async def generate_images(
             _stamp_painting_window()
         finally:
             await _restore_rag_after_painting()
+    # A painted invention is written down ONCE, here, where a paint actually succeeded: the
+    # note is indexed so the next rewrite's search finds it and the same NPC is painted the
+    # same way twice (`bot_core/npc_notes.py`). Per record, not per batch: a frame of a split
+    # cast carries the figures it painted.
+    for rec in {id(r): r for r in (records or []) if r is not None}.values():
+        try:
+            from bot_core import npc_notes
+
+            await npc_notes.persist_and_index(rec)
+        except Exception as exc:  # noqa: BLE001 — never costs the image
+            log.warning("improvised NPC note: %s", exc)
     return results

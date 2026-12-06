@@ -306,6 +306,12 @@ IMAGE_PROMPT_FOREGROUND_FIGURES: int = _safe_int(
 #: one, and the old ladder reached its cap by shaving those same thin blocks. A cast
 #: whose floor no longer fits under IMAGE_PROMPT_MAX_CHARS is too crowded for one
 #: frame — that is what IMAGE_PROMPT_FRAME_SPLIT_AT is for.
+#: Write the bot's invented NPC looks into the vault (`Characters/Improvised NPCs.md`), so the
+#: same bandit is painted the same way twice instead of four different bandits in one session.
+#: A dedicated note, never a character sheet; an existing line is never overwritten. Off = every
+#: request invents afresh (`bot_core/npc_notes.py`).
+IMAGE_NPC_WRITEBACK: bool = _safe_bool(os.getenv("IMAGE_NPC_WRITEBACK"), True)
+
 IMAGE_PROMPT_MIN_FIGURE_CHARS: int = _safe_int(
     os.getenv("IMAGE_PROMPT_MIN_FIGURE_CHARS"), 300)
 
